@@ -8,10 +8,18 @@ It never creates one-copy-per-product quantity layers.
 from collections import Counter
 import math
 
-from nesting_common import pack_one, pack_one_columns
+from nesting_common import (
+    ORTHO_PAIRS,
+    board_quality_key,
+    fill_ortho_pockets,
+    non_orthogonal_count,
+    pack_one,
+    pack_one_columns,
+)
 from nest_order_search import valid_single_board
 from nest_repeat_lots import improve_repeated_lots, template_key
 from nest_repeat_portfolio import improve_repeat_portfolio
+from nest_shape_groups import improve_shape_groups
 
 
 def _counts(placement):
@@ -85,16 +93,49 @@ def _complete_repeat_template(job, args, sheet_limit, progress):
         choices = [choices[j * (len(choices) - 1) // 7] for j in range(8)]
     for repeat in choices:
         quota = [quantity // repeat for quantity in quantities]
-        for mode, order in [('top', 'small'), ('low', 'mixed'), ('top', 'large'), ('bl', 'balanced')]:
+        for mode, order in [('top', 'large'), ('top', 'small'), ('low', 'mixed'), ('bl', 'balanced')]:
             remaining = quota.copy()
+            lookahead = max(2, args.lookahead) if sum(q > 0 for q in quota) > 1 and order in ('large', 'balanced') else max(1, args.lookahead)
             placed = pack_one(
                 srcs, job['bank'], remaining, args.board_width, args.board_height,
                 args.gap, args.margin, args.resolution, args.seed, mode, order,
-                max(1, args.lookahead),
+                lookahead,
                 (lambda count, unused: progress(0, repeat, count, (sum(quota) - count) * repeat))
                 if progress else None)
             if not any(remaining) and _counts(placed) == Counter({i: q for i, q in enumerate(quota) if q}):
                 return placed, repeat
+        # Try fast same-axis orthogonal pairs before/alongside full-angle column
+        # search so clean 90/270 or 0/180 interlocking is never missed.
+        if any(quota[s['i']] > 0 and len(job['bank'][s['i']]) > 2 for s in srcs):
+            for pair in ORTHO_PAIRS:
+                for use_columns in (False, True):
+                    try:
+                        remaining = quota.copy()
+                        if use_columns:
+                            placed = pack_one_columns(
+                                srcs, job['bank'], remaining, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed, 'top', 'small',
+                                max(1, args.lookahead),
+                                (lambda count, unused: progress(0, repeat, count, (sum(quota) - count) * repeat))
+                                if progress else None,
+                                allowed_angles=pair)
+                        else:
+                            placed = pack_one(
+                                srcs, job['bank'], remaining, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed, 'top', 'small',
+                                max(1, args.lookahead),
+                                (lambda count, unused: progress(0, repeat, count, (sum(quota) - count) * repeat))
+                                if progress else None,
+                                allowed_angles=pair)
+                            if placed and any(remaining):
+                                placed = fill_ortho_pockets(
+                                    srcs, job['bank'], placed, remaining, args.board_width, args.board_height,
+                                    args.gap, args.margin, args.resolution, args.seed, 'small',
+                                    max(1, args.lookahead))
+                        if not any(remaining) and valid_single_board(srcs, quota, placed, args):
+                            return placed, repeat
+                    except MemoryError:
+                        pass
         # Row-first greedy scores prefer shorter individual placements. A
         # whole-board column-first trial can fit another column at a larger
         # spacing even when none of the ordinary ordering variants can.
@@ -129,37 +170,92 @@ def pack_uniform_boards(job, args, progress=None):
     boards, summaries = [], []
     templates_by_key = {}
     template_no = 0
+    srcs_by_id = {source['i']: source for source in srcs}
+    multi_source = sum(q > 0 for q in remaining) > 1
     while any(remaining):
         left = sum(remaining)
         cache = {}
+        has_variants = any(remaining[s['i']] > 0 and len(bank[s['i']]) > 2 for s in srcs)
 
-        def search(quota, repeat, mode='top', order='small'):
-            key = (tuple(quota), mode, order)
+        def search(quota, repeat, mode='top', order='small', *, columns=False, allowed_angles=None, lookahead=None):
+            effective_lookahead = max(1, args.lookahead) if lookahead is None else max(1, lookahead)
+            key = (tuple(quota), mode, order, columns, allowed_angles, effective_lookahead)
             if key not in cache:
                 rem = list(quota)
-                cache[key] = pack_one(
-                    srcs, bank, rem, args.board_width, args.board_height,
-                    args.gap, args.margin, args.resolution, args.seed + template_no * 101,
-                    mode, order, max(1, args.lookahead),
-                    (lambda count, unused: progress(template_no, repeat, count, left)) if progress else None)
+                cb = (lambda count, unused: progress(template_no, repeat, count, left)) if progress else None
+                try:
+                    if columns:
+                        cache[key] = pack_one_columns(
+                            srcs, bank, rem, args.board_width, args.board_height,
+                            args.gap, args.margin, args.resolution, args.seed + template_no * 101,
+                            mode, order, effective_lookahead, cb, allowed_angles=allowed_angles)
+                    else:
+                        placed = pack_one(
+                            srcs, bank, rem, args.board_width, args.board_height,
+                            args.gap, args.margin, args.resolution, args.seed + template_no * 101,
+                            mode, order, effective_lookahead, cb, allowed_angles=allowed_angles)
+                        if allowed_angles is not None and placed and any(rem):
+                            placed = fill_ortho_pockets(
+                                srcs, bank, placed, rem, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed + template_no * 101,
+                                order, effective_lookahead)
+                        cache[key] = placed
+                except MemoryError:
+                    if columns or allowed_angles is not None or lookahead is not None:
+                        cache[key] = []
+                    else:
+                        raise
             return cache[key]
 
-        # If everything fits, one full tail always beats quantity-layer boards.
-        baseline = search(remaining, 1)
-        if not baseline:
+        # Compare row, column, large-first + lookahead (for mixed shapes/sizes),
+        # and fast same-axis orthogonal candidates so neither row bias, single-SKU
+        # monopolization, nor angle mixing traps the main uniform loop.
+        active_now = sum(q > 0 for q in remaining) > 1
+        mix_lookahead = max(2, args.lookahead) if active_now else max(1, args.lookahead)
+        base_trials = [search(remaining, 1)]
+        if active_now:
+            base_trials.append(search(remaining, 1, 'top', 'large', lookahead=mix_lookahead))
+            base_trials.append(search(remaining, 1, 'top', 'balanced', lookahead=mix_lookahead))
+        if len(base_trials[0]) != left:
+            if has_variants:
+                for pair in ORTHO_PAIRS:
+                    base_trials.append(search(remaining, 1, 'top', 'large' if active_now else 'small', allowed_angles=pair))
+            base_trials.append(search(remaining, 1, 'top', 'large' if active_now else 'small', columns=True))
+        base_trials = [trial for trial in base_trials if trial]
+        if not base_trials:
             raise SystemExit('No remaining item fits; check its contour, size and gap')
-        candidates = [baseline]
+        baseline = max(base_trials, key=lambda p: board_quality_key(p, srcs_by_id))
+        candidates = list(base_trials)
         if len(baseline) != left:
             for repeat in _repeat_candidates(remaining, srcs, baseline):
                 quota = [quantity // repeat for quantity in remaining]
-                candidates.append(search(quota, repeat))
+                quota_multi = sum(q > 0 for q in quota) > 1
+                row_cand = search(quota, repeat, 'top', 'large' if quota_multi else 'small',
+                                  lookahead=max(2, args.lookahead) if quota_multi else None)
+                candidates.append(row_cand)
+                best_for_quota = len(row_cand)
+                if quota_multi and best_for_quota < sum(quota):
+                    small_cand = search(quota, repeat, 'top', 'small', lookahead=max(2, args.lookahead))
+                    candidates.append(small_cand)
+                    best_for_quota = max(best_for_quota, len(small_cand))
+                if best_for_quota < sum(quota):
+                    if has_variants:
+                        for pair in ORTHO_PAIRS:
+                            ortho_cand = search(quota, repeat, 'top', 'large' if quota_multi else 'small', allowed_angles=pair)
+                            candidates.append(ortho_cand)
+                            best_for_quota = max(best_for_quota, len(ortho_cand))
+                    if best_for_quota < sum(quota):
+                        candidates.append(search(quota, repeat, 'top', 'large' if quota_multi else 'small', columns=True))
             # Try a second direction/order with the same cached geometry.
             promising = max(_dense_frontier(candidates, srcs),
-                            key=lambda p: (_repeat_count(p, remaining), len(p), _area(p, srcs)))
+                            key=lambda p: (_repeat_count(p, remaining), round(_area(p, srcs), 4), len(p), -non_orthogonal_count(p)))
             repeat = _repeat_count(promising, remaining)
-            candidates.append(search([q // repeat for q in remaining], repeat, 'low', 'mixed'))
+            quota = [q // repeat for q in remaining]
+            candidates.append(search(quota, repeat, 'low', 'mixed', lookahead=mix_lookahead if active_now else None))
+            if active_now:
+                candidates.append(search(quota, repeat, 'top', 'large', lookahead=mix_lookahead))
         frontier = _dense_frontier(candidates, srcs)
-        chosen = max(frontier, key=lambda p: (_repeat_count(p, remaining), len(p), _area(p, srcs)))
+        chosen = max(frontier, key=lambda p: (_repeat_count(p, remaining), round(_area(p, srcs), 4), len(p), -non_orthogonal_count(p)))
         repeat = _repeat_count(chosen, remaining)
         if repeat < 1:
             raise RuntimeError('Template quantities exceed the remaining demand')
@@ -186,7 +282,8 @@ def pack_uniform_boards(job, args, progress=None):
     # those inventories before whole-order lots, so their complete sheet bound
     # can prune the later all-artwork mixed trials. Neither search receives task
     # groups; the original all-artwork mixed plan remains a candidate.
-    improved = improve_repeat_portfolio(job, args, boards, progress)
+    improved = improve_shape_groups(job, args, boards, progress)
+    improved = improve_repeat_portfolio(job, args, improved, progress)
     improved = improve_repeated_lots(job, args, improved, progress)
     if improved is not boards:
         grouped = {}

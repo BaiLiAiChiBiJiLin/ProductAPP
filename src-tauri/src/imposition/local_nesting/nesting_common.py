@@ -19,7 +19,29 @@ import cv2
 import numpy as np
 import shapely
 from shapely import affinity
-from nesting_rust import MaskBank, dispatch, collision_grid, validated_occupancy
+from nesting_rust import MaskBank, dispatch, collision_grid, validated_occupancy, filter_variants
+
+ORTHO_HORIZONTAL = (0.0, 180.0)
+ORTHO_VERTICAL = (90.0, 270.0)
+ORTHO_ALL = (0.0, 90.0, 180.0, 270.0)
+ORTHO_PAIRS = (ORTHO_VERTICAL, ORTHO_HORIZONTAL)
+
+
+def is_orthogonal_angle(angle):
+    rem = float(angle) % 90.0
+    return rem < 1e-4 or abs(rem - 90.0) < 1e-4
+
+
+def non_orthogonal_count(board):
+    return sum(0 if is_orthogonal_angle(p['angle']) else 1 for p in board)
+
+
+def board_quality_key(board, srcs_by_id):
+    """Maximize board utilization (contour area), then piece count, then orthogonal neatness."""
+    non_ortho = non_orthogonal_count(board)
+    distinct_angles = len({round(float(p['angle']) % 360.0, 2) for p in board})
+    area = sum(srcs_by_id[p['i']]['area'] for p in board)
+    return round(area, 4), len(board), -non_ortho, -distinct_angles
 
 # Keep the Python reference/fallback single-threaded.
 cv2.setNumThreads(1)
@@ -145,7 +167,7 @@ def first_spot(occ, item, res, weight, mode, max_origin=None, min_origin=None):
     return score, x, y
 
 
-def _pack_one_python(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed, mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None):
+def _pack_one_python(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed, mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None, allowed_angles=None):
     rng = random.Random(seed)
     grid_origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
     seed_occupancy = validated_occupancy(initial_occupancy, rows, cols)
@@ -176,7 +198,7 @@ def _pack_one_python(srcs, bank, remaining, board_w, board_h, gap, margin, res, 
             if remaining[i] <= 0 or i in failed:
                 continue
             options = []
-            for it in bank[i]:
+            for it in filter_variants(bank[i], allowed_angles):
                 mask_key = id(it)
                 if mask_key in first_origins and first_origins[mask_key] is None:
                     continue
@@ -210,14 +232,15 @@ def _pack_one_python(srcs, bank, remaining, board_w, board_h, gap, margin, res, 
     return placed
 
 
-def pack_one(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed, mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None):
+def pack_one(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed, mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None, allowed_angles=None):
     """Both strategies share this seam; Python remains the reference solver."""
+    extra = {} if allowed_angles is None else dict(allowed_angles=allowed_angles)
     return dispatch(_pack_one_python, srcs, bank, remaining, board_w, board_h,
-                    gap, margin, res, seed, mode, order_mode, lookahead, progress, initial_occupancy)
+                    gap, margin, res, seed, mode, order_mode, lookahead, progress, initial_occupancy, **extra)
 
 
 def pack_one_columns(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
-                     mode='top', order_mode='small', lookahead=1, progress=None):
+                     mode='top', order_mode='small', lookahead=1, progress=None, allowed_angles=None):
     """Search an empty board down columns using the original immutable masks.
 
     Row scoring tends to choose short, wide orientations even when a full
@@ -227,13 +250,85 @@ def pack_one_columns(srcs, bank, remaining, board_w, board_h, gap, margin, res, 
     Seeded/manual occupancy is intentionally unsupported by this candidate.
     """
     trial_remaining = list(remaining)
+    extra = {} if allowed_angles is None else dict(
+        allowed_angles=tuple((float(angle) - 90.0) % 360.0 for angle in allowed_angles))
     placed = pack_one(srcs, bank, trial_remaining, board_h, board_w, gap, margin, res,
-                      seed, mode, order_mode, lookahead, progress)
+                      seed, mode, order_mode, lookahead, progress, **extra)
     columns = [dict(p, angle=(p['angle'] + 90) % 360,
                     tx=board_w - p['ty'], ty=p['tx']) for p in placed]
     # Commit the quantities only after the complete transform succeeds.
     remaining[:] = trial_remaining
     return columns
+
+
+def _has_angle_variants(srcs, bank, remaining):
+    return any(remaining[s['i']] > 0 and len(bank[s['i']]) > 2 for s in srcs)
+
+
+def _mask_occupancy(srcs, bank, placed, board_w, board_h, gap, margin, res):
+    """Build exact raster occupancy from placements using already-cached masks."""
+    grid_origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
+    occ = np.zeros((rows, cols), dtype=np.uint8)
+    by_angle = {}
+    for p in placed:
+        i = p['i']
+        ang = round(float(p['angle']) % 360.0, 4)
+        key = (i, ang)
+        if key not in by_angle:
+            by_angle[key] = next(
+                (m for m in bank[i] if round(float(m['angle']) % 360.0, 4) == ang), None)
+        item = by_angle[key]
+        if item is None:
+            return None
+        x = int(round((p['tx'] + item['bx'] - grid_origin) / res))
+        y = int(round((p['ty'] + item['by'] - grid_origin) / res))
+        h, w = item['h'], item['w']
+        if x < 0 or y < 0 or x + w > cols or y + h > rows:
+            return None
+        occ[y:y + h, x:x + w] |= item['mask']
+    return occ
+
+
+def fill_ortho_pockets(srcs, bank, placed, remaining, board_w, board_h, gap, margin, res, seed,
+                       order_mode='small', lookahead=1, progress=None):
+    """After a same-axis orthogonal pass, fill any leftover edge pockets with 0/90/180/270."""
+    if not placed or not any(remaining):
+        return placed
+    try:
+        occ = _mask_occupancy(srcs, bank, placed, board_w, board_h, gap, margin, res)
+        if occ is None:
+            return placed
+        extra = pack_one(srcs, bank, remaining, board_w, board_h, gap, margin, res,
+                         seed, 'top', order_mode, lookahead, progress,
+                         initial_occupancy=occ, allowed_angles=ORTHO_ALL)
+        if extra:
+            return placed + extra
+    except MemoryError:
+        pass
+    return placed
+
+
+def _ortho_row_trials(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
+                      order_mode='small', lookahead=1, progress=None):
+    """Fast 2-angle same-axis interlocking candidates plus orthogonal edge-pocket fill."""
+    if not _has_angle_variants(srcs, bank, remaining):
+        return []
+    trials = []
+    for pair in ORTHO_PAIRS:
+        rem = list(remaining)
+        try:
+            placed = pack_one(srcs, bank, rem, board_w, board_h, gap, margin, res,
+                              seed, 'top', order_mode, lookahead, progress,
+                              allowed_angles=pair)
+            if placed:
+                if any(rem):
+                    placed = fill_ortho_pockets(
+                        srcs, bank, placed, rem, board_w, board_h, gap, margin, res,
+                        seed, order_mode, lookahead, progress)
+                trials.append((placed, rem))
+        except MemoryError:
+            pass
+    return trials
 
 
 def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=None, *, max_sheets=None):
@@ -255,25 +350,36 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
             return []
         if max_sheets == 0:
             return None
+    srcs_by_id = {source['i']: source for source in srcs}
+    def density(board):
+        return board_quality_key(board, srcs_by_id)
+    first_schedule = [('top', 'large'), ('bl', 'balanced'), ('low', 'mixed'),
+                      ('top', 'small'), ('low', 'large'), ('bl', 'random')]
+    multi_first = sum(q > 0 for q in remaining) > 1
     best = None
     for run in range(args.runs):
         rem = remaining.copy()
-        mode = ['top', 'bl', 'low'][run % 3]
-        order = ['small', 'large', 'random', 'mixed'][run // 3 % 4]
+        mode, order = first_schedule[run % len(first_schedule)]
+        lookahead = max(args.lookahead, 2) if multi_first and order in ('large', 'balanced', 'mixed') else args.lookahead
         placed = pack_one(srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
-                          args.resolution, args.seed + seed_offset + run, mode, order, args.lookahead,
+                          args.resolution, args.seed + seed_offset + run, mode, order, lookahead,
                           (lambda count, left: progress(0, run + 1, count, left)) if progress else None)
-        if best is None or len(placed) > len(best[0]):
+        if best is None or density(placed) > density(best[0]):
             best = (placed, rem)
-    srcs_by_id = {source['i']: source for source in srcs}
-    def density(board):
-        return len(board), sum(srcs_by_id[p['i']]['area'] for p in board)
+    if any(best[1]):
+        ortho_order = 'large' if len(srcs) > 1 else 'small'
+        for placed, rem in _ortho_row_trials(
+                srcs, bank, remaining, args.board_width, args.board_height, args.gap, args.margin,
+                args.resolution, args.seed + seed_offset, ortho_order, args.lookahead):
+            if density(placed) > density(best[0]):
+                best = (placed, rem)
     if any(best[1]):
         rem = remaining.copy()
         try:
             columns = pack_one_columns(
                 srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
-                args.resolution, args.seed + seed_offset, 'top', 'small', args.lookahead,
+                args.resolution, args.seed + seed_offset, 'top', 'large' if len(srcs) > 1 else 'small',
+                args.lookahead,
                 (lambda count, left: progress(0, args.runs + 1, count, left)) if progress else None)
             if density(columns) > density(best[0]):
                 best = (columns, rem)
@@ -285,21 +391,31 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
         if max_sheets is not None and len(result) >= max_sheets:
             return None
         trials = []
-        for j, (mode, order) in enumerate([('low', 'small'), ('bl', 'small'), ('low', 'mixed')]):
+        multi_now = sum(q > 0 for q in remaining) > 1
+        for j, (mode, order) in enumerate([('top', 'large'), ('bl', 'balanced'), ('low', 'mixed')]):
             rem = remaining.copy()
+            lookahead = max(args.lookahead, 2) if multi_now and order in ('large', 'balanced', 'mixed') else args.lookahead
             placed = pack_one(srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
                               args.resolution, args.seed + seed_offset + 100 + len(result) * 7 + j,
-                              mode, order, args.lookahead,
+                              mode, order, lookahead,
                               (lambda count, left: progress(len(result), j + 1, count, left)) if progress else None)
             trials.append((placed, rem))
         placed, next_remaining = max(trials, key=lambda t: density(t[0]))
+        if any(next_remaining):
+            ortho_order = 'large' if len(srcs) > 1 else 'small'
+            for cand, rem in _ortho_row_trials(
+                    srcs, bank, remaining, args.board_width, args.board_height, args.gap, args.margin,
+                    args.resolution, args.seed + seed_offset + 100 + len(result) * 7,
+                    ortho_order, args.lookahead):
+                if density(cand) > density(placed):
+                    placed, next_remaining = cand, rem
         if any(next_remaining):
             rem = remaining.copy()
             try:
                 columns = pack_one_columns(
                     srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
                     args.resolution, args.seed + seed_offset + 100 + len(result) * 7,
-                    'top', 'small', args.lookahead,
+                    'top', 'large' if len(srcs) > 1 else 'small', args.lookahead,
                     (lambda count, left: progress(len(result), len(trials) + 1, count, left)) if progress else None)
                 if density(columns) > density(placed):
                     placed, next_remaining = columns, rem

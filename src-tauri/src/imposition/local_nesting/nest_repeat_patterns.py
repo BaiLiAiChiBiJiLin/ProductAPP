@@ -8,7 +8,7 @@ the search.
 from collections import Counter
 import math
 
-from nesting_common import pack_material_boards, pack_one
+from nesting_common import ORTHO_PAIRS, pack_material_boards, pack_one, pack_one_columns
 from nest_order_search import optimize_near_full_board
 
 
@@ -40,9 +40,17 @@ def repeated_pattern_lots(job, args, quota, sheet_limit, diagnostics, progress=N
         diagnostics['areaPruned'] += 1
         return
     tail_cache, near_full = {}, {}
-    variants = [(mode, order, args.lookahead) for mode, order in VARIANTS]
+    variants = [(mode, order, args.lookahead, False, None) for mode, order in VARIANTS]
     if args.lookahead != 1:
-        variants += [(mode, order, 1) for mode, order in VARIANTS]
+        variants += [(mode, order, 1, False, None) for mode, order in VARIANTS]
+    # Include column-first and fast orthogonal-pair head trials so subpatterns
+    # never miss rotated column layouts on tight margins.
+    multi = sum(q > 0 for q in quota) > 1
+    head_order = 'large' if multi else 'small'
+    variants.append(('top', head_order, args.lookahead, True, None))
+    if any(quota[s['i']] > 0 and len(bank[s['i']]) > 2 for s in srcs):
+        for pair in ORTHO_PAIRS:
+            variants.append(('top', head_order, args.lookahead, False, pair))
     for factor in FACTORS:
         first = [quantity // factor for quantity in quota]
         if not any(first) or factor > limit():
@@ -53,14 +61,24 @@ def repeated_pattern_lots(job, args, quota, sheet_limit, diagnostics, progress=N
         # live sheet limit. This changes no feasible candidate's search order.
         unavoidable = [quantity - factor * allowance for quantity, allowance in zip(quota, first)]
         minimum_sheets = factor + lower_bound(unavoidable)
-        for variant, (mode, order, lookahead) in enumerate(variants):
+        for variant, (mode, order, lookahead, use_columns, allowed_angles) in enumerate(variants):
             if minimum_sheets > limit():
                 diagnostics['areaPruned'] += 1
                 break
             diagnostics['trials'] += 1
-            board = pack_one(srcs, bank, first.copy(), args.board_width, args.board_height,
-                             args.gap, args.margin, args.resolution, args.seed + variant,
-                             mode, order, lookahead)
+            try:
+                if use_columns:
+                    board = pack_one_columns(srcs, bank, first.copy(), args.board_width, args.board_height,
+                                             args.gap, args.margin, args.resolution, args.seed + variant,
+                                             mode, order, lookahead, allowed_angles=allowed_angles)
+                else:
+                    board = pack_one(srcs, bank, first.copy(), args.board_width, args.board_height,
+                                     args.gap, args.margin, args.resolution, args.seed + variant,
+                                     mode, order, lookahead, allowed_angles=allowed_angles)
+            except MemoryError:
+                if use_columns or allowed_angles is not None:
+                    continue
+                raise
             if not board:
                 continue
             counts = Counter(p['i'] for p in board)

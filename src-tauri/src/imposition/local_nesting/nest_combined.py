@@ -10,7 +10,13 @@ import math
 
 from shapely import affinity
 
-from nesting_common import pack_material_boards, pack_one
+from nesting_common import (
+    ORTHO_VERTICAL,
+    non_orthogonal_count,
+    pack_material_boards,
+    pack_one,
+    pack_one_columns,
+)
 from nest_uniform import pack_uniform_boards
 from nest_replan import occupied_grid
 
@@ -87,6 +93,19 @@ class CuttingScore:
         sheets, layouts = len(boards), len(programs)
         return SHEET_WEIGHT * sheets + CUTTING_LAYOUT_WEIGHT * layouts, sheets, layouts, round(footprint, 7)
 
+    def rank(self, boards):
+        """Full comparison key: 60:40 cost, sheets, cutting, print templates,
+        fuller main boards / emptier tail remnant, neatness, and envelope."""
+        score, sheets, layouts, footprint = self.score(boards)
+        print_templates = len({_art_key(board) for board in boards})
+        sheet_areas = [_area(board, self.srcs) for board in boards]
+        min_area = round(min(sheet_areas), 3) if sheet_areas else 0.0
+        max_area = round(max(sheet_areas), 3) if sheet_areas else 0.0
+        concentration = round(sum(area * area for area in sheet_areas), 3)
+        non_ortho = sum(non_orthogonal_count(board) for board in boards)
+        return (score, sheets, layouts, print_templates,
+                min_area, -max_area, -concentration, non_ortho, footprint)
+
     def metrics(self, boards):
         score = self.score(boards)
         return dict(score=score[0], sheets=score[1], cuttingLayouts=score[2], occupiedEnvelope=score[3])
@@ -153,6 +172,7 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     _validate_complete(srcs, quantities, baseline, validate)
     scorer = CuttingScore(srcs, origin)
     best = baseline
+    best_rank = scorer.rank(best)
     best_score = scorer.score(best)
     searches, accepted = 0, 0
     failures = []
@@ -215,9 +235,9 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                 except (Exception, SystemExit) as exc:
                     failures.append(str(exc))
                     continue
-                candidate_score = scorer.score(candidate)
-                if candidate_score < best_score:
-                    best, best_score = candidate, candidate_score
+                candidate_rank = scorer.rank(candidate)
+                if candidate_rank < best_rank:
+                    best, best_rank, best_score = candidate, candidate_rank, scorer.score(candidate)
                     improved = True
                     accepted += 1
                     if progress:
@@ -270,17 +290,20 @@ def _template_neighborhoods(boards, srcs, board_area):
     def measures(indices):
         area = sum(_area(boards[i], srcs) for i in indices)
         removed_programs = sum(all(i in indices for i in group) for group in groups)
+        distinct_programs = len({_art_key(boards[i]) for i in indices})
         density = area / max(1, len(indices) - 1) / board_area
-        return density, removed_programs
-    # Favor both plausible physical density and few new programs. Using only
-    # program count previously spent every slot on 85-96% density neighborhoods
-    # while excluding much easier 70-75% neighborhoods with more repeat copies.
+        same_sheet_density = area / len(indices) / board_area
+        return density, removed_programs, distinct_programs, same_sheet_density
+    # Favor both plausible physical density and few new programs. Also retain
+    # multi-program neighborhoods that can consolidate layouts at the same
+    # sheet count even when removing a sheet is physically impossible.
     measured = {indices: measures(indices) for indices in candidates if len(indices) > 1}
-    eligible = [indices for indices, (density, _) in measured.items() if density <= 1 + 1e-7]
+    eligible = [indices for indices, (density, _, distinct, same_d) in measured.items()
+                if density <= 1 + 1e-7 or (distinct >= 2 and same_d <= 1 + 1e-7)]
     queues = [
         sorted(eligible, key=lambda p: (measured[p][0], len(p), p)),
         sorted(eligible, key=lambda p: (len(p) - measured[p][1], measured[p][0], p)),
-        sorted(eligible, key=lambda p: (-measured[p][1], measured[p][0], p)),
+        sorted(eligible, key=lambda p: (-measured[p][1], -measured[p][2], measured[p][3], p)),
     ]
     selected = []
     while any(queues) and len(selected) < MAX_TEMPLATE_NEIGHBORHOODS:
@@ -298,15 +321,23 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     _validate_complete(srcs, quantities, baseline, validate)
     scorer = CuttingScore(srcs, origin)
-    best, best_score = baseline, scorer.score(baseline)
+    best, best_rank, best_score = baseline, scorer.rank(baseline), scorer.score(baseline)
     searches = accepted = rejected = complete_rejected = 0
     complete_scores = []
     improvements = []
-    variants = [('top', 'large', 1, 1), ('top', 'large', 1, 2), ('bl', 'mixed', 2, 1), ('low', 'large', 2, 2)]
+    # (mode, order, lookahead, first_repeat, use_columns, allowed_angles)
+    variants = [
+        ('top', 'large', 1, 1, False, None),
+        ('top', 'large', 1, 2, False, None),
+        ('top', 'large', 1, 2, True, None),
+        ('top', 'large', 1, 2, False, ORTHO_VERTICAL),
+        ('bl', 'mixed', 2, 1, False, None),
+        ('low', 'large', 2, 2, False, None),
+    ]
     while searches < max_searches and len(best) > 1:
         neighborhoods = _template_neighborhoods(best, srcs, args.board_width * args.board_height)
         improved = False
-        for variant, (mode, order, lookahead, first_repeat) in enumerate(variants):
+        for variant, (mode, order, lookahead, first_repeat, use_columns, allowed_angles) in enumerate(variants):
             for indices in neighborhoods:
                 if searches >= max_searches:
                     break
@@ -315,11 +346,13 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                     for placement in best[index]:
                         remaining[placement['i']] += 1
                 active_sources = [source for source in srcs if remaining[source['i']]]
+                distinct_released = len({_art_key(best[index]) for index in indices})
+                # Allow same-sheet-count consolidation when multiple distinct
+                # layouts are released; otherwise require removing at least one sheet.
+                max_replacement = len(indices) if (distinct_released >= 2 and first_repeat >= 2) else len(indices) - 1
                 replacement = []
                 failed = False
-                # A candidate must remove at least one sheet. Running out of
-                # variant work discards this candidate, never the full baseline.
-                while any(remaining) and len(replacement) < len(indices) - 1 and searches < max_searches:
+                while any(remaining) and len(replacement) < max_replacement and searches < max_searches:
                     searches += 1
                     if progress:
                         progress(f'模板重组：释放 {len(indices)} 块板材的位置，第 {variant + 1} 种排列；尚余 {sum(remaining)} QT（搜索 {searches}/{max_searches}）', searches, max_searches)
@@ -328,15 +361,22 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                         trial = [quantity // first_repeat for quantity in remaining] if not replacement and first_repeat > 1 else list(remaining)
                         if not any(trial):
                             trial = list(remaining)
-                        placed = pack_one(active_sources, bank, trial, args.board_width, args.board_height,
-                                          args.gap, args.margin, args.resolution, args.seed + 1009 * variant,
-                                          mode, order, lookahead)
+                        if use_columns:
+                            placed = pack_one_columns(
+                                active_sources, bank, trial, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed + 1009 * variant,
+                                mode, order, lookahead, allowed_angles=allowed_angles)
+                        else:
+                            placed = pack_one(
+                                active_sources, bank, trial, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed + 1009 * variant,
+                                mode, order, lookahead, allowed_angles=allowed_angles)
                         if not placed:
                             failed = True
                             break
                         validate([placed])
                         counts = Counter(p['i'] for p in placed)
-                        repeat = min(len(indices) - 1 - len(replacement), min(before[i] // count for i, count in counts.items()))
+                        repeat = min(max_replacement - len(replacement), min(before[i] // count for i, count in counts.items()))
                         for i, count in counts.items():
                             remaining[i] -= count * repeat
                         replacement.extend([placed] * repeat)
@@ -353,12 +393,13 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                 except (Exception, SystemExit):
                     rejected += 1
                     continue
+                candidate_rank = scorer.rank(candidate)
                 candidate_score = scorer.score(candidate)
                 summary = candidate_score[:3]
                 if summary not in complete_scores:
                     complete_scores.append(summary)
-                if candidate_score < best_score:
-                    best, best_score = candidate, candidate_score
+                if candidate_rank < best_rank:
+                    best, best_rank, best_score = candidate, candidate_rank, candidate_score
                     accepted += 1
                     improved = True
                     improvements.append(dict(search=searches, releasedSheets=len(indices), replacementSheets=len(replacement),
@@ -389,7 +430,7 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.))
     diagnostics['baselines'] = {}
     failures = []
     memory_pressure = False
-    best, best_score = None, None
+    best, best_rank, best_score = None, None, None
     total = sum(quantities)
     progress_done = 0
 
@@ -431,10 +472,11 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.))
             else:
                 candidate = pack_material_boards(srcs, bank, quantities, args, progress=report)
             _validate_complete(srcs, quantities, candidate, validate)
+            candidate_rank = scorer.rank(candidate)
             candidate_score = scorer.score(candidate)
             diagnostics['baselines'][strategy] = scorer.metrics(candidate)
-            if best_score is None or candidate_score < best_score:
-                best, best_score = candidate, candidate_score
+            if best_rank is None or candidate_rank < best_rank:
+                best, best_rank, best_score = candidate, candidate_rank, candidate_score
             emit(f'{name}已完成并校验：{candidate_score[1]} 块板材，{candidate_score[2]} 套切割布局，尚余 0 QT', phase_end)
         except (Exception, SystemExit) as exc:
             failures.append(strategy + ': ' + str(exc))

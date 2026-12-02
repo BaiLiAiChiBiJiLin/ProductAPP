@@ -11,7 +11,7 @@ from shapely import affinity
 from shapely.geometry import box
 from shapely.strtree import STRtree
 
-from nesting_common import pack_material_boards, pack_one
+from nesting_common import non_orthogonal_count, pack_material_boards, pack_one
 from nest_repeat_patterns import repeated_pattern_lots
 
 
@@ -100,7 +100,7 @@ def _insert_tails(job, args, boards, remaining, progress):
                              args.gap, args.margin, args.resolution, args.seed + 7001 + variant,
                              mode, order, max(1, args.lookahead), initial_occupancy=occupancy)
             trials.append((extra, rem))
-        extra, rem = max(trials, key=lambda trial: (len(trial[0]), sum(srcs[p['i']]['area'] for p in trial[0])))
+        extra, rem = max(trials, key=lambda trial: (round(sum(srcs[p['i']]['area'] for p in trial[0]), 4), len(trial[0])))
         if extra:
             result[index] = board + extra
             remaining = rem
@@ -120,7 +120,10 @@ def improve_repeated_lots(job, args, baseline, progress=None):
     scorer = CuttingScore(job['srcs'])
     def plan_score(boards):
         cost = scorer.score(boards)
-        return cost[2], cost[1]
+        sheet_areas = [sum(job['srcs'][p['i']]['area'] for p in board) for board in boards]
+        min_area = round(min(sheet_areas), 3) if sheet_areas else 0.0
+        max_area = round(max(sheet_areas), 3) if sheet_areas else 0.0
+        return cost[2], cost[1], min_area, -max_area, sum(non_orthogonal_count(board) for board in boards)
     best, score = baseline, plan_score(baseline)
     diagnostics = job.setdefault('repeatDiagnostics', {})
     diagnostics.update(before=dict(sheets=len(baseline), layouts=score[0]), candidates=[])

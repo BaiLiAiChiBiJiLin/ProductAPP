@@ -295,6 +295,15 @@ def _bank_signature(bank):
     return tuple((source, tuple(id(item) for item in items)) for source, items in bank.items())
 
 
+def filter_variants(items, allowed_angles):
+    """Select an angle subset without copying masks or mutating the bank."""
+    if allowed_angles is None:
+        return items
+    allowed = {round(float(angle) % 360., 4) for angle in allowed_angles}
+    filtered = [item for item in items if round(float(item['angle']) % 360., 4) in allowed]
+    return filtered if filtered else items
+
+
 class _NativeBank:
     def __init__(self, bank, worker_limit=None):
         self._lock = threading.RLock()
@@ -392,7 +401,8 @@ class _NativeBank:
                 self._packing = False
 
     def _pack(self, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
-             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None):
+             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None,
+             allowed_angles=None):
         if self.signature != _bank_signature(bank):
             raise NativeCoreError('Mask bank changed after native upload; recreate its job context')
         grid_origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
@@ -434,7 +444,7 @@ class _NativeBank:
         sources, indexes = [], []
         allowed = []
         for i in source_ids:
-            variants = [self.indexes[id(item)] for item in bank[i]]
+            variants = [self.indexes[id(item)] for item in filter_variants(bank[i], allowed_angles)]
             sources.append(_Source(len(indexes), len(variants)))
             indexes.extend(variants)
             allowed.append(set(variants))
@@ -504,7 +514,8 @@ class _NativeBank:
 
 
 def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
-             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None):
+             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None,
+             allowed_angles=None):
     """Run a complete sheet atomically, recovering Rust after temporary pressure."""
     requested = os.environ.get('PRINTFLOW_NESTING_CORE', 'auto').strip().lower()
     if requested not in ('auto', 'rust', 'python'):
@@ -514,8 +525,9 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
                   reason=None, mask_count=0, bank_bytes=0)
     args = (srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
             mode, order_mode, lookahead, progress, initial_occupancy)
+    extra = {} if allowed_angles is None else dict(allowed_angles=allowed_angles)
     if requested == 'python':
-        placed = python_impl(*args)
+        placed = python_impl(*args, **extra)
         _record_status(bank, status)
         return placed
     initial_remaining = list(remaining)
@@ -545,7 +557,7 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
                 if isinstance(context, _NativeBank) and context.handle:
                     active.update(context.status())
                 bank._native_status = active
-            placed = context.pack(*args)
+            placed = context.pack(*args, **extra)
             status.update(context.status(), current_backend='rust', reason=None,
                           resource_recovery=False, recovered=recovered)
             if persistent:
@@ -620,7 +632,7 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
     retry = remember_failure(failure, pending_retry)
 
     if not failure[0]:
-        placed = python_impl(*args)
+        placed = python_impl(*args, **extra)
         _record_status(bank, status)
         return placed
 
@@ -642,7 +654,7 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
     fallback_args = (*args[:12], recovery_progress, initial_occupancy)
     interrupted = False
     try:
-        placed = python_impl(*fallback_args)
+        placed = python_impl(*fallback_args, **extra)
     except _CallbackFailure as exc:
         remaining[:] = initial_remaining
         raise exc.error
@@ -660,7 +672,7 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
             # still fails, finish this Python board and retry on a later board.
             allow_recovery = False
             try:
-                placed = python_impl(*fallback_args)
+                placed = python_impl(*fallback_args, **extra)
             except _CallbackFailure as exc:
                 remaining[:] = initial_remaining
                 raise exc.error
