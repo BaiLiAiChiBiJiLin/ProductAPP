@@ -254,6 +254,9 @@ def _integer(value, label, maximum=_U32):
 
 
 
+MASK_EXTRA_PAD = 0.03
+
+
 def collision_grid(srcs, board_w, board_h, gap, margin, res):
     """Shared world-to-raster contract for empty and seeded single-sheet search."""
     for value, label in ((board_w, 'Board width'), (board_h, 'Board height'),
@@ -263,11 +266,11 @@ def collision_grid(srcs, board_w, board_h, gap, margin, res):
     if board_w <= 0 or board_h <= 0 or res <= 0 or gap < 0 or margin < 0:
         raise ValueError('Board dimensions/resolution must be positive and gap/margin nonnegative')
     if any(s.get('frame') is not None for s in srcs):
-        origin = margin - (gap / 2 + .12)
+        origin = margin - (gap / 2 + MASK_EXTRA_PAD)
         cols = math.ceil((board_w - 2 * origin + 1e-7) / res)
         rows = math.ceil((board_h - 2 * origin + 1e-7) / res)
     else:
-        origin = margin + .12 - (gap / 2 + .12)
+        origin = margin + MASK_EXTRA_PAD - (gap / 2 + MASK_EXTRA_PAD)
         cols = int((board_w - 2 * origin) // res)
         rows = int((board_h - 2 * origin) // res)
     _integer(cols, 'Grid columns', _I32)

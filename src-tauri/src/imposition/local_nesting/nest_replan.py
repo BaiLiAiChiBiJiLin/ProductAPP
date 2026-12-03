@@ -12,7 +12,7 @@ import numpy as np
 import shapely
 from shapely import affinity
 
-from nesting_common import pack_one, pack_material_boards
+from nesting_common import pack_one, pack_material_boards, rasterize_placements
 from nest_uniform import pack_uniform_boards
 from nesting_rust import collision_grid
 
@@ -51,29 +51,16 @@ def _placement(raw, by_id, origin):
                 ty=y - origin[1] - min_y)
 
 
-def occupied_grid(srcs, fixed, args):
+def occupied_grid(srcs, fixed, args, bank=None):
     """Conservative fixed-outline occupancy in the exact same grid as pack_one.
 
     Fixed slots are never snapped to grid or changed to a 15-degree angle.
-    Allocate one byte per sheet cell and rasterise only each contour's bounds.
+    When every placement aligns to a cached mask in `bank`, compose directly
+    from uint8 masks (sub-millisecond); otherwise rasterise exact polygons.
     """
-    origin, cols, rows = collision_grid(srcs, args.board_width, args.board_height,
-                                       args.gap, args.margin, args.resolution)
-    occupancy = np.zeros((rows, cols), dtype=np.uint8)
-    guard = args.gap / 2 + .12 + args.resolution * math.sqrt(2) / 2 + 1e-7
-    for placement in fixed:
-        source = srcs[placement['i']]
-        polygon = affinity.translate(affinity.rotate(source['poly'], placement['angle'], origin=(0, 0)),
-                                     placement['tx'], placement['ty']).buffer(guard, quad_segs=12)
-        min_x, min_y, max_x, max_y = polygon.bounds
-        x0, y0 = max(0, math.floor((min_x - origin) / args.resolution)), max(0, math.floor((min_y - origin) / args.resolution))
-        x1, y1 = min(cols, math.ceil((max_x - origin) / args.resolution)), min(rows, math.ceil((max_y - origin) / args.resolution))
-        if x0 >= x1 or y0 >= y1:
-            continue
-        xx = origin + (np.arange(x0, x1)[None, :] + .5) * args.resolution
-        yy = origin + (np.arange(y0, y1)[:, None] + .5) * args.resolution
-        occupancy[y0:y1, x0:x1] |= shapely.contains_xy(polygon, xx, yy).astype(np.uint8)
-    return occupancy
+    return rasterize_placements(
+        srcs, fixed, args.board_width, args.board_height,
+        args.gap, args.margin, args.resolution, bank=bank)
 
 
 def _search(srcs, bank, remaining, fixed, repeat, priority, args, seed, mode, validate, progress):

@@ -92,7 +92,7 @@ def _insert_tails(job, args, boards, remaining, progress):
         if key in visited:
             continue
         visited.add(key)
-        occupancy = occupied_grid(srcs, board, args)
+        occupancy = occupied_grid(srcs, board, args, bank=bank)
         trials = []
         for variant, (mode, order) in enumerate([('top', 'large'), ('low', 'small'), ('bl', 'mixed')]):
             rem = remaining.copy()
@@ -131,9 +131,15 @@ def improve_repeated_lots(job, args, baseline, progress=None):
     if score[0] <= 1:
         return best
     for repeat, quota in _candidates(job, args, len(baseline)):
+        active_types = sum(q > 0 for q in quota)
         search_args = SimpleNamespace(**vars(args))
-        search_args.runs = max(6, args.runs)
-        search_args.lookahead = max(4, args.lookahead)
+        search_args.runs = max(6, args.runs) if active_types <= 12 else max(3, args.runs)
+        if active_types <= 6:
+            search_args.lookahead = max(4, args.lookahead)
+        elif active_types <= 12:
+            search_args.lookahead = max(2, args.lookahead)
+        else:
+            search_args.lookahead = max(1, args.lookahead)
         tail_total = sum(quantity - per_lot * repeat for quantity, per_lot in zip(job['quantities'], quota))
         def report(board, attempt, count, left):
             if progress:

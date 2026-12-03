@@ -72,11 +72,12 @@ def optimize_near_full_board(job, args, quota, baseline, diagnostics, progress=N
     if key in state['cache']:
         diagnostics['cached'] = True
         return state['cache'][key]
-    limit = min(MAX_QUOTA_TRIALS, state['remaining'])
+    active = [i for i, q in enumerate(quota) if q]
+    quota_cap = MAX_QUOTA_TRIALS if len(active) <= 12 else 48
+    limit = min(quota_cap, state['remaining'])
     if limit <= 0:
         diagnostics['skipped'] = 'job-search-budget'
         return None
-    active = [i for i, q in enumerate(quota) if q]
     orders = [sorted(active, key=lambda i: srcs[i][attr], reverse=reverse)
               for attr in ('area', 'width', 'height') for reverse in (False, True)]
     orders += [sorted(active, key=lambda i: srcs[i]['width'] * srcs[i]['height'], reverse=reverse)

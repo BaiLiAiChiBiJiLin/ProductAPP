@@ -9,12 +9,19 @@ from collections import Counter
 import math
 
 from nesting_common import (
+    MAX_LOOKAHEAD_TYPES,
+    ORTHO_ALL,
     ORTHO_PAIRS,
+    _board_geometry_valid,
     board_quality_key,
+    compact_and_refill,
+    compact_board,
     fill_ortho_pockets,
     non_orthogonal_count,
     pack_one,
     pack_one_columns,
+    rasterize_placements,
+    select_best_board,
 )
 from nest_order_search import valid_single_board
 from nest_repeat_lots import improve_repeated_lots, template_key
@@ -61,13 +68,19 @@ def _repeat_candidates(remaining, srcs, baseline):
     return sorted({eligible[0], eligible[len(eligible) // 2], eligible[-1]})
 
 
-def _dense_frontier(candidates, srcs):
+def _dense_frontier(candidates, srcs, total_left=None):
     """Discard sparse layouts even when they could be repeated many times."""
     measured = [(placed, len(placed), _area(placed, srcs)) for placed in candidates if placed]
-    return [placed for placed, count, area in measured if not any(
-        other_count >= count and other_area >= area - 1e-7
-        and (other_count > count or other_area > area + 1e-7)
-        for _, other_count, other_area in measured)]
+    if not measured:
+        return []
+    max_area = max(area for _, _, area in measured)
+    area_floor = max_area * 0.88 - 1e-7
+    return [placed for placed, count, area in measured
+            if (area >= area_floor or (total_left is not None and count >= total_left))
+            and not any(
+                other_count >= count and other_area >= area - 1e-7
+                and (other_count > count or other_area > area + 1e-7)
+                for _, other_count, other_area in measured)]
 
 
 def _complete_repeat_template(job, args, sheet_limit, progress):
@@ -93,9 +106,10 @@ def _complete_repeat_template(job, args, sheet_limit, progress):
         choices = [choices[j * (len(choices) - 1) // 7] for j in range(8)]
     for repeat in choices:
         quota = [quantity // repeat for quantity in quantities]
-        for mode, order in [('top', 'large'), ('top', 'small'), ('low', 'mixed'), ('bl', 'balanced')]:
+        for mode, order in [('low', 'large'), ('top', 'large'), ('top', 'small'), ('low', 'mixed'), ('bl', 'balanced')]:
             remaining = quota.copy()
-            lookahead = max(2, args.lookahead) if sum(q > 0 for q in quota) > 1 and order in ('large', 'balanced') else max(1, args.lookahead)
+            quota_types = sum(q > 0 for q in quota)
+            lookahead = max(2, args.lookahead) if 1 < quota_types <= MAX_LOOKAHEAD_TYPES and order in ('large', 'balanced') else max(1, args.lookahead)
             placed = pack_one(
                 srcs, job['bank'], remaining, args.board_width, args.board_height,
                 args.gap, args.margin, args.resolution, args.seed, mode, order,
@@ -157,6 +171,132 @@ def _complete_repeat_template(job, args, sheet_limit, progress):
     return None
 
 
+def _absorb_tail_sheet(srcs, bank, boards, args, progress=None):
+    """Eliminate a sparse single-copy tail sheet without adding cutting layouts.
+
+    Tries (1) compacting a receiver board and inserting all tail items into the
+    freed space, and (2) repacking ``tail + 1 copy of receiver`` onto a single
+    board via diverse row/column/oblique modes plus continuous compaction.
+    """
+    if len(boards) < 2 or any('poly' not in s for s in srcs):
+        return boards
+    board_area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
+    if board_area <= 0:
+        return boards
+    current = list(boards)
+    changed = False
+    for round_no in range(2):
+        if len(current) < 2:
+            break
+        groups = {}
+        for idx, board in enumerate(current):
+            groups.setdefault(template_key(board), []).append(idx)
+        single_tails = sorted(
+            (idxs[0] for idxs in groups.values() if len(idxs) == 1),
+            key=lambda idx: (_area(current[idx], srcs), len(current[idx])))
+        if not single_tails:
+            break
+        tail_idx = single_tails[0]
+        tail_board = current[tail_idx]
+        tail_area = _area(tail_board, srcs)
+        if tail_area > 0.35 * board_area:
+            break
+        tail_counts = _counts(tail_board)
+        # Prefer 1-copy receivers first (eliminates both a sheet and a layout),
+        # then multi-copy receivers by ascending area (eliminates a sheet, keeps layout count).
+        receiver_groups = sorted(
+            (idxs for idxs in groups.values() if tail_idx not in idxs),
+            key=lambda idxs: (len(idxs) > 1, _area(current[idxs[0]], srcs), len(idxs)))[:4]
+        absorbed = False
+        for r_no, idxs in enumerate(receiver_groups):
+            recv_idx = idxs[0]
+            recv_board = current[recv_idx]
+            combined_area = tail_area + _area(recv_board, srcs)
+            if combined_area > 0.96 * board_area:
+                continue
+            combined_counts = _counts(recv_board) + tail_counts
+            combined_qty = [combined_counts[i] for i in range(len(srcs))]
+
+            # Attempt 1: compact receiver board and insert all tail items into freed space.
+            compacted, moved = compact_board(
+                srcs, recv_board, args.board_width, args.board_height, args.gap, args.margin, passes=2)
+            base_recv = compacted if moved >= 0.4 else recv_board
+            try:
+                occ = rasterize_placements(
+                    srcs, base_recv, args.board_width, args.board_height,
+                    args.gap, args.margin, args.resolution, bank=None if moved >= 0.4 else bank)
+                for m_idx, (mode, order_mode) in enumerate((('low', 'large'), ('top', 'small'))):
+                    rem = [tail_counts[i] for i in range(len(srcs))]
+                    extra = pack_one(
+                        srcs, bank, rem, args.board_width, args.board_height,
+                        args.gap, args.margin, args.resolution,
+                        args.seed + 7001 + round_no * 97 + r_no * 13 + m_idx,
+                        mode, order_mode, max(1, args.lookahead), initial_occupancy=occ)
+                    if not any(rem) and extra:
+                        merged = base_recv + extra
+                        if (_counts(merged) == combined_counts
+                                and _board_geometry_valid(srcs, merged, args.board_width, args.board_height,
+                                                          args.gap, args.margin)):
+                            next_boards = [b for k, b in enumerate(current) if k not in (tail_idx, recv_idx)]
+                            next_boards.append(merged)
+                            current = next_boards
+                            absorbed = True
+                            break
+            except MemoryError:
+                pass
+            if absorbed:
+                break
+
+            # Attempt 2: full 2-to-1 single-sheet repack with diverse modes + compact_and_refill.
+            active_srcs = [s for s in srcs if combined_qty[s['i']] > 0]
+            la = max(2, args.lookahead) if 1 < len(active_srcs) <= MAX_LOOKAHEAD_TYPES else max(1, args.lookahead)
+            repack_modes = (
+                ('top', 'large', False, ORTHO_ALL),
+                ('top', 'large', False, None),
+                ('low', 'large', False, None),
+                ('top', 'large', True, None),
+                ('bl', 'mixed', False, None),
+                ('low', 'large', True, None),
+            )
+            for v_idx, (mode, order_mode, use_cols, angles_filter) in enumerate(repack_modes):
+                rem = list(combined_qty)
+                seed = args.seed + 8111 + round_no * 131 + r_no * 19 + v_idx
+                try:
+                    if use_cols:
+                        placed = pack_one_columns(
+                            active_srcs, bank, rem, args.board_width, args.board_height,
+                            args.gap, args.margin, args.resolution, seed, mode, order_mode, la,
+                            allowed_angles=angles_filter)
+                    else:
+                        placed = pack_one(
+                            active_srcs, bank, rem, args.board_width, args.board_height,
+                            args.gap, args.margin, args.resolution, seed, mode, order_mode, la,
+                            allowed_angles=angles_filter)
+                except MemoryError:
+                    continue
+                if placed and any(rem):
+                    rem_area = sum(srcs[i]['area'] * q for i, q in enumerate(rem) if q > 0)
+                    if rem_area <= 0.20 * board_area:
+                        placed = compact_and_refill(
+                            srcs, bank, placed, rem, args.board_width, args.board_height,
+                            args.gap, args.margin, args.resolution, seed + 29,
+                            order_mode, la)
+                if (not any(rem) and placed and _counts(placed) == combined_counts
+                        and _board_geometry_valid(srcs, placed, args.board_width, args.board_height,
+                                                  args.gap, args.margin)):
+                    next_boards = [b for k, b in enumerate(current) if k not in (tail_idx, recv_idx)]
+                    next_boards.append(placed)
+                    current = next_boards
+                    absorbed = True
+                    break
+            if absorbed:
+                break
+        if not absorbed:
+            break
+        changed = True
+    return current if changed else boards
+
+
 def pack_uniform_boards(job, args, progress=None):
     """Fill boards, reuse dense layouts, then continue with exact remainders.
 
@@ -210,55 +350,91 @@ def pack_uniform_boards(job, args, progress=None):
         # Compare row, column, large-first + lookahead (for mixed shapes/sizes),
         # and fast same-axis orthogonal candidates so neither row bias, single-SKU
         # monopolization, nor angle mixing traps the main uniform loop.
-        active_now = sum(q > 0 for q in remaining) > 1
-        mix_lookahead = max(2, args.lookahead) if active_now else max(1, args.lookahead)
-        base_trials = [search(remaining, 1)]
-        if active_now:
-            base_trials.append(search(remaining, 1, 'top', 'large', lookahead=mix_lookahead))
-            base_trials.append(search(remaining, 1, 'top', 'balanced', lookahead=mix_lookahead))
-        if len(base_trials[0]) != left:
-            if has_variants:
-                for pair in ORTHO_PAIRS:
-                    base_trials.append(search(remaining, 1, 'top', 'large' if active_now else 'small', allowed_angles=pair))
-            base_trials.append(search(remaining, 1, 'top', 'large' if active_now else 'small', columns=True))
-        base_trials = [trial for trial in base_trials if trial]
-        if not base_trials:
-            raise SystemExit('No remaining item fits; check its contour, size and gap')
-        baseline = max(base_trials, key=lambda p: board_quality_key(p, srcs_by_id))
-        candidates = list(base_trials)
+        active_count = sum(q > 0 for q in remaining)
+        active_now = active_count > 1
+        mix_lookahead = max(2, args.lookahead) if 1 < active_count <= MAX_LOOKAHEAD_TYPES else max(1, args.lookahead)
+        base_trials = []
+        primary_order = 'large' if active_now else 'small'
+        if has_variants:
+            ortho_first = search(remaining, 1, 'top', primary_order, allowed_angles=ORTHO_ALL)
+            if ortho_first:
+                base_trials.append(ortho_first)
+        # If clean orthogonal large-first already fits every remaining item (tail board),
+        # keep it immediately instead of running crooked/small-first trials.
+        if base_trials and len(base_trials[0]) == left:
+            baseline = base_trials[0]
+            candidates = list(base_trials)
+        else:
+            base_trials.append(search(remaining, 1, 'top', primary_order, lookahead=mix_lookahead))
+            if active_now:
+                base_trials.append(search(remaining, 1, 'low', 'large', lookahead=mix_lookahead))
+                if active_count <= MAX_LOOKAHEAD_TYPES:
+                    base_trials.append(search(remaining, 1, 'top', 'balanced', lookahead=mix_lookahead))
+                base_trials.append(search(remaining, 1, 'top', 'small'))
+            if not any(len(t) == left for t in base_trials if t):
+                if has_variants and active_count <= 4:
+                    for pair in ORTHO_PAIRS:
+                        base_trials.append(search(remaining, 1, 'top', primary_order, allowed_angles=pair))
+                base_trials.append(search(remaining, 1, 'top', primary_order, columns=True))
+            base_trials = [trial for trial in base_trials if trial]
+            if not base_trials:
+                raise SystemExit('No remaining item fits; check its contour, size and gap')
+            baseline = select_best_board([(t,) for t in base_trials], srcs_by_id)[0]
+            candidates = list(base_trials)
         if len(baseline) != left:
             for repeat in _repeat_candidates(remaining, srcs, baseline):
                 quota = [quantity // repeat for quantity in remaining]
-                quota_multi = sum(q > 0 for q in quota) > 1
-                row_cand = search(quota, repeat, 'top', 'large' if quota_multi else 'small',
-                                  lookahead=max(2, args.lookahead) if quota_multi else None)
-                candidates.append(row_cand)
-                best_for_quota = len(row_cand)
-                if quota_multi and best_for_quota < sum(quota):
-                    small_cand = search(quota, repeat, 'top', 'small', lookahead=max(2, args.lookahead))
-                    candidates.append(small_cand)
-                    best_for_quota = max(best_for_quota, len(small_cand))
+                quota_types = sum(q > 0 for q in quota)
+                quota_multi = quota_types > 1
+                quota_order = 'large' if quota_multi else 'small'
+                quota_lookahead = max(2, args.lookahead) if 1 < quota_types <= MAX_LOOKAHEAD_TYPES else None
+                best_for_quota = 0
+                if has_variants:
+                    ortho_q = search(quota, repeat, 'top', quota_order, allowed_angles=ORTHO_ALL)
+                    candidates.append(ortho_q)
+                    best_for_quota = len(ortho_q)
                 if best_for_quota < sum(quota):
-                    if has_variants:
+                    row_cand = search(quota, repeat, 'top', quota_order, lookahead=quota_lookahead)
+                    candidates.append(row_cand)
+                    best_for_quota = max(best_for_quota, len(row_cand))
+                if quota_multi and best_for_quota < sum(quota):
+                    low_cand = search(quota, repeat, 'low', 'large', lookahead=quota_lookahead)
+                    candidates.append(low_cand)
+                    best_for_quota = max(best_for_quota, len(low_cand))
+                if best_for_quota < sum(quota):
+                    if has_variants and quota_types <= 4:
                         for pair in ORTHO_PAIRS:
-                            ortho_cand = search(quota, repeat, 'top', 'large' if quota_multi else 'small', allowed_angles=pair)
+                            ortho_cand = search(quota, repeat, 'top', quota_order, allowed_angles=pair)
                             candidates.append(ortho_cand)
                             best_for_quota = max(best_for_quota, len(ortho_cand))
                     if best_for_quota < sum(quota):
-                        candidates.append(search(quota, repeat, 'top', 'large' if quota_multi else 'small', columns=True))
+                        candidates.append(search(quota, repeat, 'top', quota_order, columns=True))
             # Try a second direction/order with the same cached geometry.
-            promising = max(_dense_frontier(candidates, srcs),
+            promising = max(_dense_frontier(candidates, srcs, left),
                             key=lambda p: (_repeat_count(p, remaining), round(_area(p, srcs), 4), len(p), -non_orthogonal_count(p)))
             repeat = _repeat_count(promising, remaining)
             quota = [q // repeat for q in remaining]
             candidates.append(search(quota, repeat, 'low', 'mixed', lookahead=mix_lookahead if active_now else None))
-            if active_now:
-                candidates.append(search(quota, repeat, 'top', 'large', lookahead=mix_lookahead))
-        frontier = _dense_frontier(candidates, srcs)
-        chosen = max(frontier, key=lambda p: (_repeat_count(p, remaining), round(_area(p, srcs), 4), len(p), -non_orthogonal_count(p)))
+        frontier = _dense_frontier(candidates, srcs, left)
+        # Group frontier by best repeat count, then prefer clean orthogonal layouts
+        # whenever their area is within 1.5% of an oblique layout at the same repeat.
+        max_repeat = max(_repeat_count(p, remaining) for p in frontier)
+        top_repeat_pool = [p for p in frontier if _repeat_count(p, remaining) == max_repeat]
+        chosen = select_best_board([(p,) for p in top_repeat_pool], srcs_by_id)[0]
         repeat = _repeat_count(chosen, remaining)
         if repeat < 1:
             raise RuntimeError('Template quantities exceed the remaining demand')
+        chosen_counts = _counts(chosen)
+        rem_for_repeat = [remaining[i] // repeat - chosen_counts[i] for i in range(len(srcs))]
+        if any(rem_for_repeat):
+            refilled = compact_and_refill(
+                srcs, bank, chosen, rem_for_repeat, args.board_width, args.board_height,
+                args.gap, args.margin, args.resolution, args.seed + template_no * 101 + 37,
+                primary_order, mix_lookahead)
+            if (board_quality_key(refilled, srcs_by_id) > board_quality_key(chosen, srcs_by_id)
+                    and _repeat_count(refilled, remaining) >= repeat):
+                chosen = refilled
+                repeat = _repeat_count(chosen, remaining)
         for i, count in _counts(chosen).items():
             remaining[i] -= count * repeat
         boards.extend([chosen] * repeat)
@@ -284,7 +460,9 @@ def pack_uniform_boards(job, args, progress=None):
     # groups; the original all-artwork mixed plan remains a candidate.
     improved = improve_shape_groups(job, args, boards, progress)
     improved = improve_repeat_portfolio(job, args, improved, progress)
-    improved = improve_repeated_lots(job, args, improved, progress)
+    if not job.get('_skipRepeatedLots'):
+        improved = improve_repeated_lots(job, args, improved, progress)
+    improved = _absorb_tail_sheet(srcs, bank, improved, args, progress)
     if improved is not boards:
         grouped = {}
         for board in improved:

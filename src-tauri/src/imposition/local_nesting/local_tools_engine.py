@@ -73,11 +73,86 @@ def _positive(value, label):
     return value
 
 
+BASELINE_CACHE_TTL_SECONDS = 600
+BASELINE_CACHE_MAX_FILES = 24
+_CODE_FINGERPRINT_CACHE = None
+
+
 def _cache_directory():
     base = Path(os.environ.get("LOCALAPPDATA", str(ROOT / ".tools")))
     result = base / "PrintFlow" / "nesting" / "local-tools-v3"
     result.mkdir(parents=True, exist_ok=True)
     return result
+
+
+def _code_fingerprint():
+    global _CODE_FINGERPRINT_CACHE
+    if _CODE_FINGERPRINT_CACHE is None:
+        folder = Path(__file__).resolve().parent
+        entries = []
+        for path in sorted(folder.glob("*.py")):
+            try:
+                st = path.stat()
+                entries.append(f"{path.name}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                pass
+        _CODE_FINGERPRINT_CACHE = hashlib.sha256("|".join(entries).encode()).hexdigest()[:16]
+    return _CODE_FINGERPRINT_CACHE
+
+
+def _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only):
+    payload = [
+        _code_fingerprint(),
+        round(float(args.board_width), 6), round(float(args.board_height), 6),
+        round(float(args.gap), 6), round(float(args.margin), 6),
+        round(float(args.resolution), 6), int(args.seed), int(args.runs), int(args.lookahead),
+        bool(allow_base_mixing), bool(line_only),
+        [[s["digest"], int(q), bool(s.get("line_only", False))] for s, q in zip(srcs, group_quantities)],
+    ]
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _save_baseline_cache(cache, key, strategy, boards, search_core):
+    try:
+        folder = cache / "_baselines"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{strategy}_{key}.json"
+        temp = folder / f".{strategy}_{key}.{os.getpid()}.tmp"
+        temp.write_text(json.dumps(dict(savedAt=time.time(), boards=boards, searchCore=search_core),
+                                   separators=(",", ":")), encoding="utf-8")
+        os.replace(temp, target)
+        files = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in files[BASELINE_CACHE_MAX_FILES:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _load_baseline_cache(cache, key, strategy):
+    try:
+        target = cache / "_baselines" / f"{strategy}_{key}.json"
+        if not target.is_file():
+            return None, None
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("savedAt", 0)) > BASELINE_CACHE_TTL_SECONDS:
+            return None, None
+        cached_core = data.get("searchCore") or {}
+        requested = os.environ.get("PRINTFLOW_NESTING_CORE", "auto").strip().lower()
+        backend = cached_core.get("backend")
+        if requested == "python" and backend != "python":
+            return None, None
+        if requested in ("rust", "auto") and backend != "rust":
+            return None, None
+        boards = data.get("boards")
+        if not isinstance(boards, list) or not boards:
+            return None, None
+        return boards, cached_core
+    except (OSError, ValueError, TypeError):
+        return None, None
 
 
 def _source(item, index, cache):
@@ -296,21 +371,36 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
 
             progress.emit("search", f"{label}：{group_total} 张；共用唯一轮廓缓存",
                           completed, total, 25 + 65 * completed / max(1, total), True)
+            group_key = _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only)
+            validate_group = lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing)
             if strategy == "combined":
+                precomputed = {}
+                reused_core = None
+                for base_name in ("uniform", "material"):
+                    cached_boards, cached_core = _load_baseline_cache(cache, group_key, base_name)
+                    if cached_boards is not None:
+                        precomputed[base_name] = cached_boards
+                        reused_core = reused_core or cached_core
                 group_boards = pack_combined_boards(
                     group_job, args, group_progress, origin=(left, top),
-                    validate=lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing))
+                    validate=validate_group, precomputed=precomputed or None)
+                if reused_core is not None and isinstance(bank, MaskBank) and not hasattr(bank, "_native_status"):
+                    bank._native_status = dict(reused_core)
                 combined_diagnostics["mixed" if allow_base_mixing else ("lineOnly" if line_only else "other")] = group_job.get("combinedDiagnostics", {})
             elif strategy == "uniform":
                 def uniform_progress(template, repeat, count, remaining):
                     group_progress(f"方案 {template + 1}：尝试复用 {repeat} 块，单板已放 {count} 张；尚余 {remaining} 张",
                                    group_total - remaining, group_total)
                 group_boards, _, _ = pack_uniform_boards(group_job, args, uniform_progress)
+                validate_group(group_boards)
+                _save_baseline_cache(cache, group_key, "uniform", group_boards, core_status(bank))
             else:
                 def material_progress(board, attempt, count, remaining):
                     group_progress(f"第 {board + 1} 块板材，第 {attempt} 次试排：当前放入 {count} 张；尚余 {remaining} 张",
                                    group_total - remaining - count, group_total)
                 group_boards = pack_material_boards(srcs, bank, group_quantities, args, progress=material_progress)
+                validate_group(group_boards)
+                _save_baseline_cache(cache, group_key, "material", group_boards, core_status(bank))
             boards.extend(group_boards)
             completed += group_total
     progress.emit("validation", "验证真实轮廓间距、完整图片边界和 QT 数量", total, total, 93, True)

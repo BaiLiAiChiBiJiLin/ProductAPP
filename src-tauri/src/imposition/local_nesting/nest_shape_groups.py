@@ -212,7 +212,8 @@ def improve_shape_groups(job, args, baseline, progress=None):
             bank=child_bank,
             quantities=child_quantities,
             _shapeGroupDepth=job.get('_shapeGroupDepth', 0) + 1,
-            _repeatPortfolioDepth=job.get('_repeatPortfolioDepth', 0),
+            _repeatPortfolioDepth=1,
+            _skipRepeatedLots=active_count > 16,
         )
         if isinstance(bank, MaskBank):
             bank._active_child_bank = child_bank

@@ -40,9 +40,14 @@ def repeated_pattern_lots(job, args, quota, sheet_limit, diagnostics, progress=N
         diagnostics['areaPruned'] += 1
         return
     tail_cache, near_full = {}, {}
-    variants = [(mode, order, args.lookahead, False, None) for mode, order in VARIANTS]
-    if args.lookahead != 1:
-        variants += [(mode, order, 1, False, None) for mode, order in VARIANTS]
+    active_types = sum(q > 0 for q in quota)
+    base_variants = VARIANTS if active_types <= 12 else (
+        ('top', 'large'), ('top', 'small'), ('bl', 'large'),
+        ('low', 'small'), ('bl', 'mixed'), ('low', 'mixed'),
+    )
+    variants = [(mode, order, args.lookahead, False, None) for mode, order in base_variants]
+    if args.lookahead != 1 and active_types <= 12:
+        variants += [(mode, order, 1, False, None) for mode, order in base_variants]
     # Include column-first and fast orthogonal-pair head trials so subpatterns
     # never miss rotated column layouts on tight margins.
     multi = sum(q > 0 for q in quota) > 1

@@ -11,7 +11,10 @@ import math
 from shapely import affinity
 
 from nesting_common import (
+    ORTHO_ALL,
     ORTHO_VERTICAL,
+    compact_and_refill,
+    compact_board,
     non_orthogonal_count,
     pack_material_boards,
     pack_one,
@@ -174,22 +177,54 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     best = baseline
     best_rank = scorer.rank(best)
     best_score = scorer.score(best)
+    active_total = sum(q > 0 for q in quantities)
+    effective_max = min(max_searches, 12) if (max_searches == MAX_REPAIR_SEARCHES and active_total > 12) else max_searches
+    board_area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
     searches, accepted = 0, 0
     failures = []
+    occ_cache = {}
+    compact_cache = {}
+
+    def _board_occ(board):
+        key = _art_key(board)
+        if key not in occ_cache:
+            occ_cache[key] = occupied_grid(srcs, board, args, bank=bank)
+        return occ_cache[key]
+
+    def _board_compact_occ(board):
+        key = _art_key(board)
+        if key not in compact_cache:
+            compacted, moved = compact_board(
+                srcs, board, args.board_width, args.board_height,
+                args.gap, args.margin, passes=2)
+            if moved >= 0.4:
+                compact_cache[key] = (compacted, occupied_grid(srcs, compacted, args))
+            else:
+                compact_cache[key] = None
+        return compact_cache[key]
+
     for round_index in range(MAX_REPAIR_ROUNDS):
         improved = False
         if len(best) < 2:
             break
         for donors in _donor_sets(best, srcs):
-            if searches >= max_searches:
+            if searches >= effective_max:
                 break
             donor_set = set(donors)
+            donor_area = sum(_area(best[index], srcs) for index in donors)
             receiver_order = sorted(_template_groups(best, (index for index in range(len(best)) if index not in donor_set)),
                                     key=lambda indices: (_area(best[indices[0]], srcs), len(best[indices[0]]), indices[0]))[:MAX_RECEIVERS]
             if not receiver_order:
                 continue
-            for mode, order_mode in [('top', 'small'), ('low', 'large')]:
-                if searches >= max_searches:
+            receiver_caps = [
+                max(0.0, 0.96 * board_area - _area(best[indices[0]], srcs)) * len(indices)
+                for indices in receiver_order
+            ]
+            if board_area > 0 and donor_area > sum(receiver_caps) + 1e-6:
+                continue
+            allow_compact = board_area > 0 and donor_area <= 0.30 * board_area
+            for mode_idx, (mode, order_mode) in enumerate([('low', 'large'), ('top', 'small')]):
+                if searches >= effective_max:
                     break
                 remaining = [0] * len(srcs)
                 for index in donors:
@@ -197,24 +232,45 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                         remaining[placement['i']] += 1
                 candidate = list(best)
                 failed = False
-                for indices in receiver_order:
-                    if not any(remaining) or searches >= max_searches:
+                for r_pos, indices in enumerate(receiver_order):
+                    if not any(remaining) or searches >= effective_max:
+                        break
+                    rem_area = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+                    if board_area > 0 and rem_area > sum(receiver_caps[r_pos:]) + 1e-6:
                         break
                     index = indices[0]
                     fixed = candidate[index]
                     before = list(remaining)
+                    active_donor_srcs = [s for s in srcs if remaining[s['i']] > 0]
                     searches += 1
                     if progress:
-                        progress(f'综合优化第 {round_index + 1} 轮：将 {len(donors)} 块尾板的余量补入已有版式空隙（搜索 {searches}/{max_searches}）',
-                                 searches, max_searches)
+                        progress(f'综合优化第 {round_index + 1} 轮：将 {len(donors)} 块尾板的余量补入已有版式空隙（搜索 {searches}/{effective_max}）',
+                                 searches, effective_max)
                     try:
-                        occupancy = occupied_grid(srcs, fixed, args)
-                        additions = pack_one(srcs, bank, remaining, args.board_width, args.board_height,
+                        occupancy = _board_occ(fixed)
+                        additions = pack_one(active_donor_srcs, bank, remaining, args.board_width, args.board_height,
                                              args.gap, args.margin, args.resolution, args.seed + searches,
                                              mode, order_mode, max(1, args.lookahead),
                                              initial_occupancy=occupancy)
+                        base_board = fixed
+                        # Only compact the receiver board for genuine sparse tails (<=30% board area)
+                        # so full/dense donors never pay double search + compaction cost.
+                        if allow_compact and any(remaining) and len(fixed) >= 2:
+                            cached_compact = _board_compact_occ(fixed)
+                            if cached_compact is not None:
+                                compacted, occ_compact = cached_compact
+                                rem_compact = list(before)
+                                add_compact = pack_one(
+                                    active_donor_srcs, bank, rem_compact, args.board_width, args.board_height,
+                                    args.gap, args.margin, args.resolution, args.seed + searches + 313,
+                                    mode, order_mode, max(1, args.lookahead),
+                                    initial_occupancy=occ_compact)
+                                if add_compact and sum(rem_compact) < sum(remaining):
+                                    base_board = compacted
+                                    additions = add_compact
+                                    remaining[:] = rem_compact
                         if additions:
-                            touched = fixed + additions
+                            touched = base_board + additions
                             validate([touched])
                             counts = Counter(p['i'] for p in additions)
                             repeat = min(len(indices), min(before[i] // count for i, count in counts.items()))
@@ -228,6 +284,12 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                         failed = True
                         break
                 if failed or any(remaining):
+                    # On high-SKU jobs, if the first pass could not absorb even half of donor area,
+                    # the alternate ordering will not suddenly fit the entire donor board either.
+                    if not failed and mode_idx == 0 and active_total > 12 and donor_area > 0:
+                        leftover_area = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+                        if leftover_area > 0.5 * donor_area:
+                            break
                     continue
                 candidate = [board for index, board in enumerate(candidate) if index not in donor_set]
                 try:
@@ -241,11 +303,11 @@ def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                     improved = True
                     accepted += 1
                     if progress:
-                        progress(f'已改进：{best_score[1]} 块板材 + {best_score[2]} 套切割布局，综合评分 {best_score[0]}', searches, max_searches)
+                        progress(f'已改进：{best_score[1]} 块板材 + {best_score[2]} 套切割布局，综合评分 {best_score[0]}', searches, effective_max)
                     break
             if improved:
                 break
-        if not improved or searches >= max_searches:
+        if not improved or searches >= effective_max:
             break
     if diagnostics is not None:
         diagnostics.update(seededSearches=searches, acceptedRepairs=accepted, rejectedCandidates=len(failures), final=scorer.metrics(best))
@@ -281,6 +343,11 @@ def _template_neighborhoods(boards, srcs, board_area):
                     candidates.add(tuple(sorted(indices)))
             if len(repeats) >= 2:
                 candidates.add(tuple(sorted({tails[left][0], tails[right][0], repeats[0][0], repeats[1][0]})))
+    # Consolidate two smaller repeated templates (e.g. 2+2 -> 4) into one template.
+    for left in range(len(repeats)):
+        for right in range(left + 1, len(repeats)):
+            if len(repeats[left]) + len(repeats[right]) <= 5:
+                candidates.add(tuple(sorted([*repeats[left], *repeats[right]])))
     if len(tails) >= 3:
         three_tails = {group[0] for group in tails[:3]}
         candidates.add(tuple(sorted(three_tails)))
@@ -322,50 +389,71 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     _validate_complete(srcs, quantities, baseline, validate)
     scorer = CuttingScore(srcs, origin)
     best, best_rank, best_score = baseline, scorer.rank(baseline), scorer.score(baseline)
+    active_total = sum(q > 0 for q in quantities)
+    effective_max = min(max_searches, 32) if (max_searches == MAX_TEMPLATE_SEARCHES and active_total > 12) else max_searches
+    board_area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
     searches = accepted = rejected = complete_rejected = 0
     complete_scores = []
     improvements = []
+    failed_trials = set()
     # (mode, order, lookahead, first_repeat, use_columns, allowed_angles)
+    la = 2 if active_total <= 6 else 1
     variants = [
-        ('top', 'large', 1, 1, False, None),
-        ('top', 'large', 1, 2, False, None),
-        ('top', 'large', 1, 2, True, None),
-        ('top', 'large', 1, 2, False, ORTHO_VERTICAL),
-        ('bl', 'mixed', 2, 1, False, None),
-        ('low', 'large', 2, 2, False, None),
+        ('top', 'large', la, 1, False, ORTHO_ALL),
+        ('top', 'large', la, 1, False, None),
+        ('low', 'large', la, 1, False, None),
+        ('top', 'large', la, 1, True, None),
+        ('bl', 'mixed', la, 1, False, None),
+        ('top', 'large', la, 2, False, ORTHO_ALL),
+        ('top', 'large', la, 2, False, None),
+        ('low', 'large', la, 2, False, None),
+        ('top', 'large', la, 4, False, ORTHO_ALL),
+        ('top', 'large', la, 2, True, None),
+        ('top', 'large', la, 2, False, ORTHO_VERTICAL),
     ]
-    while searches < max_searches and len(best) > 1:
+    while searches < effective_max and len(best) > 1:
         neighborhoods = _template_neighborhoods(best, srcs, args.board_width * args.board_height)
         improved = False
         for variant, (mode, order, lookahead, first_repeat, use_columns, allowed_angles) in enumerate(variants):
             for indices in neighborhoods:
-                if searches >= max_searches:
+                if searches >= effective_max:
                     break
+                distinct_released = len({_art_key(best[index]) for index in indices})
+                if first_repeat >= 2 and len(indices) < first_repeat:
+                    continue
+                if first_repeat >= 2 and len(indices) == 2 and distinct_released < 2:
+                    continue
                 remaining = [0] * len(srcs)
                 for index in indices:
                     for placement in best[index]:
                         remaining[placement['i']] += 1
+                trial_sig = (tuple(remaining), mode, order, lookahead, first_repeat, use_columns, allowed_angles)
+                if trial_sig in failed_trials:
+                    continue
                 active_sources = [source for source in srcs if remaining[source['i']]]
-                distinct_released = len({_art_key(best[index]) for index in indices})
                 # Allow same-sheet-count consolidation when multiple distinct
                 # layouts are released; otherwise require removing at least one sheet.
                 max_replacement = len(indices) if (distinct_released >= 2 and first_repeat >= 2) else len(indices) - 1
                 replacement = []
                 failed = False
-                while any(remaining) and len(replacement) < max_replacement and searches < max_searches:
+                while any(remaining) and len(replacement) < max_replacement and searches < effective_max:
                     searches += 1
                     if progress:
-                        progress(f'模板重组：释放 {len(indices)} 块板材的位置，第 {variant + 1} 种排列；尚余 {sum(remaining)} QT（搜索 {searches}/{max_searches}）', searches, max_searches)
+                        progress(f'模板重组：释放 {len(indices)} 块板材的位置，第 {variant + 1} 种排列；尚余 {sum(remaining)} QT（搜索 {searches}/{effective_max}）', searches, effective_max)
                     before = list(remaining)
                     try:
                         trial = [quantity // first_repeat for quantity in remaining] if not replacement and first_repeat > 1 else list(remaining)
                         if not any(trial):
                             trial = list(remaining)
                         if use_columns:
-                            placed = pack_one_columns(
-                                active_sources, bank, trial, args.board_width, args.board_height,
+                            transposed_angles = None if allowed_angles is None else tuple(
+                                (float(angle) - 90.0) % 360.0 for angle in allowed_angles)
+                            raw = pack_one(
+                                active_sources, bank, trial, args.board_height, args.board_width,
                                 args.gap, args.margin, args.resolution, args.seed + 1009 * variant,
-                                mode, order, lookahead, allowed_angles=allowed_angles)
+                                mode, order, lookahead, allowed_angles=transposed_angles)
+                            placed = [dict(p, angle=(p['angle'] + 90) % 360,
+                                           tx=args.board_width - p['ty'], ty=p['tx']) for p in raw]
                         else:
                             placed = pack_one(
                                 active_sources, bank, trial, args.board_width, args.board_height,
@@ -379,12 +467,28 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                         repeat = min(max_replacement - len(replacement), min(before[i] // count for i, count in counts.items()))
                         for i, count in counts.items():
                             remaining[i] -= count * repeat
+                        # On the last allowed replacement sheet, try continuous compaction
+                        # to swallow a small leftover tail and complete the sheet reduction.
+                        if (any(remaining) and repeat == 1
+                                and len(replacement) + 1 == max_replacement):
+                            rem_area = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+                            if rem_area <= 0.22 * board_area:
+                                rem_rescue = list(remaining)
+                                rescued = compact_and_refill(
+                                    srcs, bank, placed, rem_rescue, args.board_width, args.board_height,
+                                    args.gap, args.margin, args.resolution, args.seed + 1009 * variant + 71,
+                                    order, lookahead)
+                                if len(rescued) > len(placed):
+                                    validate([rescued])
+                                    placed = rescued
+                                    remaining[:] = rem_rescue
                         replacement.extend([placed] * repeat)
                     except (Exception, SystemExit):
                         rejected += 1
                         failed = True
                         break
                 if failed or any(remaining):
+                    failed_trials.add(trial_sig)
                     continue
                 removed = set(indices)
                 candidate = [board for i, board in enumerate(best) if i not in removed] + replacement
@@ -392,6 +496,7 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                     _validate_complete(srcs, quantities, candidate, validate)
                 except (Exception, SystemExit):
                     rejected += 1
+                    failed_trials.add(trial_sig)
                     continue
                 candidate_rank = scorer.rank(candidate)
                 candidate_score = scorer.score(candidate)
@@ -405,10 +510,11 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
                     improvements.append(dict(search=searches, releasedSheets=len(indices), replacementSheets=len(replacement),
                                              sheets=best_score[1], cuttingLayouts=best_score[2], score=best_score[0]))
                     if progress:
-                        progress(f'模板重组已改进：{best_score[1]} 块板材，{best_score[2]} 套切割布局，综合评分 {best_score[0]}', searches, max_searches)
+                        progress(f'模板重组已改进：{best_score[1]} 块板材，{best_score[2]} 套切割布局，综合评分 {best_score[0]}', searches, effective_max)
                     break
+                failed_trials.add(trial_sig)
                 complete_rejected += 1
-            if improved or searches >= max_searches:
+            if improved or searches >= effective_max:
                 break
         if not improved:
             break
@@ -419,8 +525,8 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     return best
 
 
-def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.)):
-    """Generate both real baselines, then seek a better legal 60:40 plan."""
+def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.), precomputed=None):
+    """Generate both real baselines (or reuse validated precomputed ones), then seek a better legal 60:40 plan."""
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     if not any(quantities):
         return []
@@ -443,9 +549,24 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.))
         if progress:
             progress('搜索进度 · ' + detail, progress_done, 1000)
 
+    reused_baselines = []
     for phase, strategy in enumerate(('uniform', 'material')):
         phase_start, phase_end = phase * 400, (phase + 1) * 400
         name = '切割方案优先基线' if strategy == 'uniform' else '节省板材基线'
+        cached_candidate = precomputed.get(strategy) if isinstance(precomputed, dict) else None
+        if cached_candidate is not None:
+            try:
+                _validate_complete(srcs, quantities, cached_candidate, validate)
+                candidate_rank = scorer.rank(cached_candidate)
+                candidate_score = scorer.score(cached_candidate)
+                diagnostics['baselines'][strategy] = scorer.metrics(cached_candidate)
+                if best_rank is None or candidate_rank < best_rank:
+                    best, best_rank, best_score = cached_candidate, candidate_rank, candidate_score
+                reused_baselines.append(strategy)
+                emit(f'{name}已直接复用并校验：{candidate_score[1]} 块板材，{candidate_score[2]} 套切割布局', phase_end)
+                continue
+            except (Exception, SystemExit):
+                pass
         emit(f'{name}：{total} QT 待排，复用同一份轮廓缓存', phase_start)
 
         def report(board_or_template, repeat_or_attempt, count, remaining):

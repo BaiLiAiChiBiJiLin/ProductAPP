@@ -64,6 +64,8 @@ def improve_repeat_portfolio(job, args, baseline, progress=None):
         return baseline
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     supports = _supports(quantities, srcs)
+    if sum(q > 0 for q in quantities) > 16:
+        supports = supports[:1]
     if not supports:
         return baseline
     from nest_combined import CuttingScore
@@ -106,6 +108,7 @@ def improve_repeat_portfolio(job, args, baseline, progress=None):
         with MaskBank({local_i: bank[global_i] for local_i, global_i in enumerate(indices)}) as child_bank:
             child_job = dict(srcs=child_sources, bank=child_bank, quantities=child_quantities,
                              _repeatPortfolioDepth=job.get('_repeatPortfolioDepth', 0) + 1,
+                             _shapeGroupDepth=1,
                              _globalSourceIndexes=indices)
             order_state = dict(remaining=order_remaining, cache={})
             child_bank._repeat_order_search = order_state
