@@ -476,7 +476,7 @@ fn list_jobs(
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let search = query.search.as_deref().unwrap_or("").trim();
     crate::shared_transfers::store::ensure_store(conn)?;
-    let condition = "WHERE status = 'pending' AND NOT EXISTS(SELECT 1 FROM shared_transfer_outbox o,json_each(o.record_ids,'$.jobs') x WHERE x.value=production_imposition_jobs.id AND o.status IN ('preparing','publishing','published','received','complete')) AND (?1 = '' OR instr(lower(customer_name || ' ' || output), lower(?1)) > 0)";
+    let condition = "WHERE status IN ('pending', 'imposing', 'completed') AND NOT EXISTS(SELECT 1 FROM shared_transfer_outbox o,json_each(o.record_ids,'$.jobs') x WHERE x.value=production_imposition_jobs.id AND o.status IN ('preparing','publishing','published','received','complete')) AND (?1 = '' OR instr(lower(customer_name || ' ' || output), lower(?1)) > 0)";
     let transaction = conn
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;

@@ -207,7 +207,7 @@ pub fn list(conn: &mut PooledConn, kind: &str, user: &str, args: &Value) -> Resu
     }
     let owner = if kind == "batch" { user } else { "" };
     let search = text(q, "search").trim();
-    let condition = "kind=? AND (?='' OR owner_id=?) AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT(name,' ',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(summary,'$.output')),''))))>0) AND (?='' OR saved_at>=?) AND (?='' OR saved_at<?) AND (kind<>'job' OR status='pending')";
+    let condition = "kind=? AND (?='' OR owner_id=?) AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT(name,' ',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(summary,'$.output')),''))))>0) AND (?='' OR saved_at>=?) AND (?='' OR saved_at<?) AND (kind<>'job' OR status IN ('pending','imposing','completed'))";
     let parameters = (kind, owner, owner, search, search, &from, &from, &to, &to);
     let mut tx = conn.start_transaction(TxOpts::default()).map_err(error)?;
     let total: u64 = tx
@@ -221,15 +221,47 @@ pub fn list(conn: &mut PooledConn, kind: &str, user: &str, args: &Value) -> Resu
         .as_u64()
         .unwrap_or(1)
         .clamp(1, total.saturating_sub(1) / size + 1);
-    let rows: Vec<(String,u64)> = tx.exec(format!("SELECT CAST(summary AS CHAR),version FROM pf_records WHERE {condition} ORDER BY saved_at DESC,id DESC LIMIT {size} OFFSET {}",(page-1)*size),parameters).map_err(error)?;
-    let records = rows
-        .into_iter()
-        .map(|(s, version)| {
-            let mut v = json_value(s)?;
-            v["version"] = json!(version);
-            Ok(v)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let records = if kind == "review" {
+        let review_condition = "r.kind=? AND (?='' OR r.owner_id=?) AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT(r.name,' ',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.summary,'$.output')),''))))>0) AND (?='' OR r.saved_at>=?) AND (?='' OR r.saved_at<?)";
+        let rows: Vec<(String, u64, Option<String>)> = tx
+            .exec(
+                format!(
+                    "SELECT CAST(r.summary AS CHAR), r.version, CASE WHEN j.status IS NOT NULL AND j.status != 'returned' THEN j.status END FROM pf_records r LEFT JOIN pf_records j ON j.kind = 'job' AND j.source_review_id = r.id WHERE {review_condition} ORDER BY r.saved_at DESC, r.id DESC LIMIT {size} OFFSET {}",
+                    (page - 1) * size
+                ),
+                parameters,
+            )
+            .map_err(error)?;
+        rows.into_iter()
+            .map(|(s, version, imposition_status)| {
+                let mut v = json_value(s)?;
+                v["version"] = json!(version);
+                if let Some(status) = imposition_status {
+                    v["impositionStatus"] = json!(status);
+                } else if let Some(obj) = v.as_object_mut() {
+                    obj.remove("impositionStatus");
+                }
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let rows: Vec<(String, u64)> = tx
+            .exec(
+                format!(
+                    "SELECT CAST(summary AS CHAR),version FROM pf_records WHERE {condition} ORDER BY saved_at DESC,id DESC LIMIT {size} OFFSET {}",
+                    (page - 1) * size
+                ),
+                parameters,
+            )
+            .map_err(error)?;
+        rows.into_iter()
+            .map(|(s, version)| {
+                let mut v = json_value(s)?;
+                v["version"] = json!(version);
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
     tx.commit().map_err(error)?;
     Ok(json!({"records":records,"total":total,"page":page,"pageSize":size}))
 }

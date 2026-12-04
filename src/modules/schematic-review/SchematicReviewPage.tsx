@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Alert, Button, ConfigProvider, DatePicker, Dropdown, Input, Modal, Pagination, Table, Tag, theme } from 'antd'
 import zhCN from 'antd/es/locale/zh_CN'
@@ -7,6 +7,7 @@ import 'dayjs/locale/zh-cn'
 import { ChevronDown, RefreshCw } from 'lucide-react'
 import { deleteReviewRecord, listReviewRecords, loadReviewRecord, type PaymentStatus, type ReviewListResult, type SchematicReviewRecord, type SchematicReviewSummary } from './reviewRecords'
 import { submitReviewToImposition } from '../imposition/impositionRecords'
+import { useAutoImpositionState } from '../imposition/autoImpositionStore'
 import ModulePage from '../../components/ModulePage'
 import './schematic-review.css'
 
@@ -25,6 +26,17 @@ export default function SchematicReviewPage({ active, revision, working = false,
   const [refresh, setRefresh] = useState(0)
   const operationLock = useRef(false)
   const editGeneration = useRef(0)
+  const autoImposition = useAutoImpositionState()
+  const taskStageSignature = useMemo(
+    () => autoImposition.tasks.map(task => `${task.id}:${task.stage}`).join('|'),
+    [autoImposition.tasks],
+  )
+  const lastTaskStageSignature = useRef(taskStageSignature)
+  useEffect(() => {
+    if (lastTaskStageSignature.current === taskStageSignature) return
+    lastTaskStageSignature.current = taskStageSignature
+    if (active) setRefresh(value => value + 1)
+  }, [active, taskStageSignature])
   useEffect(() => {
     // Switching modules cancels only navigation from an outstanding read;
     // mutations still finish and refresh their lists normally.
@@ -103,7 +115,7 @@ export default function SchematicReviewPage({ active, revision, working = false,
     setError('')
     try {
       const job = await submitReviewToImposition(id, paymentStatus)
-      setResult(current => ({ ...current, records: current.records.map(record => record.id === id ? { ...record, paymentStatus: job.paymentStatus, impositionJobId: job.id, returned: false } : record) }))
+      setResult(current => ({ ...current, records: current.records.map(record => record.id === id ? { ...record, paymentStatus: job.paymentStatus, impositionJobId: job.id, impositionStatus: job.status ?? 'pending', returned: false } : record) }))
       // Invalidate list requests that started before the stage transition.
       setRefresh(value => value + 1)
       onImpositionSubmitted?.()
@@ -129,7 +141,23 @@ export default function SchematicReviewPage({ active, revision, working = false,
           { title: '页数', dataIndex: 'pageCount', width: 70 },
           { title: '图片数', dataIndex: 'imageCount', width: 80 },
           { title: '格式', dataIndex: 'format', render: (value: string) => value === 'layout' ? '布局' : value.toUpperCase(), width: 75 },
-          { title: '状态', dataIndex: 'paymentStatus', width: 130, render: (value: PaymentStatus, record) => <Tag color={record.returned ? 'error' : record.impositionJobId ? value === 'paid' ? 'success' : 'orange' : 'error'}>{record.returned ? '被退回' : <>{value === 'paid' ? '付款' : '未付款'}{record.impositionJobId ? ' · 待拼版' : ''}</>}</Tag> },
+          { title: '状态', dataIndex: 'paymentStatus', width: 145, render: (value: PaymentStatus, record) => {
+            if (record.returned) return <Tag color="error">被退回</Tag>
+            if (!record.impositionJobId) return <Tag color="error">{value === 'paid' ? '付款' : '未付款'}</Tag>
+            const stageLabel = record.impositionStatus === 'imposing'
+              ? '拼版中'
+              : record.impositionStatus === 'completed'
+                ? '拼版完成'
+                : '待拼版'
+            const tagColor = value !== 'paid'
+              ? 'orange'
+              : record.impositionStatus === 'imposing'
+                ? 'warning'
+                : record.impositionStatus === 'completed'
+                  ? 'success'
+                  : 'processing'
+            return <Tag color={tagColor}>{`${value === 'paid' ? '付款' : '未付款'} · ${stageLabel}`}</Tag>
+          } },
           { title: '操作', key: 'actions', width: 205, fixed: 'right', render: (_, record) => <div className="schematic-review-actions">{record.impositionJobId ? <Button type="link" disabled={actionsDisabled} onClick={onImposition}>查看拼版</Button> : <>
             <Button type="link" aria-label="编辑" loading={editingId === record.id} disabled={actionsDisabled} onClick={() => void edit(record.id)}>编辑</Button>
             <Dropdown trigger={['click']} disabled={actionsDisabled} menu={{

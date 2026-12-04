@@ -25,6 +25,84 @@ const MAX_IRREGULAR_VERTICES_PER_ITEM: usize = 4_096;
 const MAX_OUTLINE_SVG_BYTES: u64 = 32 * 1024 * 1024;
 static IRREGULAR_SOLVER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static OUTLINE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CANCELLED_REQUESTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_REQUEST_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub const IMPOSITION_CANCELLED_ERROR: &str = "IMPOSITION_CANCELLED";
+
+fn cancelled_requests() -> &'static Mutex<HashSet<String>> {
+    CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn active_request_slot() -> &'static Mutex<Option<String>> {
+    ACTIVE_REQUEST_ID.get_or_init(|| Mutex::new(None))
+}
+
+fn mark_request_cancelled(request_id: Option<String>) -> bool {
+    let target = request_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| active_request_slot().lock().ok().and_then(|slot| slot.clone()));
+    let Some(id) = target else {
+        return false;
+    };
+    if let Ok(mut cancelled) = cancelled_requests().lock() {
+        cancelled.insert(id);
+        true
+    } else {
+        false
+    }
+}
+
+fn is_request_cancelled(request_id: Option<&str>) -> bool {
+    let Some(id) = request_id.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    cancelled_requests()
+        .lock()
+        .map(|cancelled| cancelled.contains(id))
+        .unwrap_or(false)
+}
+
+fn clear_request_state(request_id: Option<&str>) {
+    let Some(id) = request_id.filter(|value| !value.is_empty()) else {
+        return;
+    };
+    if let Ok(mut active) = active_request_slot().lock() {
+        if active.as_deref() == Some(id) {
+            *active = None;
+        }
+    }
+    if let Ok(mut cancelled) = cancelled_requests().lock() {
+        cancelled.remove(id);
+    }
+}
+
+struct ActiveRequestGuard {
+    request_id: Option<String>,
+}
+
+impl ActiveRequestGuard {
+    fn enter(request_id: Option<String>) -> Self {
+        let normalized = request_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(ref id) = normalized {
+            if let Ok(mut active) = active_request_slot().lock() {
+                *active = Some(id.clone());
+            }
+        }
+        Self {
+            request_id: normalized,
+        }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        clear_request_state(self.request_id.as_deref());
+    }
+}
 
 /// Progress is sent on a separate Tauri event so the nesting overlay can tell
 /// the user which expensive stage is running while the solver continues.  A
@@ -120,6 +198,9 @@ pub struct NestRequest {
     /// None selects half the available logical CPUs; bounded again by the core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_count: Option<u32>,
+    /// Optional client-assigned ID used to cancel an in-flight background solve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub items: Vec<NestItem>,
 }
 
@@ -382,10 +463,18 @@ fn pack_irregular_at_resource(
     progress: Option<&dyn Fn(IrregularProgressEvent)>,
     resource_dir: Option<&Path>,
 ) -> Result<NestResult, String> {
+    if is_request_cancelled(request.request_id.as_deref()) {
+        clear_request_state(request.request_id.as_deref());
+        return Err(IMPOSITION_CANCELLED_ERROR.into());
+    }
     let _solver_guard = IRREGULAR_SOLVER_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| "异形拼版计算锁已损坏".to_string())?;
+    let _active_request = ActiveRequestGuard::enter(request.request_id.clone());
+    if is_request_cancelled(request.request_id.as_deref()) {
+        return Err(IMPOSITION_CANCELLED_ERROR.into());
+    }
     if request.irregular_algorithm != "local-tools" {
         return Err(format!(
             "不支持的拼版算法：{}；当前仅支持本地拼版",
@@ -707,6 +796,9 @@ fn pack_local_irregular_at_root(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    if is_request_cancelled(request.request_id.as_deref()) {
+        return Err(IMPOSITION_CANCELLED_ERROR.into());
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("{algorithm} 适配器启动失败：{error}"))?;
@@ -718,7 +810,7 @@ fn pack_local_irregular_at_root(
     // Adapters may legitimately take longer for large true-shape jobs. Do not
     // impose a wall-clock kill here; the UI receives stage events while this
     // process is running and keeps the calculation state visible.
-    let output = collect_adapter_output(child, &algorithm, progress)?;
+    let output = collect_adapter_output(child, &algorithm, request.request_id.as_deref(), progress)?;
     if !output.status.success() && output.stdout.is_empty() {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{algorithm} 适配器退出失败：{}", detail.trim()));
@@ -729,6 +821,7 @@ fn pack_local_irregular_at_root(
 fn collect_adapter_output(
     mut child: std::process::Child,
     algorithm: &str,
+    request_id: Option<&str>,
     progress: Option<&dyn Fn(IrregularProgressEvent)>,
 ) -> Result<std::process::Output, String> {
     // Drain both pipes before waiting: a large QT result can fill the Windows
@@ -764,6 +857,13 @@ fn collect_adapter_output(
             if let Some(report) = progress {
                 report(event);
             }
+        }
+        if is_request_cancelled(request_id) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(IMPOSITION_CANCELLED_ERROR.into());
         }
         if let Some(status) = child
             .try_wait()
@@ -882,12 +982,28 @@ pub async fn pack_imposition_irregular(
                 &algorithm,
             ),
         ),
+        Err(error) if error == IMPOSITION_CANCELLED_ERROR => emit_progress(
+            Some(&app),
+            progress_event(
+                "cancelled",
+                "cancelled",
+                "异形排版计算已取消",
+                0,
+                request_item_count,
+                &algorithm,
+            ),
+        ),
         Err(error) => emit_progress(
             Some(&app),
             progress_event("failed", "failed", error, 0, request_item_count, &algorithm),
         ),
     }
     result
+}
+
+#[tauri::command]
+pub fn cancel_imposition_irregular(request_id: Option<String>) -> Result<bool, String> {
+    Ok(mark_request_cancelled(request_id))
 }
 
 #[tauri::command]
@@ -1110,6 +1226,7 @@ mod tests {
             template_repack: None,
             allow_base_mixing: false,
             thread_count: None,
+            request_id: None,
             items,
         };
         let payload = serde_json::to_value(&request).unwrap();
@@ -1288,6 +1405,7 @@ mod tests {
                     template_repack: None,
                     allow_base_mixing: false,
                     thread_count: None,
+                    request_id: None,
                     items: vec![NestItem {
                         id: "安装测试".into(),
                         width_mm: 10.0,
@@ -1403,6 +1521,7 @@ mod tests {
                 template_repack: None,
                 allow_base_mixing: false,
                 thread_count: None,
+                request_id: None,
                 items: vec![NestItem {
                     id: "tools-probe".into(),
                     width_mm: 10.0,
@@ -1448,6 +1567,7 @@ mod tests {
             template_repack: None,
             allow_base_mixing: false,
             thread_count: None,
+            request_id: None,
             items: vec![
                 NestItem {
                     id: "valid".into(),
@@ -1493,6 +1613,7 @@ mod tests {
             template_repack: None,
             allow_base_mixing: false,
             thread_count: None,
+            request_id: None,
             items: vec![
                 NestItem {
                     id: "valid-dimension".into(),
@@ -1532,6 +1653,7 @@ mod tests {
             template_repack: None,
             allow_base_mixing: false,
             thread_count: None,
+            request_id: None,
             items: vec![NestItem {
                 id: "external-tool-probe".into(),
                 width_mm: 20.0,
@@ -1561,6 +1683,37 @@ mod tests {
         .unwrap();
         assert_eq!(first.len(), 4);
         assert_eq!(second.len(), 4);
+    }
+
+    #[test]
+    fn cancels_marked_request_before_spawning_solver() {
+        let request_id = "test-cancel-before-run".to_string();
+        assert!(mark_request_cancelled(Some(request_id.clone())));
+        let error = pack_irregular(NestRequest {
+            plate_width_mm: 300.0,
+            plate_height_mm: 450.0,
+            effective_width_mm: 280.0,
+            effective_height_mm: 430.0,
+            effective_right_mm: 5.0,
+            spacing_mm: 3.0,
+            objective: "combined".into(),
+            irregular_algorithm: "local-tools".into(),
+            template_repack: None,
+            allow_base_mixing: false,
+            thread_count: None,
+            request_id: Some(request_id.clone()),
+            items: vec![NestItem {
+                id: "cancel-item".into(),
+                width_mm: 40.0,
+                height_mm: 40.0,
+                quantity: 1,
+                line_only: false,
+                polygon: Some(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]),
+            }],
+        })
+        .unwrap_err();
+        assert_eq!(error, IMPOSITION_CANCELLED_ERROR);
+        assert!(!is_request_cancelled(Some(&request_id)));
     }
 }
 

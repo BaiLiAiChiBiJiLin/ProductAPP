@@ -15,9 +15,10 @@ export type ProductionImage = {
   /** Set only on client-side copies expanded from QT for canvas rendering. */
   sourceImageId?: string; quantityIndex?: number
 }
+export type ImpositionJobStatus = 'pending' | 'imposing' | 'completed'
 export type ImpositionJob = {
   id: string; sourceReviewId: string; customerName: string; output: string
-  submittedAt: string; paymentStatus: PaymentStatus; status: 'pending'; imageCount: number; temporary?: boolean
+  submittedAt: string; paymentStatus: PaymentStatus; status: ImpositionJobStatus; imageCount: number; temporary?: boolean
 }
 export type ImpositionRecord = ImpositionJob & { images: ProductionImage[] }
 export type ImpositionListResult = { records: ImpositionJob[]; total: number; page: number; pageSize: number }
@@ -31,7 +32,7 @@ export type NestTemplateRepack = {
   sourceSlotIndex: number
   targetPlacement: NestTemplatePlacement
 }
-export type NestRequest = { plateWidthMm: number; plateHeightMm: number; effectiveWidthMm: number; effectiveHeightMm: number; effectiveRightMm: number; spacingMm: number; allowBaseMixing?: boolean; objective: string; irregularAlgorithm?: 'local-tools'; threadCount?: number; templateRepack?: NestTemplateRepack; items: Array<{ id: string; widthMm: number; heightMm: number; quantity?: number; polygon?: Array<[number, number]>; lineOnly?: boolean }> }
+export type NestRequest = { plateWidthMm: number; plateHeightMm: number; effectiveWidthMm: number; effectiveHeightMm: number; effectiveRightMm: number; spacingMm: number; allowBaseMixing?: boolean; objective: string; irregularAlgorithm?: 'local-tools'; threadCount?: number; requestId?: string; templateRepack?: NestTemplateRepack; items: Array<{ id: string; widthMm: number; heightMm: number; quantity?: number; polygon?: Array<[number, number]>; lineOnly?: boolean }> }
 export type ImpositionGeometry = { polygon: Array<[number, number]>; lineOnly: boolean }
 export type NestExcludedItem = { id: string; reason: string }
 export type NestResult = { placements: Array<{ id: string; sheetIndex: number; xMm: number; yMm: number; widthMm: number; heightMm: number; rotationDeg: number }>; unplaced: string[]; sheetsUsed: number; utilization: number; algorithm: string; excludedItems?: NestExcludedItem[]; warnings?: string[] }
@@ -63,6 +64,9 @@ export const updateImpositionImageQuantities = (jobId: string, imageIds: string[
 }
 export const loadImpositionImage = (path: string) => invoke<string>('load_imposition_image', { path })
 export const packImpositionIrregular = (request: NestRequest) => invoke<NestResult>('pack_imposition_irregular', { request })
+export const cancelImpositionIrregular = (requestId?: string) => invoke<boolean>('cancel_imposition_irregular', { requestId: requestId ?? null })
+export const IMPOSITION_CANCELLED_ERROR = 'IMPOSITION_CANCELLED'
+export const isImpositionCancelledError = (reason: unknown) => String(reason ?? '').includes(IMPOSITION_CANCELLED_ERROR)
 export type ImpositionComputeInfo = { logicalCores: number; defaultThreads: number }
 export const getImpositionComputeInfo = () => invoke<ImpositionComputeInfo>('get_imposition_compute_info')
 

@@ -298,6 +298,7 @@ fn real_job_artwork_does_not_overlap() {
         thread_count: std::env::var("PRINTFLOW_OVERLAP_THREADS")
             .ok()
             .map(|value| value.parse().expect("invalid test thread count")),
+        request_id: None,
         items,
     };
     write_json(

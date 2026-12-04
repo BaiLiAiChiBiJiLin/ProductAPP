@@ -44,6 +44,8 @@ pub struct ReviewSummary {
     payment_status: PaymentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imposition_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imposition_status: Option<String>,
     #[serde(default)]
     returned: bool,
 }
@@ -188,6 +190,7 @@ pub(super) fn review_summary(record: &Value, saved_payment_status: Option<&str>)
                 .unwrap_or_default(),
         },
         imposition_job_id: None,
+        imposition_status: None,
         returned: false,
     };
     Ok(summary)
@@ -323,7 +326,7 @@ pub(super) fn list_records(
     let last_page = total.saturating_sub(1) / page_size + 1;
     let page = query.page.unwrap_or(1).clamp(1, last_page);
     let records = {
-        let mut stmt = transaction.prepare(&format!("SELECT r.summary, COALESCE(p.payment_status, 'unpaid'), CASE WHEN j.status != 'returned' THEN j.id END, COALESCE(j.status = 'returned', 0) FROM schematic_reviews r
+        let mut stmt = transaction.prepare(&format!("SELECT r.summary, COALESCE(p.payment_status, 'unpaid'), CASE WHEN j.status != 'returned' THEN j.id END, CASE WHEN j.status != 'returned' THEN j.status END, COALESCE(j.status = 'returned', 0) FROM schematic_reviews r
             LEFT JOIN schematic_review_payment_states p ON p.record_id = r.id
             LEFT JOIN production_imposition_jobs j ON j.source_review_id = r.id {condition}
             ORDER BY r.saved_at DESC, r.rowid DESC LIMIT ?4 OFFSET ?5")).map_err(|error| error.to_string())?;
@@ -341,18 +344,20 @@ pub(super) fn list_records(
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
             .map_err(|error| error.to_string())?;
         rows.map(|row| {
-            let (json, payment_status, job_id, returned) =
+            let (json, payment_status, job_id, imposition_status, returned) =
                 row.map_err(|error| error.to_string())?;
             let mut summary: ReviewSummary =
                 serde_json::from_str(&json).map_err(|error| error.to_string())?;
             summary.payment_status = PaymentStatus::from_text(&payment_status)?;
             summary.imposition_job_id = job_id;
+            summary.imposition_status = imposition_status;
             summary.returned = returned;
             Ok(summary)
         })

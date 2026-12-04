@@ -4,6 +4,7 @@ import type { Asset, LayoutBounds, Page } from '../../model'
 import type { BatchMetadata } from '../schematic/types'
 import { saveArrangementDisplay, type ArrangementDisplayState, type SavedArrangementDisplay } from '../schematic/services/arrangementDisplayState'
 import { snapshotArtwork } from '../schematic/services/artworkSourceService'
+import type { ImpositionJobStatus } from '../imposition/impositionRecords'
 
 export type ExportFormat = 'pdf' | 'svg' | 'png' | 'jpg'
 /** A review can be saved before a file is exported. */
@@ -36,6 +37,7 @@ export type SchematicReviewSummary = Pick<SchematicReviewRecord, 'id' | 'savedAt
   imageCount: number
   returned?: boolean
   impositionJobId?: string
+  impositionStatus?: ImpositionJobStatus
 }
 export type ReviewRecordIdentity = Pick<SchematicReviewRecord, 'id' | 'sourceRecordId' | 'paymentStatus'>
 export type ReviewRestoreRequest = { token: string; record: SchematicReviewRecord }

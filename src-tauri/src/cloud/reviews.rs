@@ -248,6 +248,7 @@ pub fn submit(
     review.value["paymentStatus"] = json!(status);
     review.summary["paymentStatus"] = json!(status);
     review.summary["impositionJobId"] = json!(jobid);
+    review.summary["impositionStatus"] = json!("pending");
     review.summary["returned"] = json!(false);
     store::write(
         conn,
@@ -322,7 +323,15 @@ pub fn change_job(
     let id = required(args, if returning { "id" } else { "jobId" })?;
     let mut job = store::read(conn, "job", id, true)?.ok_or("生产拼版记录不存在")?;
     store::check_version(Some(&job), expected)?;
-    if text(&job.value, "status") != "pending" {
+    let current_status = text(&job.value, "status");
+    if current_status != "pending" {
+        if current_status == "imposing" || current_status == "completed" {
+            return Err(if returning {
+                "该订单处于拼版中或已完成拼版，请先取消拼版任务后再回退".into()
+            } else {
+                "只有待拼版记录可以修改图片数量".into()
+            });
+        }
         return Err("生产任务已经退回，请刷新列表".into());
     }
     if returning {
@@ -331,11 +340,10 @@ pub fn change_job(
         let review_id = text(&job.value, "sourceReviewId");
         let mut review = get(conn, review_id, true)?;
         review.summary["returned"] = json!(true);
-        review
-            .summary
-            .as_object_mut()
-            .unwrap()
-            .remove("impositionJobId");
+        if let Some(summary) = review.summary.as_object_mut() {
+            summary.remove("impositionJobId");
+            summary.remove("impositionStatus");
+        }
         store::write(
             conn,
             "review",

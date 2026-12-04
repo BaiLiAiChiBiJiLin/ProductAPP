@@ -26,6 +26,7 @@ mod imposition_pdf_runtime;
 pub use imposition_pdf_runtime::run_pdf_worker_if_requested;
 mod imposition_import;
 mod imposition_layout_presets;
+mod imposition_tasks;
 mod local_api;
 mod local_sync_state;
 mod product_config_cache;
@@ -1706,8 +1707,17 @@ pub fn run() {
             imposition_layout_presets::list_imposition_layout_presets,
             imposition_layout_presets::save_imposition_layout_preset,
             imposition_layout_presets::delete_imposition_layout_preset,
+            imposition_tasks::list_imposition_tasks,
+            imposition_tasks::create_imposition_task,
+            imposition_tasks::merge_append_imposition_task,
+            imposition_tasks::update_imposition_task_status,
+            imposition_tasks::complete_imposition_task,
+            imposition_tasks::load_imposition_task_detail,
+            imposition_tasks::save_imposition_task_detail,
+            imposition_tasks::recover_stale_imposition_tasks,
             production_imposition::return_imposition_to_review,
             imposition_algorithms::pack_imposition_irregular,
+            imposition_algorithms::cancel_imposition_irregular,
             imposition_algorithms::load_imposition_geometry,
             imposition_compute::get_imposition_compute_info,
             import_assets,

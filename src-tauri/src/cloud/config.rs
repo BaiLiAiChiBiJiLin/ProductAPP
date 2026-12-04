@@ -25,7 +25,9 @@ pub struct Environment {
 struct FileConfig {
     #[serde(default = "local")]
     mode: String,
+    #[serde(alias = "dev")]
     development: Option<Environment>,
+    #[serde(alias = "prod")]
     production: Option<Environment>,
 }
 fn local() -> String {

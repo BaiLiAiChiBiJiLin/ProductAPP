@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Checkbox, ConfigProvider, Drawer, Dropdown, Input, Pagination, Popconfirm, Popover, Select, Switch, Table, Tag, Tooltip, theme } from 'antd'
+import { Alert, Badge, Button, Checkbox, ConfigProvider, Drawer, Dropdown, Input, Modal, Pagination, Popconfirm, Popover, Select, Switch, Table, Tag, Tooltip, message, theme } from 'antd'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import zhCN from 'antd/es/locale/zh_CN'
-import { ArrowLeft, Download, ChevronDown, Hand, Layers, MousePointer2, RefreshCw, SlidersHorizontal, ZoomIn, ZoomOut } from 'lucide-react'
+import { ArrowLeft, Download, ChevronDown, Hand, Layers, ListChecks, MousePointer2, RefreshCw, Save, SlidersHorizontal, ZoomIn, ZoomOut } from 'lucide-react'
 import { deleteImpositionImport, forgetImpositionGeometry, expandImpositionImages, getImpositionQuantity, impositionImageId, listPendingImpositions, loadImpositionGeometry, loadImpositionJob, packImpositionIrregular, returnImpositionToReview, updateImpositionImageQuantity, updateImpositionImageQuantities, type ImpositionJob, type ImpositionListResult, type ImpositionRecord, type ProductionImage } from './impositionRecords'
 import ImpositionKonvaCanvas, { type PackedImpositionItem } from './ImpositionKonvaCanvas'
 import ImpositionPdfExportModal from './ImpositionPdfExportModal'
@@ -12,6 +12,8 @@ import ImpositionLayoutPresets from './ImpositionLayoutPresets'
 import { useImpositionLayoutPresets } from './useImpositionLayoutPresets'
 import ImpositionImagePickerModal from './ImpositionImagePickerModal'
 import ImpositionPools from './ImpositionPools'
+import ImpositionTasksPage from './ImpositionTasksPage'
+import { getAutoImpositionTask, getRunningAutoImpositionTask, loadAutoImpositionTaskDetail, saveCompletedTaskPlan, useAutoImpositionState, type AutoImpositionTask } from './autoImpositionStore'
 import { poolStorageKey } from './impositionPoolStore'
 import { useImpositionThreads } from './useImpositionThreads'
 import { zoomAtPointer } from './zoomAtPointer'
@@ -24,7 +26,8 @@ import ModulePage from '../../components/ModulePage'
 import Loading from '../../components/Loading'
 import './imposition.css'
 
-type WorkspaceProps = { active: boolean; jobs: ImpositionJob[]; initialPoolRecords?: ImpositionRecord[]; temporaryRecords: ImpositionRecord[]; onImported: (record: ImpositionRecord) => void; onRemoveImported: (id: string) => void; activeJobId?: string; onBack: () => void; onSelectJob: (id: string) => void; onReturn: (id: string) => void; returningId?: string; loading: boolean }
+type AutoTaskSaveOptions = { objective?: PackingObjective; choices?: PackingChoice[]; plansByObjective?: Partial<Record<PackingObjective, PackingPlan>> }
+type WorkspaceProps = { active: boolean; jobs: ImpositionJob[]; initialPoolRecords?: ImpositionRecord[]; initialAutoTask?: AutoImpositionTask; onSaveAutoTaskPlan?: (taskId: string, plan: PackingPlan, polygons: Record<string, Array<[number, number]>>, invalidOutlineIds?: string[], options?: AutoTaskSaveOptions) => Promise<AutoImpositionTask | undefined>; temporaryRecords: ImpositionRecord[]; onImported: (record: ImpositionRecord) => void; onRemoveImported: (id: string) => void; activeJobId?: string; onBack: () => void; onSelectJob: (id: string) => void; onReturn: (id: string) => void; returningId?: string; loading: boolean }
 const EMPTY_IMPOSITION_IMAGES: ProductionImage[] = []
 const EMPTY_PACKED_PAGES: PackingPlan['pages'] = []
 type PackingProgressStage = 'outline' | 'prepare' | 'search' | 'validate' | 'render'
@@ -35,12 +38,16 @@ const PACKING_PROGRESS_COPY: Record<PackingProgressStage, { title: string; detai
   validate: { title: '校验排版结果', detail: '正在检查边界、图片间距和未放置图片…', progress: 88 },
   render: { title: '加载排版预览', detail: '正在加载已放置的原图并准备画布…', progress: 96 },
 }
-function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecords, onImported, onRemoveImported, activeJobId, onBack, onSelectJob, onReturn, returningId, loading }: WorkspaceProps) {
+function ImpositionWorkspace({ active, jobs, initialPoolRecords, initialAutoTask, onSaveAutoTaskPlan, temporaryRecords, onImported, onRemoveImported, activeJobId, onBack, onSelectJob, onReturn, returningId, loading }: WorkspaceProps) {
   const isDevelopment = import.meta.env.DEV
-  const [details, setDetails] = useState<Record<string, ImpositionRecord>>(() => Object.fromEntries((initialPoolRecords ?? []).map(record => [record.id, record])))
-  const [imagePolygons, setImagePolygons] = useState<Record<string, Array<[number, number]>>>({})
-  const [invalidOutlineIds, setInvalidOutlineIds] = useState<Set<string>>(() => new Set())
-  const [selectedByJob, setSelectedByJob] = useState<Record<string, string[]>>(() => Object.fromEntries((initialPoolRecords ?? []).map(record => [record.id, record.images.map(image => image.id)])))
+  const [details, setDetails] = useState<Record<string, ImpositionRecord>>(() => initialAutoTask
+    ? { ...initialAutoTask.records }
+    : Object.fromEntries((initialPoolRecords ?? []).map(record => [record.id, record])))
+  const [imagePolygons, setImagePolygons] = useState<Record<string, Array<[number, number]>>>(() => initialAutoTask?.polygons ? { ...initialAutoTask.polygons } : {})
+  const [invalidOutlineIds, setInvalidOutlineIds] = useState<Set<string>>(() => new Set(initialAutoTask?.invalidOutlineIds ?? []))
+  const [selectedByJob, setSelectedByJob] = useState<Record<string, string[]>>(() => initialAutoTask
+    ? { ...initialAutoTask.selectedByJob }
+    : Object.fromEntries((initialPoolRecords ?? []).map(record => [record.id, record.images.map(image => image.id)])))
   const [imagePickerJobId, setImagePickerJobId] = useState<string>()
   const [loadingJobIds, setLoadingJobIds] = useState<Set<string>>(() => new Set())
   const [uploading, setUploading] = useState(false)
@@ -49,15 +56,23 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
   const deleteLock = useRef(false)
   const calculateLock = useRef(false)
   const mounted = useRef(true)
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; comparisonResults.current.clear() } }, [])
-  const [outlineErrorCount, setOutlineErrorCount] = useState(0)
+  useEffect(() => {
+    mounted.current = true
+    if (initialAutoTask?.plansByObjective && comparisonResults.current.size === 0 && packingChoices.length > 0) {
+      for (const [objective, plan] of Object.entries(initialAutoTask.plansByObjective) as Array<[PackingObjective, PackingPlan | undefined]>) {
+        if (plan) comparisonResults.current.set(objective, plan)
+      }
+    }
+    return () => { mounted.current = false; comparisonResults.current.clear() }
+  }, [])
+  const [outlineErrorCount, setOutlineErrorCount] = useState(() => initialAutoTask?.invalidOutlineIds?.length ?? 0)
   const [detailError, setDetailError] = useState('')
   const [quantityDrafts, setQuantityDrafts] = useState<Record<string, number>>({})
   const [quantitySavingId, setQuantitySavingId] = useState<string>()
   const quantityLock = useRef(false)
   const [zoom, setZoom] = useState(1)
   const [selectedImageId, setSelectedImageId] = useState<string>()
-  const committedPages = useRef<PackedImpositionItem[][] | undefined>(undefined)
+  const committedPages = useRef<PackedImpositionItem[][] | undefined>(initialAutoTask?.plan?.pages)
   const [interactionHint, setInteractionHint] = useState('')
   const [exportSnapshot, setExportSnapshot] = useState<{ pages: PackingPlan['pages']; sources: Record<string, string>; geometry: { polygons: typeof imagePolygons; region: { left: number; top: number; right: number; bottom: number }; spacing: number } }>()
   const [panMode, setPanMode] = useState(false)
@@ -65,20 +80,120 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 })
   const [sortMode, setSortMode] = useState<'customer' | 'time'>('customer')
   const layoutPresets = useImpositionLayoutPresets()
-  const layout = layoutPresets.layout
-  const [allowBaseMixing, setAllowBaseMixing] = useState(true)
+  const syncedAutoPreset = useRef(false)
+  useEffect(() => {
+    if (!initialAutoTask || !layoutPresets.ready || syncedAutoPreset.current) return
+    syncedAutoPreset.current = true
+    if (initialAutoTask.layoutPresetId) layoutPresets.select(initialAutoTask.layoutPresetId)
+    layoutPresets.setSpacing(initialAutoTask.layout.spacing)
+  }, [initialAutoTask, layoutPresets.ready])
+  const layout = initialAutoTask && !layoutPresets.ready ? initialAutoTask.layout : layoutPresets.layout
+  const [allowBaseMixing, setAllowBaseMixing] = useState(() => initialAutoTask ? initialAutoTask.allowBaseMixing : true)
   const [debugSettingsOpen, setDebugSettingsOpen] = useState(false)
   const [packingObjective, setPackingObjective] = useState<PackingObjective | 'all'>('all')
-  const [activeObjective, setActiveObjective] = useState<PackingObjective>('least-cutting')
-  const [packingChoices, setPackingChoices] = useState<PackingChoice[]>([])
+  const [activeObjective, setActiveObjective] = useState<PackingObjective>(() => initialAutoTask?.objective ?? 'least-cutting')
+  const [packingChoices, setPackingChoices] = useState<PackingChoice[]>(() => initialAutoTask?.choices ? [...initialAutoTask.choices] : [])
   // Unopened choices retain lightweight solver coordinates. Only a selected
   // choice expands into canvas pages; retain its edits when switching away.
-  const comparisonResults = useRef(new Map<PackingObjective, NestResult | PackingPlan>())
+  const comparisonResults = useRef(new Map<PackingObjective, NestResult | PackingPlan>(
+    initialAutoTask
+      ? (Object.entries(initialAutoTask.plansByObjective ?? {}) as Array<[PackingObjective, PackingPlan | undefined]>)
+        .filter((entry): entry is [PackingObjective, PackingPlan] => Boolean(entry[1]))
+      : [],
+  ))
   const comparisonBatch = useRef({ index: 0, total: 1 })
   const [comparisonStep, setComparisonStep] = useState('')
   const computeThreads = useImpositionThreads(!isDevelopment)
   const [allSheetsExpanded, setAllSheetsExpanded] = useState(false)
   const [packingLoading, setPackingLoading] = useState(false)
+  const [savingTaskDetail, setSavingTaskDetail] = useState(false)
+  const [saveResultModal, setSaveResultModal] = useState<{ kind: 'success' | 'error'; title: string; content: string }>()
+  const [toastApi, toastContextHolder] = message.useMessage()
+  const autoSaveTimerRef = useRef<number | undefined>(undefined)
+  const saveTailRef = useRef<Promise<unknown>>(Promise.resolve())
+  const pendingSavePayloadRef = useRef<{ plan: PackingPlan; polygons: Record<string, Array<[number, number]>>; invalidIds: string[]; options?: AutoTaskSaveOptions } | undefined>(undefined)
+  useEffect(() => () => {
+    if (autoSaveTimerRef.current !== undefined) window.clearTimeout(autoSaveTimerRef.current)
+  }, [])
+  const persistAutoTaskDetail = (
+    payload: { plan: PackingPlan; polygons: Record<string, Array<[number, number]>>; invalidIds: string[]; options?: AutoTaskSaveOptions },
+    manual: boolean,
+  ) => {
+    if (!initialAutoTask || !onSaveAutoTaskPlan) return Promise.resolve()
+    if (autoSaveTimerRef.current !== undefined) {
+      window.clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = undefined
+    }
+    pendingSavePayloadRef.current = undefined
+    const run = saveTailRef.current.catch(() => {}).then(async () => {
+      if (mounted.current) setSavingTaskDetail(true)
+      try {
+        await onSaveAutoTaskPlan(initialAutoTask.id, payload.plan, payload.polygons, payload.invalidIds, payload.options)
+        if (!mounted.current) return
+        if (manual) {
+          setSaveResultModal({
+            kind: 'success',
+            title: '保存成功',
+            content: '拼版详情修改已保存到文件服务器与数据库。',
+          })
+        } else if (initialAutoTask.dbId != null) {
+          toastApi.success('拼版修改已自动保存')
+        }
+      } catch (reason) {
+        const text = reason instanceof Error ? reason.message : String(reason)
+        if (mounted.current) {
+          setDetailError(`保存拼版修改失败：${text}`)
+          setSaveResultModal({
+            kind: 'error',
+            title: '保存修改失败',
+            content: text,
+          })
+        }
+      } finally {
+        if (mounted.current) setSavingTaskDetail(false)
+      }
+    })
+    saveTailRef.current = run
+    return run
+  }
+  const scheduleAutoTaskSave = (
+    plan: PackingPlan,
+    polygons: Record<string, Array<[number, number]>>,
+    invalidIds: string[],
+    options?: AutoTaskSaveOptions,
+  ) => {
+    if (!initialAutoTask || !onSaveAutoTaskPlan) return
+    const payload = { plan, polygons, invalidIds, options }
+    if (initialAutoTask.dbId == null) {
+      void persistAutoTaskDetail(payload, false)
+      return
+    }
+    pendingSavePayloadRef.current = payload
+    if (autoSaveTimerRef.current !== undefined) window.clearTimeout(autoSaveTimerRef.current)
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      const next = pendingSavePayloadRef.current
+      if (next) void persistAutoTaskDetail(next, false)
+    }, 900)
+  }
+  const handleManualSaveTaskDetail = () => {
+    if (!initialAutoTask || !backendPlanRef.current) return
+    const payload = pendingSavePayloadRef.current ?? {
+      plan: backendPlanRef.current,
+      polygons: imagePolygons,
+      invalidIds: [...invalidOutlineIds],
+      options: {
+        objective: activeObjective,
+        choices: packingChoices,
+      },
+    }
+    void persistAutoTaskDetail(payload, true)
+  }
+  const handleBackClick = () => {
+    if (pendingSavePayloadRef.current) {
+      void persistAutoTaskDetail(pendingSavePayloadRef.current, false)
+    }
+    onBack()
+  }
   const [packingProgressStage, setPackingProgressStage] = useState<PackingProgressStage>('outline')
   const [packingProgress, setPackingProgress] = useState(0)
   const [packingElapsedMs, setPackingElapsedMs] = useState(0)
@@ -185,7 +300,9 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
     return next
   }, [jobs, details, selectedByJob])
   const packingImages = useMemo(() => expandImpositionImages(images), [images])
-  const [backendPlan, setBackendPlan] = useState<PackingPlan>()
+  const [backendPlan, setBackendPlan] = useState<PackingPlan | undefined>(() => initialAutoTask?.plan)
+  const backendPlanRef = useRef<PackingPlan | undefined>(backendPlan)
+  backendPlanRef.current = backendPlan
   useEffect(() => {
     packingProgressStageRef.current = packingProgressStage
   }, [packingProgressStage])
@@ -237,9 +354,44 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
     }).then(next => { if (cancelled) next(); else unlisten = next }).catch(() => {})
     return () => { cancelled = true; unlisten() }
   }, [packingLoading])
+  const invalidationSignature = useMemo(() => JSON.stringify({
+    images: images.map(image => [image.id, getImpositionQuantity(image)]),
+    layout: [layout.plateWidth, layout.plateHeight, layout.effectiveWidth, layout.effectiveHeight, layout.effectiveRight, layout.spacing],
+    preset: layoutPresets.selected?.id ?? null,
+    allowBaseMixing,
+  }), [images, layout, layoutPresets.selected?.id, allowBaseMixing])
+  const lastInvalidationSig = useRef<string | undefined>(undefined)
+  const initialAutoLayoutSig = useMemo(() => initialAutoTask ? JSON.stringify([
+    initialAutoTask.layout.plateWidth,
+    initialAutoTask.layout.plateHeight,
+    initialAutoTask.layout.effectiveWidth,
+    initialAutoTask.layout.effectiveHeight,
+    initialAutoTask.layout.effectiveRight,
+    initialAutoTask.layout.spacing,
+  ]) : undefined, [initialAutoTask])
+  const initialAutoImagesSig = useMemo(() => initialAutoTask
+    ? JSON.stringify(initialAutoTask.jobs.flatMap(job => (initialAutoTask.records[job.id]?.images ?? [])
+      .filter(image => (initialAutoTask.selectedByJob[job.id] ?? []).includes(image.id))
+      .map(image => [impositionImageId(job.id, image.id), getImpositionQuantity(image)])))
+    : undefined, [initialAutoTask])
   useEffect(() => {
     // Editing selection, QT or settings invalidates the result, but never starts
-    // a solver. The next explicit click captures the complete input snapshot.
+    // a solver. Preserve hydrated auto-imposition results while layout presets
+    // finish loading with matching parameters.
+    if (lastInvalidationSig.current === undefined) {
+      lastInvalidationSig.current = invalidationSignature
+      return
+    }
+    if (initialAutoTask && initialAutoLayoutSig && initialAutoImagesSig) {
+      const currentLayoutSig = JSON.stringify([layout.plateWidth, layout.plateHeight, layout.effectiveWidth, layout.effectiveHeight, layout.effectiveRight, layout.spacing])
+      const currentImagesSig = JSON.stringify(images.map(image => [image.id, getImpositionQuantity(image)]))
+      if (currentLayoutSig === initialAutoLayoutSig && currentImagesSig === initialAutoImagesSig && allowBaseMixing === initialAutoTask.allowBaseMixing) {
+        lastInvalidationSig.current = invalidationSignature
+        return
+      }
+    }
+    if (lastInvalidationSig.current === invalidationSignature) return
+    lastInvalidationSig.current = invalidationSignature
     setBackendPlan(undefined)
     setPackingChoices([]); comparisonResults.current.clear()
     committedPages.current = undefined
@@ -248,8 +400,11 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
     setImagePolygons({})
     setInvalidOutlineIds(new Set())
     setOutlineErrorCount(0)
-  }, [images, layout, layoutPresets.selected?.id, allowBaseMixing])
+  }, [invalidationSignature, initialAutoTask, initialAutoLayoutSig, initialAutoImagesSig, images, layout, allowBaseMixing])
+  const lastPackingObjective = useRef(packingObjective)
   useEffect(() => {
+    if (lastPackingObjective.current === packingObjective) return
+    lastPackingObjective.current = packingObjective
     setBackendPlan(undefined)
     setPackingChoices([]); comparisonResults.current.clear()
     committedPages.current = undefined
@@ -259,6 +414,11 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
   async function calculate(templateRepack?: NestTemplateRepack) {
     if (quantityLock.current || !layoutPresets.ready) return
     if (calculateLock.current || deleteLock.current || uploading || quantitySavingId || loadingJobIds.size || !packingImages.length) return
+    const backgroundRunning = getRunningAutoImpositionTask()
+    if (backgroundRunning) {
+      setDetailError(`后台拼版任务 #${backgroundRunning.queueNumber} 正在计算中，请稍候或在拼版任务中管理`)
+      return
+    }
     calculateLock.current = true
     setPackingLoading(true); setDetailError(''); setInteractionHint('')
     if (!templateRepack) { setBackendPlan(undefined); committedPages.current = undefined; setPackingChoices([]); comparisonResults.current.clear() }
@@ -295,7 +455,9 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
       const requestData = { plateWidthMm: layout.plateWidth, plateHeightMm: layout.plateHeight, effectiveWidthMm: layout.effectiveWidth, effectiveHeightMm: layout.effectiveHeight, effectiveRightMm: layout.effectiveRight, spacingMm: layout.spacing, allowBaseMixing, objective: templateRepack ? activeObjective : packingObjective === 'all' ? PACKING_STRATEGIES[0].value : packingObjective, irregularAlgorithm: 'local-tools' as const, threadCount: computeThreads.threadCount, items: candidates.filter(image => !invalid.has(image.id)).map(image => ({ id: image.id, widthMm: image.widthMm, heightMm: image.heightMm, quantity: getImpositionQuantity(image), polygon: polygons[image.id], lineOnly: lineOnlyIds.has(image.id) })) }
       setPackingProgressStage('search')
       if (!templateRepack && packingObjective === 'all') {
-        setPackingChoices(PACKING_STRATEGIES.map(strategy => ({ objective: strategy.value, status: 'waiting' })))
+        const collectedChoices: PackingChoice[] = PACKING_STRATEGIES.map(strategy => ({ objective: strategy.value, status: 'waiting' }))
+        const collectedPlans: Partial<Record<PackingObjective, PackingPlan>> = {}
+        setPackingChoices(collectedChoices.map(choice => ({ ...choice })))
         await comparePackingStrategies(requestData, {
           solve: packImpositionIrregular,
           summarize: result => {
@@ -310,14 +472,22 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
             setComparisonStep(`第 ${index + 1}/${PACKING_STRATEGIES.length} 项 · ${label}`)
             setPackingProgressStage('search'); setPackingProgressDetail(`正在计算${label}，其余方案依次等待…`)
             setPackingProgress(25 + Math.round(75 * index / PACKING_STRATEGIES.length))
+            collectedChoices[index] = { objective, status: 'running' }
             setPackingChoices(current => current.map(choice => choice.objective === objective ? { ...choice, status: 'running' } : choice))
           },
           onResult: (choice, result) => {
-            if (result) comparisonResults.current.set(choice.objective, result)
+            const idx = collectedChoices.findIndex(item => item.objective === choice.objective)
+            if (idx >= 0) collectedChoices[idx] = choice
+            if (result) {
+              comparisonResults.current.set(choice.objective, result)
+              if (initialAutoTask && choice.status === 'ready') {
+                collectedPlans[choice.objective] = summarizePackingResult(result, packingImages, polygons)
+              }
+            }
             if (result && choice.objective === 'least-cutting') {
               // Use this calculation's contours rather than the previous render's
               // state. Later strategies only update their own cached choices.
-              const preview = summarizePackingResult(result, packingImages, polygons)
+              const preview = collectedPlans[choice.objective] ?? summarizePackingResult(result, packingImages, polygons)
               comparisonResults.current.set(choice.objective, preview)
               setActiveObjective(choice.objective)
               setBackendPlan(preview); committedPages.current = preview.pages
@@ -326,7 +496,20 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
             setPackingChoices(current => current.map(value => value.objective === choice.objective ? choice : value))
           },
         })
-        if (mounted.current) { setPackingProgress(100); setComparisonStep('') }
+        if (mounted.current) {
+          setPackingProgress(100); setComparisonStep('')
+          if (initialAutoTask) {
+            const activePlanObj: PackingObjective = collectedPlans['least-cutting'] ? 'least-cutting' : (PACKING_STRATEGIES.find(s => Boolean(collectedPlans[s.value]))?.value ?? 'combined')
+            const chosenPlan = collectedPlans[activePlanObj]
+            if (chosenPlan) {
+              scheduleAutoTaskSave(chosenPlan, polygons, [...invalid], {
+                objective: activePlanObj,
+                choices: collectedChoices,
+                plansByObjective: collectedPlans,
+              })
+            }
+          }
+        }
         return
       }
       let next: PackingPlan
@@ -346,9 +529,11 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
       }
       if (!mounted.current) return
       setPackingProgressStage('validate')
-      setActiveObjective(templateRepack ? activeObjective : packingObjective === 'all' ? 'least-cutting' : packingObjective)
+      const nextObjective = templateRepack ? activeObjective : packingObjective === 'all' ? 'least-cutting' : packingObjective
+      setActiveObjective(nextObjective)
       setBackendPlan(next)
       committedPages.current = next.pages
+      if (initialAutoTask) scheduleAutoTaskSave(next, polygons, [...invalid], { objective: nextObjective })
       setSelectedImageId(undefined)
       if (templateRepack) setInteractionHint(`跨方案重算完成：${next.sheetsUsed} 块板材、${groupRepeatedPackingPages(next.pages).length} 种版式；各图片 QT 数量不变`)
       setAllSheetsExpanded(false)
@@ -362,11 +547,13 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
     if (packingLoading && comparisonBatch.current.total === 1) return
     if (backendPlan && activeObjective === objective) return
     const result = comparisonResults.current.get(objective)
+      ?? (packingChoices.some(choice => choice.objective === objective && choice.status === 'ready') ? initialAutoTask?.plansByObjective?.[objective] : undefined)
     if (!result) return
     const next = 'pages' in result ? result : summarizePackingResult(result, packingImages, imagePolygons)
     comparisonResults.current.set(objective, next)
     setActiveObjective(objective)
     setBackendPlan(next); committedPages.current = next.pages
+    if (initialAutoTask) scheduleAutoTaskSave(next, imagePolygons, [...invalidOutlineIds], { objective })
     setSelectedImageId(undefined); setAllSheetsExpanded(false); setInteractionHint('')
   }
   useEffect(() => {
@@ -385,16 +572,18 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
       return
     }
     committedPages.current = pages
-    setBackendPlan(current => {
-      if (!current) return current
+    const current = backendPlanRef.current
+    if (current) {
       const occupiedSheets = pages.filter(page => page.length).length
       const summary = summarizePackingResult({
         placements: pages.flatMap((page, sheetIndex) => page.map(item => ({ id: item.image.id, sheetIndex, xMm: item.x, yMm: item.y, widthMm: item.width, heightMm: item.height, rotationDeg: item.rotation ?? 0 }))),
         unplaced: [], sheetsUsed: occupiedSheets, utilization: current.utilization * current.sheetsUsed / Math.max(1, occupiedSheets), algorithm: current.algorithm, excludedItems: current.excludedItems, warnings: current.warnings,
       }, packingImages, imagePolygons)
       // Keep physical indices (including a newly empty board) until re-solving.
-      return { ...summary, pages: pages.map(page => page.map(item => ({ ...item, rotation: item.rotation ?? 0 }))) }
-    })
+      const nextPlan: PackingPlan = { ...summary, pages: pages.map(page => page.map(item => ({ ...item, rotation: item.rotation ?? 0 }))) }
+      setBackendPlan(nextPlan)
+      if (initialAutoTask) scheduleAutoTaskSave(nextPlan, imagePolygons, [...invalidOutlineIds], { objective: activeObjective })
+    }
     setInteractionHint(edit.repeatedBoards > 1 ? `已应用到此方案的 ${edit.repeatedBoards} 块板材` : '已保存图片位置与角度')
   }
   const repeatedLayouts = useMemo(() => groupRepeatedPackingPages(packedPages), [packedPages])
@@ -510,10 +699,20 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
         ? 'SVG 轮廓无效，已跳过此图片'
         : unplacedAssetIds.has(sourceId) ? '本次排版未放置此图片（有效区域不足或无可行位置）' : '')
   }
+  const backLabel = initialAutoTask ? '返回拼版任务' : initialPoolRecords ? '返回拼版池' : '返回待拼版'
   return <div className={`imposition-workspace${isDevelopment ? "" : " is-production"}`}>
+    {toastContextHolder}
+    <Modal
+      open={Boolean(saveResultModal)}
+      title={saveResultModal?.title}
+      onCancel={() => setSaveResultModal(undefined)}
+      footer={<Button type="primary" onClick={() => setSaveResultModal(undefined)}>知道了</Button>}
+    >
+      <p style={{ margin: 0, color: saveResultModal?.kind === 'error' ? '#dc2626' : '#0f172a' }}>{saveResultModal?.content}</p>
+    </Modal>
     <header className="imposition-workspace-header">
       <div className="imposition-header-tools">
-        <Button aria-label={initialPoolRecords ? '返回拼版池' : '返回待拼版'} className="imposition-back-button" type="primary" icon={<ArrowLeft size={16}/>} disabled={packingLoading || Boolean(deletingJobId)} title={packingLoading ? '正在计算，完成后可返回' : initialPoolRecords ? '返回拼版池' : '返回待拼版'} onClick={onBack}>{initialPoolRecords ? '返回拼版池' : '返回待拼版'}</Button>
+        <Button aria-label={backLabel} className="imposition-back-button" type="primary" icon={<ArrowLeft size={16}/>} disabled={packingLoading || Boolean(deletingJobId)} title={packingLoading ? '正在计算，完成后可返回' : backLabel} onClick={handleBackClick}>{backLabel}</Button>
         <ImpositionLayoutPresets state={layoutPresets} disabled={packingLoading || !!deletingJobId || !!exportSnapshot}/>
         <section className="imposition-packing-settings" aria-label="拼版设置">
           <div className="imposition-packing-options">
@@ -535,7 +734,7 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
             </div>}
           </div>
         </section>
-        <div className="imposition-header-export"><Button type="primary" icon={<Download size={15}/>} disabled={!layoutPresets.ready || packingLoading || !!deletingJobId || !activePlan.placedCount} onClick={() => setExportSnapshot({ pages: (committedPages.current ?? packedPages).map(page => page.map(item => ({ ...item, rotation: item.rotation ?? 0 }))), sources: {}, geometry: { polygons: imagePolygons, region: { left: effectiveX, top: effectiveY, right: effectiveX + effectiveDisplayWidth, bottom: effectiveY + layout.effectiveHeight }, spacing: layout.spacing } })}>导出 PDF</Button></div>
+        <div className="imposition-header-export" style={{ display: 'flex', gap: 8 }}>{initialAutoTask && <Button icon={<Save size={15}/>} loading={savingTaskDetail} disabled={!backendPlan || packingLoading || !!deletingJobId} onClick={handleManualSaveTaskDetail}>保存修改</Button>}<Button type="primary" icon={<Download size={15}/>} disabled={!layoutPresets.ready || packingLoading || !!deletingJobId || !activePlan.placedCount} onClick={() => setExportSnapshot({ pages: (committedPages.current ?? packedPages).map(page => page.map(item => ({ ...item, rotation: item.rotation ?? 0 }))), sources: {}, geometry: { polygons: imagePolygons, region: { left: effectiveX, top: effectiveY, right: effectiveX + effectiveDisplayWidth, bottom: effectiveY + layout.effectiveHeight }, spacing: layout.spacing } })}>导出 PDF</Button></div>
       </div>
       <div className="imposition-header-import"><ImpositionUpload disabled={!active || packingLoading || !!deletingJobId} onBusyChange={setUploading} onError={setDetailError} onImported={record => { onImported(record); setDetails(current => ({ ...current, [record.id]: record })); onSelectJob(record.id) }}/></div>
     </header>
@@ -582,7 +781,9 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, temporaryRecord
 }
 
 
-export default function ImpositionPage({ active, revision, onReturned }: { active: boolean; revision: number; onReturned?: () => void }) {
+export type ImpositionNavigationRequest = { token: number; screen: 'tasks' | 'task-detail'; taskId?: string }
+
+export default function ImpositionPage({ active, revision, onReturned, navigationRequest }: { active: boolean; revision: number; onReturned?: () => void; navigationRequest?: ImpositionNavigationRequest }) {
   const [result, setResult] = useState<ImpositionListResult>({ records: [], total: 0, page: 1, pageSize: 20 })
   const [pagination, setPagination] = useState({ page: 1, pageSize: 20 })
   const [query, setQuery] = useState('')
@@ -597,11 +798,58 @@ export default function ImpositionPage({ active, revision, onReturned }: { activ
   const [detailId, setDetailId] = useState<string>()
   const [detail, setDetail] = useState<ImpositionRecord>()
   const [detailError, setDetailError] = useState('')
-  const [screen, setScreen] = useState<'list' | 'workspace' | 'pools'>('list')
+  const [screen, setScreen] = useState<'list' | 'workspace' | 'pools' | 'tasks'>('list')
   const [poolRecords, setPoolRecords] = useState<ImpositionRecord[]>()
+  const [activeAutoTaskId, setActiveAutoTaskId] = useState<string>()
   const [temporaryRecords, setTemporaryRecords] = useState<ImpositionRecord[]>([])
   const [workspaceJobId, setWorkspaceJobId] = useState<string>()
-  const workspaceJobs = useMemo(() => [...temporaryRecords, ...(poolRecords ?? result.records)], [temporaryRecords, result.records, poolRecords])
+  const autoImposition = useAutoImpositionState()
+  const activeAutoTask = activeAutoTaskId ? autoImposition.tasks.find(task => task.id === activeAutoTaskId) : undefined
+  const taskBadgeCount = autoImposition.pagination.runningCount + autoImposition.pagination.queuedCount + (autoImposition.pendingAlert ? 1 : 0)
+  const workspaceJobs = useMemo(
+    () => [...temporaryRecords, ...(activeAutoTask ? activeAutoTask.jobs : (poolRecords ?? result.records))],
+    [temporaryRecords, activeAutoTask, result.records, poolRecords],
+  )
+  const lastNavToken = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (!navigationRequest || navigationRequest.token === lastNavToken.current) return
+    lastNavToken.current = navigationRequest.token
+    if (navigationRequest.screen === 'tasks') {
+      setPoolRecords(undefined)
+      setActiveAutoTaskId(undefined)
+      setScreen('tasks')
+      return
+    }
+    if (navigationRequest.screen === 'task-detail' && navigationRequest.taskId) {
+      const targetId = navigationRequest.taskId
+      void loadAutoImpositionTaskDetail(targetId).then(loaded => {
+        if (loaded.stage === 'completed') {
+          setPoolRecords(undefined)
+          setActiveAutoTaskId(loaded.id)
+          setWorkspaceJobId(loaded.jobs[0]?.id)
+          setScreen('workspace')
+        } else {
+          setPoolRecords(undefined)
+          setActiveAutoTaskId(undefined)
+          setScreen('tasks')
+        }
+      }).catch(() => {
+        setPoolRecords(undefined)
+        setActiveAutoTaskId(undefined)
+        setScreen('tasks')
+      })
+    }
+  }, [navigationRequest])
+  const taskStageSignature = useMemo(
+    () => autoImposition.tasks.map(task => `${task.id}:${task.stage}`).join('|'),
+    [autoImposition.tasks],
+  )
+  const lastTaskStageSignature = useRef(taskStageSignature)
+  useEffect(() => {
+    if (lastTaskStageSignature.current === taskStageSignature) return
+    lastTaskStageSignature.current = taskStageSignature
+    if (active && screen === 'list') setRefresh(value => value + 1)
+  }, [active, screen, taskStageSignature])
   const { token } = theme.useToken()
   const colors = { '--imposition-paid-bg': token.colorSuccessBg, '--imposition-unpaid-bg': token.orange1 } as CSSProperties
   const search = query.trim()
@@ -655,11 +903,12 @@ export default function ImpositionPage({ active, revision, onReturned }: { activ
       setRefresh(value => value + 1)
     })
   }
-  if (screen === 'pools') return <ConfigProvider locale={zhCN}><ImpositionPools key={poolStorageKey()} active={active} revision={revision + refresh} onBack={() => setScreen('list')} onStart={records => { setPoolRecords(records); setWorkspaceJobId(records[0]?.id); setScreen('workspace') }}/></ConfigProvider>
-  if (screen === 'workspace') return <ConfigProvider locale={zhCN}><ImpositionWorkspace active={active} jobs={workspaceJobs} initialPoolRecords={poolRecords} temporaryRecords={temporaryRecords} onImported={record => setTemporaryRecords(current => [...current.filter(item => item.id !== record.id), record])} onRemoveImported={id => { setTemporaryRecords(current => current.filter(record => record.id !== id)); setWorkspaceJobId(current => current === id ? undefined : current) }} activeJobId={workspaceJobId} onBack={() => setScreen(poolRecords ? 'pools' : 'list')} onSelectJob={setWorkspaceJobId} onReturn={returnToReview} returningId={returningId} loading={loading}/></ConfigProvider>
+  if (screen === 'tasks') return <ConfigProvider locale={zhCN}><ImpositionTasksPage onBack={() => { setScreen('list'); setRefresh(value => value + 1) }} onViewDetail={taskId => { const target = getAutoImpositionTask(taskId); if (!target || target.stage !== 'completed') return; setPoolRecords(undefined); setActiveAutoTaskId(target.id); setWorkspaceJobId(target.jobs[0]?.id); setScreen('workspace') }}/></ConfigProvider>
+  if (screen === 'pools') return <ConfigProvider locale={zhCN}><ImpositionPools key={poolStorageKey()} active={active} revision={revision + refresh} onBack={() => setScreen('list')} onStart={records => { setActiveAutoTaskId(undefined); setPoolRecords(records); setWorkspaceJobId(records[0]?.id); setScreen('workspace') }}/></ConfigProvider>
+  if (screen === 'workspace') return <ConfigProvider locale={zhCN}><ImpositionWorkspace key={activeAutoTask ? `auto-${activeAutoTask.id}` : poolRecords ? 'pool' : 'manual'} active={active} jobs={workspaceJobs} initialPoolRecords={poolRecords} initialAutoTask={activeAutoTask} onSaveAutoTaskPlan={saveCompletedTaskPlan} temporaryRecords={temporaryRecords} onImported={record => setTemporaryRecords(current => [...current.filter(item => item.id !== record.id), record])} onRemoveImported={id => { setTemporaryRecords(current => current.filter(record => record.id !== id)); setWorkspaceJobId(current => current === id ? undefined : current) }} activeJobId={workspaceJobId} onBack={() => { if (activeAutoTask) { setActiveAutoTaskId(undefined); setScreen('tasks'); return } setScreen(poolRecords ? 'pools' : 'list') }} onSelectJob={setWorkspaceJobId} onReturn={returnToReview} returningId={returningId} loading={loading}/></ConfigProvider>
   return <ConfigProvider locale={zhCN}>
     <ModulePage className="imposition-page" style={colors} title="生产拼版" description="示意图审核转入的记录在这里等待拼版。"
-      actions={<div className="imposition-list-actions"><Button icon={<RefreshCw size={15}/>} loading={loading} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Button type="primary" onClick={() => { setPoolRecords(undefined); setWorkspaceJobId(result.records[0]?.id); setScreen('workspace') }}>开始拼版</Button><Button icon={<Layers size={15}/>} onClick={() => setScreen('pools')}>拼版池</Button></div>}
+      actions={<div className="imposition-list-actions"><Button icon={<RefreshCw size={15}/>} loading={loading} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Badge count={taskBadgeCount} size="small" offset={[-2, 2]}><Button icon={<ListChecks size={15}/>} onClick={() => setScreen('tasks')}>拼版任务</Button></Badge><Button type="primary" onClick={() => { setPoolRecords(undefined); setActiveAutoTaskId(undefined); setWorkspaceJobId(result.records[0]?.id); setScreen('workspace') }}>开始拼版</Button><Button icon={<Layers size={15}/>} onClick={() => setScreen('pools')}>拼版池</Button></div>}
       notice={(returnError || error) && <Alert type="error" message={returnError || error} showIcon/>}
       toolbar={<><h2>待拼版</h2><Input aria-label="搜索待拼版记录" placeholder="搜索客户或导出文件名" allowClear value={query} onChange={event => { setQuery(event.target.value); setPagination(current => ({ ...current, page: 1 })) }}/></>}
       footer={<><span>共 {result.total} 条待拼版记录</span><Pagination current={result.page} pageSize={result.pageSize} total={result.total} disabled={loading} showSizeChanger pageSizeOptions={[20, 50, 100]} showQuickJumper onChange={(page, pageSize) => setPagination({ page: pageSize === pagination.pageSize ? page : 1, pageSize })}/></>}>
@@ -669,8 +918,11 @@ export default function ImpositionPage({ active, revision, onReturned }: { activ
         { title: '转入时间', dataIndex: 'submittedAt', width: 200, render: (value: string) => new Date(value).toLocaleString() },
         { title: '图片数', dataIndex: 'imageCount', width: 85 },
         { title: '付款状态', dataIndex: 'paymentStatus', width: 110, render: value => <Tag color={value === 'paid' ? 'success' : 'orange'}>{value === 'paid' ? '付款' : '未付款'}</Tag> },
-        { title: '阶段', key: 'stage', width: 95, render: () => <Tag color="processing">待拼版</Tag> },
-        { title: '操作', key: 'actions', width: 190, fixed: 'right', render: (_, record) => <div style={{ display: 'flex' }}><Button type="link" onClick={() => setDetailId(record.id)}>图片明细</Button><Popconfirm title="回退到示意图审核？" description="回退后状态为“被退回”，可在示意图审核中再次发起拼版。" okText="回退" cancelText="取消" disabled={loading || Boolean(returningId)} onConfirm={() => returnToReview(record.id)}><Button type="link" danger loading={returningId === record.id} disabled={loading || Boolean(returningId)}>回退</Button></Popconfirm></div> },
+        { title: '阶段', dataIndex: 'status', key: 'stage', width: 105, render: (value?: ImpositionJob['status']) => value === 'imposing' ? <Tag color="warning">拼版中</Tag> : value === 'completed' ? <Tag color="success">拼版完成</Tag> : <Tag color="processing">待拼版</Tag> },
+        { title: '操作', key: 'actions', width: 190, fixed: 'right', render: (_, record) => {
+          const canReturn = !record.status || record.status === 'pending'
+          return <div style={{ display: 'flex' }}><Button type="link" onClick={() => setDetailId(record.id)}>图片明细</Button>{canReturn ? <Popconfirm title="回退到示意图审核？" description="回退后状态为“被退回”，可在示意图审核中再次发起拼版。" okText="回退" cancelText="取消" disabled={loading || Boolean(returningId)} onConfirm={() => returnToReview(record.id)}><Button type="link" danger loading={returningId === record.id} disabled={loading || Boolean(returningId)}>回退</Button></Popconfirm> : <Tooltip title="订单处于拼版中或已拼版完成，请先取消拼版任务后再回退"><Button type="link" danger disabled>回退</Button></Tooltip>}</div>
+        } },
       ]}/></div>
     </ModulePage>
     <Drawer title={detail ? `${detail.customerName || '未填写客户'} · 图片明细` : '图片明细'} open={active && Boolean(detailId)} onClose={() => setDetailId(undefined)} width="min(1100px, 95vw)" destroyOnHidden>

@@ -3,6 +3,9 @@ import { Button, Dropdown, Input, Modal, message } from 'antd'
 import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { orderModule, imageEditModule, schematicModule, schematicReviewModule, SchematicReviewPage, impositionModule, ImpositionPage, progressModule } from './modules'
+import type { ImpositionNavigationRequest } from './modules/imposition/ImpositionPage'
+import AutoImpositionOverlay from './modules/imposition/AutoImpositionOverlay'
+import { AUTO_IMPOSITION_POLL_INTERVAL_MS, initializeAutoImpositionStore, syncAutoImpositionOrders } from './modules/imposition/autoImpositionStore'
 import SchematicPage from './modules/schematic/SchematicPage'
 import type { ReviewRestoreRequest } from './modules/schematic-review/reviewRecords'
 import { Check, ChevronDown, PlayCircle, Settings, UserRound } from 'lucide-react'
@@ -45,6 +48,7 @@ export default function App() {
   const appStartedAt = useState(() => Date.now())[0]
   const [reviewRevision, setReviewRevision] = useState(0)
   const [impositionRevision, setImpositionRevision] = useState(0)
+  const [impositionNavRequest, setImpositionNavRequest] = useState<ImpositionNavigationRequest>()
   const [restoreRequest, setRestoreRequest] = useState<ReviewRestoreRequest>()
   const [schematicWorking, setSchematicWorking] = useState(false)
   const [leaving, setLeaving] = useState<string | null>(null)
@@ -149,6 +153,14 @@ export default function App() {
     // Queue status already presents failures and schedules retries on startup.
     return startCloudSyncRecovery()
   }, [identityReady])
+  useEffect(() => {
+    if (!identityReady) return
+    void initializeAutoImpositionStore().then(() => syncAutoImpositionOrders())
+    const timer = window.setInterval(() => {
+      void syncAutoImpositionOrders()
+    }, AUTO_IMPOSITION_POLL_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [identityReady, impositionRevision])
   const saveAccountName = async () => {
     if (signingIn || exportingStartupDiagnostics) return
     const value = draftAccountName.trim()
@@ -187,7 +199,17 @@ export default function App() {
     }).then(stop => { if (cancelled) stop(); else unlisten = stop }).catch(() => {})
     return () => { cancelled = true; unlisten() }
   }, [active])
-  return <>{noticeContext}<Modal title="设置用户名" open={!accountName || registrationRequired || Boolean(identityError)} closable={false} maskClosable={false} keyboard={false} footer={<Button type="primary" onClick={saveAccountName} loading={signingIn} disabled={!draftAccountName.trim() || signingIn || exportingStartupDiagnostics}>保存用户名</Button>}><p>请输入你的用户名，用于识别历史批次归属和接收转移。</p>{identityError && <><p role="alert">{identityError}</p><DiagnosticsPanel active disabled={signingIn} onBusyChange={setExportingStartupDiagnostics}/></>}<Input aria-label="首次设置用户名" autoFocus maxLength={30} value={draftAccountName} onChange={event => setDraftAccountName(event.target.value)} onPressEnter={saveAccountName}/></Modal><SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}/><FeatureTour enabled={featureTourReady} requestOpen={featureTourRequest} onOpenChange={setFeatureTourOpen}/><div className="app-shell"><header className="topbar"><div className="brand"><div className="brand-mark"><img src={printflowIcon} alt="PrintFlow" /></div><span>PrintFlow</span></div><nav className="workflow">{modules.map(module => <button key={module.id} className={active === module.id ? 'active' : ''} onClick={() => switchModule(module.id)}>{module.label}</button>)}</nav><div className="topbar-actions">{syncTag}<UpdateButton autoCheck showButton={false} enabled={identityReady && Boolean(accountName) && !featureTourOpen && !settingsOpen} onDialogOpenChange={automaticUpdateChanged}/><Dropdown trigger={['click']} open={userMenuOpen} onOpenChange={setUserMenuOpen} dropdownRender={() => userMenu}><button className="user-menu"><span className="avatar">{accountName.slice(0, 1) || '?'}</span><span>{accountName || '请设置用户名'}</span><ChevronDown size={14}/></button></Dropdown></div></header><main className={`module-stage direction-${transitionDirection}`}>{identityReady && modules.map(module => visitedModules.has(module.id) && <section key={module.id} className={`module-view ${active === module.id ? (leaving ? 'is-active is-entering' : 'is-active') : leaving === module.id ? 'is-leaving' : 'is-hidden'}`} inert={active !== module.id} aria-hidden={active !== module.id}>{module.id === 'schematic' ? <SchematicPage active={active === 'schematic'} key={restoreRequest?.token ?? 'new'} initialRecord={restoreRequest?.record} onRecordSaved={() => setReviewRevision(value => value + 1)} onWorkingChange={setSchematicWorking} userName={accountName} onSharedRecordsChanged={sharedRecordsChanged}/> : module.id === 'schematic-review' ? <SchematicReviewPage active={active === 'schematic-review'} revision={reviewRevision} working={schematicWorking} onImpositionSubmitted={() => setImpositionRevision(value => value + 1)} onImposition={() => switchModule('imposition')} onEdit={record => { setRestoreRequest({ token: crypto.randomUUID(), record }); switchModule('schematic') }}/> : module.id === 'imposition' ? <ImpositionPage active={active === 'imposition'} revision={impositionRevision} onReturned={() => setReviewRevision(value => value + 1)}/> : <ModulePage title={module.label} description="模块正在建设中"/>}</section>)}</main></div></>
+  const openImpositionTasks = useCallback(() => {
+    setImpositionNavRequest({ token: Date.now(), screen: 'tasks' })
+    setVisitedModules(current => new Set(current).add('imposition'))
+    if (active !== 'imposition') switchModule('imposition')
+  }, [active])
+  const openImpositionTaskDetail = useCallback((taskId: string) => {
+    setImpositionNavRequest({ token: Date.now(), screen: 'task-detail', taskId })
+    setVisitedModules(current => new Set(current).add('imposition'))
+    if (active !== 'imposition') switchModule('imposition')
+  }, [active])
+  return <>{noticeContext}<AutoImpositionOverlay onOpenTasks={openImpositionTasks} onOpenTaskDetail={openImpositionTaskDetail}/><Modal title="设置用户名" open={!accountName || registrationRequired || Boolean(identityError)} closable={false} maskClosable={false} keyboard={false} footer={<Button type="primary" onClick={saveAccountName} loading={signingIn} disabled={!draftAccountName.trim() || signingIn || exportingStartupDiagnostics}>保存用户名</Button>}><p>请输入你的用户名，用于识别历史批次归属和接收转移。</p>{identityError && <><p role="alert">{identityError}</p><DiagnosticsPanel active disabled={signingIn} onBusyChange={setExportingStartupDiagnostics}/></>}<Input aria-label="首次设置用户名" autoFocus maxLength={30} value={draftAccountName} onChange={event => setDraftAccountName(event.target.value)} onPressEnter={saveAccountName}/></Modal><SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}/><FeatureTour enabled={featureTourReady} requestOpen={featureTourRequest} onOpenChange={setFeatureTourOpen}/><div className="app-shell"><header className="topbar"><div className="brand"><div className="brand-mark"><img src={printflowIcon} alt="PrintFlow" /></div><span>PrintFlow</span></div><nav className="workflow">{modules.map(module => <button key={module.id} className={active === module.id ? 'active' : ''} onClick={() => switchModule(module.id)}>{module.label}</button>)}</nav><div className="topbar-actions">{syncTag}<UpdateButton autoCheck showButton={false} enabled={identityReady && Boolean(accountName) && !featureTourOpen && !settingsOpen} onDialogOpenChange={automaticUpdateChanged}/><Dropdown trigger={['click']} open={userMenuOpen} onOpenChange={setUserMenuOpen} dropdownRender={() => userMenu}><button className="user-menu"><span className="avatar">{accountName.slice(0, 1) || '?'}</span><span>{accountName || '请设置用户名'}</span><ChevronDown size={14}/></button></Dropdown></div></header><main className={`module-stage direction-${transitionDirection}`}>{identityReady && modules.map(module => visitedModules.has(module.id) && <section key={module.id} className={`module-view ${active === module.id ? (leaving ? 'is-active is-entering' : 'is-active') : leaving === module.id ? 'is-leaving' : 'is-hidden'}`} inert={active !== module.id} aria-hidden={active !== module.id}>{module.id === 'schematic' ? <SchematicPage active={active === 'schematic'} key={restoreRequest?.token ?? 'new'} initialRecord={restoreRequest?.record} onRecordSaved={() => setReviewRevision(value => value + 1)} onWorkingChange={setSchematicWorking} userName={accountName} onSharedRecordsChanged={sharedRecordsChanged}/> : module.id === 'schematic-review' ? <SchematicReviewPage active={active === 'schematic-review'} revision={reviewRevision} working={schematicWorking} onImpositionSubmitted={() => setImpositionRevision(value => value + 1)} onImposition={() => switchModule('imposition')} onEdit={record => { setRestoreRequest({ token: crypto.randomUUID(), record }); switchModule('schematic') }}/> : module.id === 'imposition' ? <ImpositionPage active={active === 'imposition'} revision={impositionRevision} navigationRequest={impositionNavRequest} onReturned={() => setReviewRevision(value => value + 1)}/> : <ModulePage title={module.label} description="模块正在建设中"/>}</section>)}</main></div></>
 }
 
 

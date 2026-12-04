@@ -852,7 +852,7 @@ it('App stays in review after transfer and refreshes the pending table when expl
   fireEvent.click(await screen.findByRole('menuitem', { name: '未付款拼版' }))
   await screen.findByRole('button', { name: '查看拼版' })
   expect(document.querySelector('.workflow button.active')?.textContent).toBe('示意图审核')
-  expect(mocks.invoke.mock.calls.filter(call => call[0] === 'list_pending_impositions')).toHaveLength(1)
+  expect(mocks.invoke.mock.calls.filter(call => call[0] === 'list_pending_impositions' && (call[1] as { query?: { pageSize?: number } })?.query?.pageSize === 20)).toHaveLength(1)
   expect(screen.queryByRole('button', { name: '编辑' })).toBeNull()
   expect(screen.queryByRole('button', { name: '删除' })).toBeNull()
   await waitFor(() => expect(screen.getByRole('button', { name: '查看拼版' }).hasAttribute('disabled')).toBe(false))
@@ -968,4 +968,24 @@ it('returns a pending order to review and allows paid or unpaid imposition again
   expect(mocks.invoke).toHaveBeenCalledWith('submit_schematic_review_to_imposition', { id: record.id, paymentStatus: 'unpaid' })
   fireEvent.click(screen.getByRole('button', { name: '生产拼版' }))
   await screen.findByText('共 1 条待拼版记录')
+})
+
+it('renders synced imposition stage badges for pending, imposing, completed, and returned reviews', async () => {
+  const base = summary(fixture())
+  const rows = [
+    { ...base, id: 'rev-pending', customerName: '待拼版客户', paymentStatus: 'paid' as const, impositionJobId: 'job-1', impositionStatus: 'pending' as const },
+    { ...base, id: 'rev-imposing', customerName: '拼版中客户', paymentStatus: 'paid' as const, impositionJobId: 'job-2', impositionStatus: 'imposing' as const },
+    { ...base, id: 'rev-completed', customerName: '已完成客户', paymentStatus: 'paid' as const, impositionJobId: 'job-3', impositionStatus: 'completed' as const },
+    { ...base, id: 'rev-unpaid-done', customerName: '未付完成客户', paymentStatus: 'unpaid' as const, impositionJobId: 'job-4', impositionStatus: 'completed' as const },
+    { ...base, id: 'rev-returned', customerName: '退回客户', paymentStatus: 'paid' as const, returned: true },
+  ]
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'list_schematic_reviews') return { records: rows, total: rows.length, page: 1, pageSize: 20 }
+  })
+  render(<ConfigProvider theme={{ token: { motion: false } }}><SchematicReviewPage active revision={0} onEdit={vi.fn()}/></ConfigProvider>)
+  expect(within((await screen.findByText('待拼版客户')).closest('tr')!).getByText('付款 · 待拼版')).toBeTruthy()
+  expect(within(screen.getByText('拼版中客户').closest('tr')!).getByText('付款 · 拼版中')).toBeTruthy()
+  expect(within(screen.getByText('已完成客户').closest('tr')!).getByText('付款 · 拼版完成')).toBeTruthy()
+  expect(within(screen.getByText('未付完成客户').closest('tr')!).getByText('未付款 · 拼版完成')).toBeTruthy()
+  expect(within(screen.getByText('退回客户').closest('tr')!).getByText('被退回')).toBeTruthy()
 })

@@ -86,6 +86,7 @@ fn request(items: Vec<NestItem>, algorithm: &str) -> NestRequest {
         template_repack: None,
         allow_base_mixing: false,
         thread_count: None,
+        request_id: None,
         items,
     }
 }
