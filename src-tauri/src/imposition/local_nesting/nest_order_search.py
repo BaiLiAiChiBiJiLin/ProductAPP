@@ -10,8 +10,9 @@ from shapely import affinity
 from shapely.geometry import box
 from shapely.strtree import STRtree
 
-from nesting_common import pack_one
-from nesting_rust import MaskBank
+from nesting_common import pack_batch, pack_one
+from nesting_rust import MaskBank, native_validate_board
+from nesting_profile import profile_measure, profile_stage
 
 
 MAX_JOB_TRIALS = 384
@@ -21,26 +22,31 @@ ELITE_SIZE = 20
 
 def valid_single_board(srcs, quota, board, args):
     """Check exact artwork quantities and the real geometry before acceptance."""
-    if not board or Counter(p['i'] for p in board) != Counter({i: q for i, q in enumerate(quota) if q}):
-        return False
-    region = box(args.margin, args.margin, args.board_width - args.margin,
-                 args.board_height - args.margin).buffer(1e-7)
-    polygons = []
-    for p in board:
-        source = srcs[p['i']]
-        def transform(geometry):
-            return affinity.translate(affinity.rotate(geometry, p['angle'], origin=(0, 0)), p['tx'], p['ty'])
-        polygon = transform(source['poly'])
-        if not region.covers(polygon) or not region.covers(transform(source['frame'])):
+    with profile_measure("validate_single_board"):
+        if not board or Counter(p['i'] for p in board) != Counter({i: q for i, q in enumerate(quota) if q}):
             return False
-        polygons.append(polygon)
-    tree = STRtree(polygons)
-    for i, polygon in enumerate(polygons):
-        for j in tree.query(polygon.buffer(args.gap + 1e-7)):
-            if j > i and (polygon.intersection(polygons[j]).area > 1e-7
-                          or polygon.distance(polygons[j]) < args.gap - 1e-6):
+        native_ok = native_validate_board(
+            srcs, board, args.board_width, args.board_height, args.gap, args.margin)
+        if native_ok is not None:
+            return native_ok
+        region = box(args.margin, args.margin, args.board_width - args.margin,
+                     args.board_height - args.margin).buffer(1e-7)
+        polygons = []
+        for p in board:
+            source = srcs[p['i']]
+            def transform(geometry):
+                return affinity.translate(affinity.rotate(geometry, p['angle'], origin=(0, 0)), p['tx'], p['ty'])
+            polygon = transform(source['poly'])
+            if not region.covers(polygon) or not region.covers(transform(source['frame'])):
                 return False
-    return True
+            polygons.append(polygon)
+        tree = STRtree(polygons)
+        for i, polygon in enumerate(polygons):
+            for j in tree.query(polygon.buffer(args.gap + 1e-7)):
+                if j > i and (polygon.intersection(polygons[j]).area > 1e-7
+                              or polygon.distance(polygons[j]) < args.gap - 1e-6):
+                    return False
+        return True
 
 
 def optimize_near_full_board(job, args, quota, baseline, diagnostics, progress=None):
@@ -49,6 +55,11 @@ def optimize_near_full_board(job, args, quota, baseline, diagnostics, progress=N
     Gate on one/two missing pieces and area before consuming the shared job
     budget. Both successful and exhausted quantity vectors are cached.
     """
+    with profile_stage("order_search"):
+        return _optimize_near_full_board_impl(job, args, quota, baseline, diagnostics, progress=progress)
+
+
+def _optimize_near_full_board_impl(job, args, quota, baseline, diagnostics, progress=None):
     srcs, bank = job['srcs'], job['bank']
     counts = Counter(p['i'] for p in baseline)
     remaining = [q - counts[i] for i, q in enumerate(quota)]
@@ -84,51 +95,69 @@ def optimize_near_full_board(job, args, quota, baseline, diagnostics, progress=N
                for reverse in (False, True)]
     rng = random.Random(args.seed)
     elite, seen, top_cache, best_score = [], set(), {}, None
-    for trial in range(limit):
-        if trial < len(orders):
-            order = orders[trial].copy()
-        elif trial < 50 or trial % 7 == 0 or not elite:
-            order = active.copy()
-            rng.shuffle(order)
-        else:
-            order = rng.choice(elite[:12])[1].copy()
-            if len(order) > 1:
-                for _ in range(1 if trial % 3 else 3):
-                    a, b = rng.sample(range(len(order)), 2)
-                    if trial % 2:
-                        order[a], order[b] = order[b], order[a]
-                    else:
-                        order.insert(b, order.pop(a))
-        mode = ('top', 'bl', 'low')[trial % 3]
-        seed = rng.randrange(100000)
-        lookahead = 1 if trial % 5 else 2
-        remaining = list(quota)
-        state['remaining'] -= 1
-        diagnostics['trials'] += 1
-        board = pack_one([srcs[i] for i in order], bank, remaining,
-                         args.board_width, args.board_height, args.gap, args.margin,
-                         args.resolution, seed, mode, 'input', lookahead)
-        if not any(remaining) and valid_single_board(srcs, quota, board, args):
-            state['cache'][key] = board
-            diagnostics.update(completed=True, mode=mode, lookahead=lookahead)
-            return board
-        placed_area, extent = 0., 0.
-        for p in board:
-            placed_area += srcs[p['i']]['area']
-            shape = p['i'], p['angle']
-            if shape not in top_cache:
-                top_cache[shape] = affinity.rotate(srcs[p['i']]['poly'], p['angle'], origin=(0, 0)).bounds[3]
-            extent = max(extent, top_cache[shape] + p['ty'])
-        score = len(board), placed_area, -extent
-        board_key = tuple((p['i'], p['angle'], round(p['tx'], 4), round(p['ty'], 4)) for p in board)
-        if board_key not in seen:
-            seen.add(board_key)
-            elite.append((score, order))
-            elite.sort(key=lambda entry: entry[0], reverse=True)
-            del elite[ELITE_SIZE:]
-        if progress and (trial % 8 == 0 or best_score is None or score > best_score):
-            progress(0, trial + 1, len(board), sum(remaining))
-        best_score = score if best_score is None else max(best_score, score)
+    trial = 0
+    while trial < limit:
+        chunk_size = min(8 if trial < 50 else 4, limit - trial)
+        batch_meta = []
+        batch_specs = []
+        for _ in range(chunk_size):
+            if trial < len(orders):
+                order = orders[trial].copy()
+            elif trial < 50 or trial % 7 == 0 or not elite:
+                order = active.copy()
+                rng.shuffle(order)
+            else:
+                order = rng.choice(elite[:12])[1].copy()
+                if len(order) > 1:
+                    for _ in range(1 if trial % 3 else 3):
+                        a, b = rng.sample(range(len(order)), 2)
+                        if trial % 2:
+                            order[a], order[b] = order[b], order[a]
+                        else:
+                            order.insert(b, order.pop(a))
+            mode = ('top', 'bl', 'low')[trial % 3]
+            seed = rng.randrange(100000)
+            lookahead = 1 if trial % 5 else 2
+            batch_meta.append((trial, order, mode, lookahead))
+            batch_specs.append(dict(
+                srcs=[srcs[i] for i in order],
+                remaining=quota,
+                board_w=args.board_width,
+                board_h=args.board_height,
+                gap=args.gap,
+                margin=args.margin,
+                res=args.resolution,
+                seed=seed,
+                mode=mode,
+                order_mode='input',
+                lookahead=lookahead,
+            ))
+            trial += 1
+        batch_results = pack_batch(bank, batch_specs)
+        for (t_no, order, mode, lookahead), (board, remaining) in zip(batch_meta, batch_results):
+            state['remaining'] -= 1
+            diagnostics['trials'] += 1
+            if not any(remaining) and valid_single_board(srcs, quota, board, args):
+                state['cache'][key] = board
+                diagnostics.update(completed=True, mode=mode, lookahead=lookahead)
+                return board
+            placed_area, extent = 0., 0.
+            for p in board:
+                placed_area += srcs[p['i']]['area']
+                shape = p['i'], p['angle']
+                if shape not in top_cache:
+                    top_cache[shape] = affinity.rotate(srcs[p['i']]['poly'], p['angle'], origin=(0, 0)).bounds[3]
+                extent = max(extent, top_cache[shape] + p['ty'])
+            score = len(board), placed_area, -extent
+            board_key = tuple((p['i'], p['angle'], round(p['tx'], 4), round(p['ty'], 4)) for p in board)
+            if board_key not in seen:
+                seen.add(board_key)
+                elite.append((score, order))
+                elite.sort(key=lambda entry: entry[0], reverse=True)
+                del elite[ELITE_SIZE:]
+            if progress and (t_no % 8 == 0 or best_score is None or score > best_score):
+                progress(0, t_no + 1, len(board), sum(remaining))
+            best_score = score if best_score is None else max(best_score, score)
     state['cache'][key] = None
     diagnostics['completed'] = False
     return None

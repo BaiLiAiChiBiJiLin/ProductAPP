@@ -7,4 +7,4 @@ protocol = "sparse"
 
 [build]
 target-dir = "../.cargo-target"
-jobs = 1
+jobs = 2

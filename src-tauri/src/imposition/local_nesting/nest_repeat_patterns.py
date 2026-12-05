@@ -8,8 +8,9 @@ the search.
 from collections import Counter
 import math
 
-from nesting_common import ORTHO_PAIRS, pack_material_boards, pack_one, pack_one_columns
+from nesting_common import ORTHO_PAIRS, pack_batch, pack_material_boards, pack_one, pack_one_columns
 from nest_order_search import optimize_near_full_board
+from nesting_profile import profile_stage
 
 
 # Bound additional heuristic work, not the input quantity. Longer lots still
@@ -56,69 +57,93 @@ def repeated_pattern_lots(job, args, quota, sheet_limit, diagnostics, progress=N
     if any(quota[s['i']] > 0 and len(bank[s['i']]) > 2 for s in srcs):
         for pair in ORTHO_PAIRS:
             variants.append(('top', head_order, args.lookahead, False, pair))
-    for factor in FACTORS:
-        first = [quantity // factor for quantity in quota]
-        if not any(first) or factor > limit():
-            continue
-        # Even a first board containing its entire allowance cannot consume
-        # these remainders. Their contour area is a lower bound independent of
-        # placement, so skip every ordering when that bound already exceeds the
-        # live sheet limit. This changes no feasible candidate's search order.
-        unavoidable = [quantity - factor * allowance for quantity, allowance in zip(quota, first)]
-        minimum_sheets = factor + lower_bound(unavoidable)
-        for variant, (mode, order, lookahead, use_columns, allowed_angles) in enumerate(variants):
-            if minimum_sheets > limit():
-                diagnostics['areaPruned'] += 1
-                break
-            diagnostics['trials'] += 1
-            try:
-                if use_columns:
-                    board = pack_one_columns(srcs, bank, first.copy(), args.board_width, args.board_height,
-                                             args.gap, args.margin, args.resolution, args.seed + variant,
-                                             mode, order, lookahead, allowed_angles=allowed_angles)
-                else:
-                    board = pack_one(srcs, bank, first.copy(), args.board_width, args.board_height,
-                                     args.gap, args.margin, args.resolution, args.seed + variant,
-                                     mode, order, lookahead, allowed_angles=allowed_angles)
-            except MemoryError:
-                if use_columns or allowed_angles is not None:
-                    continue
-                raise
-            if not board:
+    with profile_stage("subpatterns"):
+        for factor in FACTORS:
+            first = [quantity // factor for quantity in quota]
+            if not any(first) or factor > limit():
                 continue
-            counts = Counter(p['i'] for p in board)
-            remaining = tuple(quantity - factor * counts[i] for i, quantity in enumerate(quota))
-            if any(quantity < 0 for quantity in remaining):
-                raise ValueError('Repeated subtemplate exceeds the lot quantity')
-            if factor + lower_bound(remaining) > limit():
-                diagnostics['areaPruned'] += 1
-                continue
-            if progress:
-                progress(factor, variant + 1, len(board), sum(remaining))
-            if remaining in tail_cache:
-                diagnostics['cacheHits'] += 1
-                tail = tail_cache[remaining]
-            else:
-                diagnostics['tailSearches'] += 1
-                tail = pack_material_boards(srcs, bank, remaining, args) if any(remaining) else []
-                tail_cache[remaining] = tail
-            detail = dict(factor=factor, variant=variant, mode=mode, order=order, lookahead=lookahead)
-            if tail and factor + 1 <= limit() and lower_bound(remaining) <= 1:
-                placed = Counter(p['i'] for p in tail[0])
-                missing = [q - placed[i] for i, q in enumerate(remaining)]
-                if 1 <= sum(missing) <= 2:
-                    rank = (sum(missing), sum(srcs[i]['area'] * q for i, q in enumerate(missing)),
-                            -len(tail[0]) / sum(remaining), factor)
-                    previous = near_full.get(remaining)
-                    if previous is None or rank < previous[0]:
-                        near_full[remaining] = (rank, board, tail[0], detail)
-            if factor + len(tail) > limit():
-                continue
-            lot = [board] * factor + tail
-            actual = Counter(p['i'] for page in lot for p in page)
-            if any(actual[i] != quantity for i, quantity in enumerate(quota)):
-                raise ValueError('Repeated subtemplate remainder does not preserve the lot quantity')
-            yield lot, detail
+            # Even a first board containing its entire allowance cannot consume
+            # these remainders. Their contour area is a lower bound independent of
+            # placement, so skip every ordering when that bound already exceeds the
+            # live sheet limit. This changes no feasible candidate's search order.
+            unavoidable = [quantity - factor * allowance for quantity, allowance in zip(quota, first)]
+            minimum_sheets = factor + lower_bound(unavoidable)
+            chunk_size = 8
+            for chunk_start in range(0, len(variants), chunk_size):
+                if minimum_sheets > limit():
+                    diagnostics['areaPruned'] += 1
+                    break
+                chunk = variants[chunk_start:chunk_start + chunk_size]
+                batch_specs = [
+                    dict(
+                        srcs=srcs, remaining=first, board_w=args.board_width, board_h=args.board_height,
+                        gap=args.gap, margin=args.margin, res=args.resolution,
+                        seed=args.seed + chunk_start + offset, mode=mode, order_mode=order,
+                        lookahead=lookahead, columns=use_columns, allowed_angles=allowed_angles,
+                    )
+                    for offset, (mode, order, lookahead, use_columns, allowed_angles) in enumerate(chunk)
+                ]
+                try:
+                    batch_boards = [b for b, _ in pack_batch(bank, batch_specs)]
+                except MemoryError:
+                    batch_boards = None
+                for offset, (mode, order, lookahead, use_columns, allowed_angles) in enumerate(chunk):
+                    variant = chunk_start + offset
+                    if minimum_sheets > limit():
+                        diagnostics['areaPruned'] += 1
+                        break
+                    diagnostics['trials'] += 1
+                    if batch_boards is not None:
+                        board = batch_boards[offset]
+                    else:
+                        try:
+                            if use_columns:
+                                board = pack_one_columns(srcs, bank, first.copy(), args.board_width, args.board_height,
+                                                         args.gap, args.margin, args.resolution, args.seed + variant,
+                                                         mode, order, lookahead, allowed_angles=allowed_angles)
+                            else:
+                                board = pack_one(srcs, bank, first.copy(), args.board_width, args.board_height,
+                                                 args.gap, args.margin, args.resolution, args.seed + variant,
+                                                 mode, order, lookahead, allowed_angles=allowed_angles)
+                        except MemoryError:
+                            if use_columns or allowed_angles is not None:
+                                continue
+                            raise
+                    if not board:
+                        continue
+                    counts = Counter(p['i'] for p in board)
+                    remaining = tuple(quantity - factor * counts[i] for i, quantity in enumerate(quota))
+                    if any(quantity < 0 for quantity in remaining):
+                        raise ValueError('Repeated subtemplate exceeds the lot quantity')
+                    if factor + lower_bound(remaining) > limit():
+                        diagnostics['areaPruned'] += 1
+                        continue
+                    if progress:
+                        progress(factor, variant + 1, len(board), sum(remaining))
+                    if remaining in tail_cache:
+                        diagnostics['cacheHits'] += 1
+                        tail = tail_cache[remaining]
+                    else:
+                        diagnostics['tailSearches'] += 1
+                        tail = pack_material_boards(srcs, bank, remaining, args) if any(remaining) else []
+                        tail_cache[remaining] = tail
+                    detail = dict(factor=factor, variant=variant, mode=mode, order=order, lookahead=lookahead)
+                    if tail and factor + 1 <= limit() and lower_bound(remaining) <= 1:
+                        placed = Counter(p['i'] for p in tail[0])
+                        missing = [q - placed[i] for i, q in enumerate(remaining)]
+                        if 1 <= sum(missing) <= 2:
+                            rank = (sum(missing), sum(srcs[i]['area'] * q for i, q in enumerate(missing)),
+                                    -len(tail[0]) / sum(remaining), factor)
+                            previous = near_full.get(remaining)
+                            if previous is None or rank < previous[0]:
+                                near_full[remaining] = (rank, board, tail[0], detail)
+                    if factor + len(tail) > limit():
+                        continue
+                    lot = [board] * factor + tail
+                    actual = Counter(p['i'] for page in lot for p in page)
+                    if any(actual[i] != quantity for i, quantity in enumerate(quota)):
+                        raise ValueError('Repeated subtemplate remainder does not preserve the lot quantity')
+                    yield lot, detail
     # Spend the separate whole-job order budget on the closest distinct
     # residual quotas only; do not launch a genetic search for every head.
     diagnostics['orderSearches'] = []

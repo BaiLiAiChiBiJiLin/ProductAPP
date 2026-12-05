@@ -19,6 +19,8 @@ from functools import lru_cache
 
 import numpy as np
 
+from nesting_profile import get_profiler, profile_measure
+
 _MIB = 1024 * 1024
 _U32 = 2**32 - 1
 _U64 = 2**64 - 1
@@ -68,6 +70,24 @@ class _Config(ct.Structure):
 class _Placement(ct.Structure):
     _fields_ = [('source_index', ct.c_uint32), ('mask_index', ct.c_uint32),
                 ('x', ct.c_uint32), ('y', ct.c_uint32)]
+
+
+class _BatchTrial(ct.Structure):
+    _fields_ = [
+        ('config', _Config),
+        ('sources', ct.POINTER(_Source)),
+        ('source_count', ct.c_size_t),
+        ('mask_indexes', ct.POINTER(ct.c_uint32)),
+        ('mask_index_count', ct.c_size_t),
+        ('limits', ct.POINTER(_Limit)),
+        ('limit_count', ct.c_size_t),
+        ('order', ct.POINTER(ct.c_uint32)),
+        ('order_count', ct.c_size_t),
+        ('quantities', ct.POINTER(ct.c_uint64)),
+        ('quantity_count', ct.c_size_t),
+        ('initial_occupancy', ct.POINTER(ct.c_uint8)),
+        ('occupancy_len', ct.c_size_t),
+    ]
 
 
 _Progress = ct.CFUNCTYPE(None, ct.c_uint64, ct.c_uint64, ct.c_void_p)
@@ -173,6 +193,38 @@ def _load_library(path):
         if seeded is not None:
             seeded.argtypes = functions['nc_pack'][0][:-2] + [ct.POINTER(ct.c_uint8), ct.c_size_t] + functions['nc_pack'][0][-2:]
             seeded.restype = ct.c_int32
+        batch_fn = getattr(lib, 'nc_pack_batch', None)
+        if batch_fn is not None:
+            batch_fn.argtypes = [ct.c_void_p, ct.POINTER(_BatchTrial), ct.c_size_t]
+            batch_fn.restype = ct.c_int32
+            lib.nc_batch_placement_count.argtypes = [ct.c_void_p, ct.c_size_t]
+            lib.nc_batch_placement_count.restype = ct.c_size_t
+            lib.nc_copy_batch_placements.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(_Placement), ct.c_size_t]
+            lib.nc_copy_batch_placements.restype = ct.c_int32
+        compact_fn = getattr(lib, 'nc_compact_board', None)
+        if compact_fn is not None:
+            compact_fn.argtypes = [
+                ct.POINTER(ct.c_double), ct.c_size_t,
+                ct.POINTER(ct.c_uint32), ct.c_size_t,
+                ct.POINTER(ct.c_double),
+                ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_double),
+                ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.c_size_t,
+                ct.c_double, ct.c_double, ct.c_double, ct.c_double, ct.c_uint32,
+                ct.POINTER(ct.c_double),
+            ]
+            compact_fn.restype = ct.c_int32
+        validate_fn = getattr(lib, 'nc_validate_board', None)
+        if validate_fn is not None:
+            validate_fn.argtypes = [
+                ct.POINTER(ct.c_double), ct.c_size_t,
+                ct.POINTER(ct.c_uint32), ct.c_size_t,
+                ct.POINTER(ct.c_double),
+                ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_double),
+                ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.c_size_t,
+                ct.c_double, ct.c_double, ct.c_double, ct.c_double,
+                ct.POINTER(ct.c_uint32),
+            ]
+            validate_fn.restype = ct.c_int32
         return lib
     except (OSError, AttributeError) as exc:
         raise RustUnavailable(f'Rust nesting library unavailable: {path} ({exc})') from exc
@@ -315,6 +367,8 @@ class _NativeBank:
         self.lib = _load_library(_library_path())
         self.signature = _bank_signature(bank)
         self.items, self.indexes = [], {}
+        self._limits_cache = {}
+        self._variants_cache = {}
         estimate = 0
         for items in bank.values():
             for item in items:
@@ -339,20 +393,21 @@ class _NativeBank:
         self.configured_workers = workers
         self.worker_upgrade_after = time.monotonic() + 2.
         self.budget = budget
-        self._check(self.lib.nc_create(workers, budget, ct.byref(self.handle)), 'create')
-        try:
-            for expected, item in enumerate(self.items):
-                # This is a no-copy view for the normal contiguous uint8 bank.
-                # The local reference stays alive through the complete upload.
-                mask = np.ascontiguousarray(item['mask'], dtype=np.uint8)
-                index = ct.c_uint32()
-                self._check(self.lib.nc_add_mask(self.handle, mask.ctypes.data_as(ct.POINTER(ct.c_uint8)),
-                                                mask.size, item['w'], item['h'], ct.byref(index)), 'upload mask')
-                if index.value != expected:
-                    raise NativeCoreError('Native mask indices are inconsistent')
-        except BaseException:
-            self.close()
-            raise
+        with profile_measure("native_bank_create"):
+            self._check(self.lib.nc_create(workers, budget, ct.byref(self.handle)), 'create')
+            try:
+                for expected, item in enumerate(self.items):
+                    # This is a no-copy view for the normal contiguous uint8 bank.
+                    # The local reference stays alive through the complete upload.
+                    mask = np.ascontiguousarray(item['mask'], dtype=np.uint8)
+                    index = ct.c_uint32()
+                    self._check(self.lib.nc_add_mask(self.handle, mask.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                                                    mask.size, item['w'], item['h'], ct.byref(index)), 'upload mask')
+                    if index.value != expected:
+                        raise NativeCoreError('Native mask indices are inconsistent')
+            except BaseException:
+                self.close()
+                raise
 
     def _check(self, result, operation):
         if result:
@@ -403,18 +458,46 @@ class _NativeBank:
             finally:
                 self._packing = False
 
-    def _pack(self, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
-             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None,
-             allowed_angles=None):
-        if self.signature != _bank_signature(bank):
-            raise NativeCoreError('Mask bank changed after native upload; recreate its job context')
+    def _get_limits(self, cols, rows, board_w, board_h, margin, res):
+        key = (cols, rows, float(board_w), float(board_h), float(margin), float(res))
+        cached = self._limits_cache.get(key)
+        if cached is not None:
+            return cached
+        limits = []
+        for item in self.items:
+            max_x, max_y = cols - item['w'], rows - item['h']
+            if 'frame_width' in item:
+                fw, fh = item['frame_width'], item['frame_height']
+                if not math.isfinite(float(fw)) or not math.isfinite(float(fh)) or fw < 0 or fh < 0:
+                    raise ValueError('Rotated frame dimensions must be finite and nonnegative')
+                max_x = min(max_x, math.floor((board_w - 2 * margin - fw + 1e-7) / res))
+                max_y = min(max_y, math.floor((board_h - 2 * margin - fh + 1e-7) / res))
+            limits.append(_Limit(max(-1, max_x), max(-1, max_y)))
+        c_limits = (_Limit * len(limits))(*limits)
+        pair = (limits, c_limits)
+        if len(self._limits_cache) >= 16:
+            self._limits_cache.clear()
+        self._limits_cache[key] = pair
+        return pair
+
+    def _get_variants(self, bank, source_id, allowed_angles):
+        ang_key = None if allowed_angles is None else tuple(sorted({round(float(a) % 360., 4) for a in allowed_angles}))
+        key = (source_id, ang_key)
+        cached = self._variants_cache.get(key)
+        if cached is not None:
+            return cached
+        variants = [self.indexes[id(item)] for item in filter_variants(bank[source_id], allowed_angles)]
+        pair = (variants, set(variants))
+        self._variants_cache[key] = pair
+        return pair
+
+    def _prepare_trial(self, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
+                       mode='top', order_mode='small', lookahead=1, initial_occupancy=None,
+                       allowed_angles=None):
         grid_origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
         initial_occupancy = validated_occupancy(initial_occupancy, rows, cols)
-        seeded_function = getattr(self.lib, 'nc_pack_seeded', None)
-        if initial_occupancy is not None and seeded_function is None:
-            raise NativeCoreError('Native nesting library lacks seeded occupancy support; keeping fixed pieces in Python')
         if cols == 0 or rows == 0:
-            return []
+            return None
         lookahead = max(1, _integer(lookahead, 'Lookahead'))
         source_ids = [_integer(s['i'], 'Source index', len(remaining) - 1) for s in srcs]
         if len(source_ids) != len(set(source_ids)):
@@ -440,35 +523,74 @@ class _NativeBank:
         elif order_mode == 'balanced':
             order.sort(key=lambda j: -remaining[srcs[j]['i']])
         elif order_mode == 'input':
-            pass  # The supplied source priority is independent of true area.
+            pass
         else:
             order.sort(key=lambda j: srcs[j]['area'] * (.7 + .6 * rng.random()))
         weight = .002 + rng.random() * .014
-        sources, indexes = [], []
-        allowed = []
+        sources, indexes, allowed = [], [], []
         for i in source_ids:
-            variants = [self.indexes[id(item)] for item in filter_variants(bank[i], allowed_angles)]
+            variants, allowed_set = self._get_variants(bank, i, allowed_angles)
             sources.append(_Source(len(indexes), len(variants)))
             indexes.extend(variants)
-            allowed.append(set(variants))
-        limits = []
-        for item in self.items:
-            max_x, max_y = cols - item['w'], rows - item['h']
-            if 'frame_width' in item:
-                fw, fh = item['frame_width'], item['frame_height']
-                if not math.isfinite(float(fw)) or not math.isfinite(float(fh)) or fw < 0 or fh < 0:
-                    raise ValueError('Rotated frame dimensions must be finite and nonnegative')
-                max_x = min(max_x, math.floor((board_w - 2 * margin - fw + 1e-7) / res))
-                max_y = min(max_y, math.floor((board_h - 2 * margin - fh + 1e-7) / res))
-            limits.append(_Limit(max(-1, max_x), max(-1, max_y)))
+            allowed.append(allowed_set)
+        limits, c_limits = self._get_limits(cols, rows, board_w, board_h, margin, res)
         config = _Config(cols, rows, lookahead, 0, weight, .65 if mode == 'bl' else (1. if mode == 'top' else .35))
         c_sources = (_Source * len(sources))(*sources)
         c_indexes = (ct.c_uint32 * len(indexes))(*indexes)
-        c_limits = (_Limit * len(limits))(*limits)
         c_order = (ct.c_uint32 * len(order))(*order)
         c_quantities = (ct.c_uint64 * len(quantities))(*quantities)
+        occ_arr = None if initial_occupancy is None else np.ascontiguousarray(initial_occupancy, dtype=np.uint8)
+        return dict(
+            grid_origin=grid_origin, res=res, source_ids=source_ids, quantities=quantities,
+            sources=sources, allowed=allowed, limits=limits, config=config,
+            c_sources=c_sources, c_indexes=c_indexes, c_limits=c_limits,
+            c_order=c_order, c_quantities=c_quantities, occ_arr=occ_arr,
+            lookahead=lookahead, seeded=occ_arr is not None,
+        )
+
+    def _unpack_placements(self, raw, prep, remaining):
+        placed = []
+        used = [0] * len(prep['source_ids'])
+        allowed = prep['allowed']
+        limits = prep['limits']
+        source_ids = prep['source_ids']
+        grid_origin = prep['grid_origin']
+        res = prep['res']
+        for entry in raw:
+            j, m = entry.source_index, entry.mask_index
+            if j >= len(source_ids) or m not in allowed[j]:
+                raise NativeCoreError('Native placement references an invalid source/mask')
+            item, limit = self.items[m], limits[m]
+            if entry.x > limit.max_x or entry.y > limit.max_y:
+                raise NativeCoreError('Native placement exceeds its sheet/frame bounds')
+            placed.append(dict(i=source_ids[j], angle=item['angle'],
+                               tx=grid_origin + entry.x * res - item['bx'],
+                               ty=grid_origin + entry.y * res - item['by']))
+            used[j] += 1
+        quantities = prep['quantities']
+        c_quantities = prep['c_quantities']
+        if any(quantities[j] - used[j] != c_quantities[j] for j in range(len(source_ids))):
+            raise NativeCoreError('Native placement quantities are inconsistent')
+        for j, i in enumerate(source_ids):
+            remaining[i] = int(c_quantities[j])
+        return placed
+
+    def _pack(self, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
+             mode='top', order_mode='small', lookahead=1, progress=None, initial_occupancy=None,
+             allowed_angles=None):
+        t_pack_start = time.perf_counter()
+        if self.signature != _bank_signature(bank):
+            raise NativeCoreError('Mask bank changed after native upload; recreate its job context')
+        seeded_function = getattr(self.lib, 'nc_pack_seeded', None)
+        if initial_occupancy is not None and seeded_function is None:
+            raise NativeCoreError('Native nesting library lacks seeded occupancy support; keeping fixed pieces in Python')
+        prep = self._prepare_trial(
+            srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
+            mode, order_mode, lookahead, initial_occupancy, allowed_angles)
+        if prep is None:
+            return []
         callback_errors = []
-        untouched = sum(remaining) - sum(quantities)
+        untouched = sum(remaining) - sum(prep['quantities'])
 
         def report(count, left, _user):
             if not callback_errors:
@@ -478,42 +600,124 @@ class _NativeBank:
                     callback_errors.append(exc)
 
         callback = _Progress(report) if progress else _Progress()
-        # All ctypes buffers, mask metadata and callback references remain live
-        # until nc_pack joins its bounded workers and returns.
-        pack_args = (self.handle, ct.byref(config), c_sources, len(sources),
-                     c_indexes, len(indexes), c_limits, len(limits), c_order, len(order),
-                     c_quantities, len(quantities))
-        if initial_occupancy is None:
+        pack_args = (
+            self.handle, ct.byref(prep['config']),
+            prep['c_sources'], len(prep['sources']),
+            prep['c_indexes'], len(prep['c_indexes']),
+            prep['c_limits'], len(prep['limits']),
+            prep['c_order'], len(prep['c_order']),
+            prep['c_quantities'], len(prep['quantities']),
+        )
+        t_native_start = time.perf_counter()
+        if prep['occ_arr'] is None:
             result = self.lib.nc_pack(*pack_args, callback, None)
         else:
-            occupancy = np.ascontiguousarray(initial_occupancy, dtype=np.uint8)
-            result = seeded_function(*pack_args, occupancy.ctypes.data_as(ct.POINTER(ct.c_uint8)),
-                                     occupancy.size, callback, None)
+            occ = prep['occ_arr']
+            result = seeded_function(*pack_args, occ.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                                     occ.size, callback, None)
+        t_native_elapsed = time.perf_counter() - t_native_start
         if callback_errors:
             raise _CallbackFailure(callback_errors[0])
         self._check(result, 'pack')
         count = self.lib.nc_placement_count(self.handle)
-        if count > sum(quantities) or count * ct.sizeof(_Placement) > self.budget:
+        if count > sum(prep['quantities']) or count * ct.sizeof(_Placement) > self.budget:
             raise NativeCoreError('Native placement count exceeds its valid bounds')
         raw = (_Placement * count)()
         self._check(self.lib.nc_copy_placements(self.handle, raw, count), 'copy placements')
-        placed, used = [], [0] * len(srcs)
-        for entry in raw:
-            j, m = entry.source_index, entry.mask_index
-            if j >= len(srcs) or m not in allowed[j]:
-                raise NativeCoreError('Native placement references an invalid source/mask')
-            item, limit = self.items[m], limits[m]
-            if entry.x > limit.max_x or entry.y > limit.max_y:
-                raise NativeCoreError('Native placement exceeds its sheet/frame bounds')
-            placed.append(dict(i=source_ids[j], angle=item['angle'],
-                               tx=grid_origin + entry.x * res - item['bx'],
-                               ty=grid_origin + entry.y * res - item['by']))
-            used[j] += 1
-        if any(quantities[j] - used[j] != c_quantities[j] for j in range(len(srcs))):
-            raise NativeCoreError('Native placement quantities are inconsistent')
-        for j, i in enumerate(source_ids):
-            remaining[i] = int(c_quantities[j])
+        placed = self._unpack_placements(raw, prep, remaining)
+        prof = get_profiler()
+        if prof is not None:
+            max_angles = max((s.mask_count for s in prep['sources']), default=0)
+            prof.record_pack(
+                backend='rust',
+                total_seconds=time.perf_counter() - t_pack_start,
+                native_seconds=t_native_elapsed,
+                max_angles=max_angles,
+                lookahead=prep['lookahead'],
+                seeded=prep['seeded'],
+                placed_count=len(placed),
+            )
         return placed
+
+    def pack_batch(self, bank, specs):
+        with self._lock:
+            if self._packing:
+                raise NativeCoreError('Cannot reenter a native context from its progress callback')
+            self._packing = True
+            try:
+                return self._pack_batch(bank, specs)
+            finally:
+                self._packing = False
+
+    def _pack_batch(self, bank, specs):
+        t_batch_start = time.perf_counter()
+        if self.signature != _bank_signature(bank):
+            raise NativeCoreError('Mask bank changed after native upload; recreate its job context')
+        batch_fn = getattr(self.lib, 'nc_pack_batch', None)
+        if batch_fn is None:
+            raise NativeCoreError('Native nesting library lacks nc_pack_batch support')
+        preps = []
+        active_indices = []
+        c_trials_list = []
+        for idx, spec in enumerate(specs):
+            rem = spec['remaining']
+            prep = self._prepare_trial(
+                spec['srcs'], bank, rem, spec['board_w'], spec['board_h'],
+                spec['gap'], spec['margin'], spec['res'], spec['seed'],
+                spec.get('mode', 'top'), spec.get('order_mode', 'small'),
+                spec.get('lookahead', 1), spec.get('initial_occupancy'),
+                spec.get('allowed_angles'),
+            )
+            preps.append(prep)
+            if prep is not None:
+                occ = prep['occ_arr']
+                occ_ptr = ct.POINTER(ct.c_uint8)() if occ is None else occ.ctypes.data_as(ct.POINTER(ct.c_uint8))
+                occ_len = 0 if occ is None else occ.size
+                c_trials_list.append(_BatchTrial(
+                    prep['config'],
+                    prep['c_sources'], len(prep['sources']),
+                    prep['c_indexes'], len(prep['c_indexes']),
+                    prep['c_limits'], len(prep['limits']),
+                    prep['c_order'], len(prep['c_order']),
+                    prep['c_quantities'], len(prep['quantities']),
+                    occ_ptr, occ_len,
+                ))
+                active_indices.append(idx)
+        results = [([], list(spec['remaining'])) for spec in specs]
+        if not c_trials_list:
+            return results
+        c_trials = (_BatchTrial * len(c_trials_list))(*c_trials_list)
+        t_native_start = time.perf_counter()
+        rc = batch_fn(self.handle, c_trials, len(c_trials_list))
+        t_native_elapsed = time.perf_counter() - t_native_start
+        self._check(rc, 'pack_batch')
+        for b_idx, orig_idx in enumerate(active_indices):
+            prep = preps[orig_idx]
+            rem = list(specs[orig_idx]['remaining'])
+            count = self.lib.nc_batch_placement_count(self.handle, b_idx)
+            raw = (_Placement * count)()
+            self._check(self.lib.nc_copy_batch_placements(self.handle, b_idx, raw, count), 'copy batch placements')
+            placed = self._unpack_placements(raw, prep, rem)
+            results[orig_idx] = (placed, rem)
+        prof = get_profiler()
+        if prof is not None and active_indices:
+            total_elapsed = time.perf_counter() - t_batch_start
+            n_act = len(active_indices)
+            per_total = total_elapsed / n_act
+            per_native = t_native_elapsed / n_act
+            for orig_idx in active_indices:
+                prep = preps[orig_idx]
+                max_angles = max((s.mask_count for s in prep['sources']), default=0)
+                prof.record_pack(
+                    backend='rust',
+                    total_seconds=per_total,
+                    native_seconds=per_native,
+                    max_angles=max_angles,
+                    lookahead=prep['lookahead'],
+                    seeded=prep['seeded'],
+                    placed_count=len(results[orig_idx][0]),
+                )
+        return results
 
 
 def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
@@ -683,3 +887,216 @@ def dispatch(python_impl, srcs, bank, remaining, board_w, board_h, gap, margin, 
             return placed
     _record_status(bank, status)
     return placed
+
+
+def dispatch_batch(python_impl, bank, specs):
+    """Run multiple independent single-board trials in parallel in Rust when available.
+
+    Each spec is a dict with keys: srcs, remaining, board_w, board_h, gap, margin,
+    res, seed, mode, order_mode, lookahead, and optional initial_occupancy,
+    allowed_angles, columns (bool: transpose board and rotate placements back).
+    Returns a list of ``(placed, next_remaining)`` in exact input order.
+    """
+    if not specs:
+        return []
+    requested = os.environ.get('PRINTFLOW_NESTING_CORE', 'auto').strip().lower()
+    use_native = (
+        len(specs) > 1
+        and requested != 'python'
+        and isinstance(bank, MaskBank)
+        and getattr(bank, '_native_failure', None) is None
+        and getattr(bank, '_native_resource_failure', None) is None
+    )
+    if use_native:
+        native_specs = []
+        for spec in specs:
+            if spec.get('columns'):
+                ang = spec.get('allowed_angles')
+                t_ang = None if ang is None else tuple((float(a) - 90.0) % 360.0 for a in ang)
+                native_specs.append(dict(
+                    spec,
+                    board_w=spec['board_h'],
+                    board_h=spec['board_w'],
+                    allowed_angles=t_ang,
+                ))
+            else:
+                native_specs.append(spec)
+        try:
+            context = getattr(bank, '_native_context', None)
+            if context is None:
+                context = _NativeBank(bank)
+                bank._native_context = context
+            if getattr(context.lib, 'nc_pack_batch', None) is not None:
+                raw_results = context.pack_batch(bank, native_specs)
+                out = []
+                for spec, (placed, rem) in zip(specs, raw_results):
+                    if spec.get('columns'):
+                        bw = spec['board_w']
+                        placed = [dict(p, angle=(p['angle'] + 90) % 360,
+                                       tx=bw - p['ty'], ty=p['tx']) for p in placed]
+                    out.append((placed, rem))
+                status = dict(requested=requested, backend='rust', current_backend='rust',
+                              reason=None, resource_recovery=False,
+                              recovered=bool(getattr(bank, '_native_recovered', False)))
+                status.update(context.status())
+                _record_status(bank, status)
+                return out
+        except (NativeCoreError, MemoryError):
+            pass
+    # Seamless serial fallback preserving exact semantics.
+    out = []
+    for spec in specs:
+        rem = list(spec['remaining'])
+        extra = {} if spec.get('allowed_angles') is None else dict(allowed_angles=spec['allowed_angles'])
+        if spec.get('columns'):
+            ang = spec.get('allowed_angles')
+            t_extra = {} if ang is None else dict(allowed_angles=tuple((float(a) - 90.0) % 360.0 for a in ang))
+            placed = dispatch(
+                python_impl, spec['srcs'], bank, rem,
+                spec['board_h'], spec['board_w'], spec['gap'], spec['margin'],
+                spec['res'], spec['seed'], spec.get('mode', 'top'),
+                spec.get('order_mode', 'small'), spec.get('lookahead', 1),
+                None, spec.get('initial_occupancy'), **t_extra)
+            bw = spec['board_w']
+            placed = [dict(p, angle=(p['angle'] + 90) % 360,
+                           tx=bw - p['ty'], ty=p['tx']) for p in placed]
+        else:
+            placed = dispatch(
+                python_impl, spec['srcs'], bank, rem,
+                spec['board_w'], spec['board_h'], spec['gap'], spec['margin'],
+                spec['res'], spec['seed'], spec.get('mode', 'top'),
+                spec.get('order_mode', 'small'), spec.get('lookahead', 1),
+                None, spec.get('initial_occupancy'), **extra)
+        out.append((placed, rem))
+    return out
+
+
+def _source_poly_cache(src):
+    cached = src.get('_nc_geom')
+    if cached is not None:
+        return cached
+    poly = src.get('poly')
+    if poly is None or not hasattr(poly, 'exterior'):
+        return None
+    pts = np.asarray(poly.exterior.coords, dtype=np.float64)
+    if len(pts) >= 4 and np.allclose(pts[0], pts[-1], atol=1e-12):
+        pts = pts[:-1]
+    if len(pts) < 3:
+        return None
+    coords = np.ascontiguousarray(pts[:, :2].reshape(-1), dtype=np.float64)
+    frame = src.get('frame')
+    if frame is not None:
+        fb = frame.bounds
+        fvals = (float(fb[0]), float(fb[1]), float(fb[2]), float(fb[3]))
+    else:
+        fvals = (float('nan'), 0.0, 0.0, 0.0)
+    cached = (coords, len(pts), fvals)
+    src['_nc_geom'] = cached
+    return cached
+
+
+def _pack_board_geometry(srcs, placed):
+    local_map = {}
+    coord_parts = []
+    offsets = [0]
+    frame_vals = []
+    p_src = np.empty(len(placed), dtype=np.uint32)
+    p_ang = np.empty(len(placed), dtype=np.float64)
+    p_tx = np.empty(len(placed), dtype=np.float64)
+    p_ty = np.empty(len(placed), dtype=np.float64)
+    for k, p in enumerate(placed):
+        si = p['i']
+        li = local_map.get(si)
+        if li is None:
+            geom = _source_poly_cache(srcs[si])
+            if geom is None:
+                return None
+            coords, vcount, fvals = geom
+            li = len(local_map)
+            local_map[si] = li
+            coord_parts.append(coords)
+            offsets.append(offsets[-1] + vcount)
+            frame_vals.extend(fvals)
+        p_src[k] = li
+        p_ang[k] = float(p['angle'])
+        p_tx[k] = float(p['tx'])
+        p_ty[k] = float(p['ty'])
+    src_coords = np.ascontiguousarray(np.concatenate(coord_parts), dtype=np.float64)
+    src_offsets = np.ascontiguousarray(offsets, dtype=np.uint32)
+    src_frames = np.ascontiguousarray(frame_vals, dtype=np.float64)
+    return src_coords, src_offsets, len(local_map), src_frames, p_src, p_ang, p_tx, p_ty
+
+
+def native_compact_board(srcs, placed, board_w, board_h, gap, margin=0.0, passes=2):
+    """Run exact continuous compaction in the Rust core; return None to fall back to Python."""
+    if os.environ.get('PRINTFLOW_NESTING_CORE', 'auto').strip().lower() == 'python':
+        return None
+    if len(placed) < 2 or passes <= 0:
+        return placed, 0.0
+    try:
+        lib = _load_library(_library_path())
+    except RustUnavailable:
+        return None
+    fn = getattr(lib, 'nc_compact_board', None)
+    if fn is None:
+        return None
+    packed = _pack_board_geometry(srcs, placed)
+    if packed is None:
+        return None
+    src_coords, src_offsets, src_count, src_frames, p_src, p_ang, p_tx, p_ty = packed
+    moved = ct.c_double(0.0)
+    rc = fn(
+        src_coords.ctypes.data_as(ct.POINTER(ct.c_double)), src_coords.size,
+        src_offsets.ctypes.data_as(ct.POINTER(ct.c_uint32)), src_count,
+        src_frames.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_src.ctypes.data_as(ct.POINTER(ct.c_uint32)),
+        p_ang.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_tx.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_ty.ctypes.data_as(ct.POINTER(ct.c_double)),
+        len(placed),
+        float(board_w), float(board_h), float(gap), float(margin), int(passes),
+        ct.byref(moved),
+    )
+    if rc != 0:
+        return None
+    if moved.value < 0.1:
+        return placed, 0.0
+    items = [dict(p, tx=float(p_tx[k]), ty=float(p_ty[k])) for k, p in enumerate(placed)]
+    return items, float(moved.value)
+
+
+def native_validate_board(srcs, board, board_w, board_h, gap, margin=0.0):
+    """Exact Rust bounds & spacing check for gap > 0; returns True/False or None to fall back."""
+    if os.environ.get('PRINTFLOW_NESTING_CORE', 'auto').strip().lower() == 'python':
+        return None
+    if gap <= 1e-5:
+        return None
+    if not board:
+        return True
+    try:
+        lib = _load_library(_library_path())
+    except RustUnavailable:
+        return None
+    fn = getattr(lib, 'nc_validate_board', None)
+    if fn is None:
+        return None
+    packed = _pack_board_geometry(srcs, board)
+    if packed is None:
+        return None
+    src_coords, src_offsets, src_count, src_frames, p_src, p_ang, p_tx, p_ty = packed
+    valid = ct.c_uint32(0)
+    rc = fn(
+        src_coords.ctypes.data_as(ct.POINTER(ct.c_double)), src_coords.size,
+        src_offsets.ctypes.data_as(ct.POINTER(ct.c_uint32)), src_count,
+        src_frames.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_src.ctypes.data_as(ct.POINTER(ct.c_uint32)),
+        p_ang.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_tx.ctypes.data_as(ct.POINTER(ct.c_double)),
+        p_ty.ctypes.data_as(ct.POINTER(ct.c_double)),
+        len(board),
+        float(board_w), float(board_h), float(gap), float(margin),
+        ct.byref(valid),
+    )
+    if rc != 0:
+        return None
+    return valid.value == 1

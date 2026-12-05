@@ -142,35 +142,118 @@ fn collect(
     Ok(())
 }
 
-fn contains(ring: &[[f64; 2]], point: [f64; 2]) -> bool {
-    let mut inside = false;
-    for i in 0..ring.len() {
-        let a = ring[i];
-        let b = ring[(i + 1) % ring.len()];
-        if on_segment(a, b, point) {
-            return true;
-        }
-        if (a[1] > point[1]) != (b[1] > point[1])
-            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
-            inside = !inside;
-        }
-    }
-    inside
+const POLY_CHUNK_SIZE: usize = 16;
+
+struct OuterPolyIndex<'a> {
+    ring: &'a [[f64; 2]],
+    bbox: [f64; 4],
+    chunks: Vec<[f64; 4]>,
 }
 
-fn encloses(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
-    inner.iter().enumerate().all(|(i, &a)| {
-        let b = inner[(i + 1) % inner.len()];
-        contains(outer, a)
-            && contains(outer, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])
-            && outer.iter().enumerate().all(|(j, &c)| {
-                let d = outer[(j + 1) % outer.len()];
-                // Proper crossings reveal an edge spanning a concave notch.
-                !(cross(a, b, c) * cross(a, b, d) < -1e-12
-                    && cross(c, d, a) * cross(c, d, b) < -1e-12)
-            })
-    })
+impl<'a> OuterPolyIndex<'a> {
+    fn new(ring: &'a [[f64; 2]]) -> Self {
+        let n = ring.len();
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        let chunk_count = n.div_ceil(POLY_CHUNK_SIZE);
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for c in 0..chunk_count {
+            let start = c * POLY_CHUNK_SIZE;
+            let end = (start + POLY_CHUNK_SIZE).min(n);
+            let mut cx0 = f64::INFINITY;
+            let mut cy0 = f64::INFINITY;
+            let mut cx1 = f64::NEG_INFINITY;
+            let mut cy1 = f64::NEG_INFINITY;
+            for i in start..end {
+                let a = ring[i];
+                let b = ring[if i + 1 < n { i + 1 } else { 0 }];
+                cx0 = cx0.min(a[0]).min(b[0]);
+                cy0 = cy0.min(a[1]).min(b[1]);
+                cx1 = cx1.max(a[0]).max(b[0]);
+                cy1 = cy1.max(a[1]).max(b[1]);
+            }
+            bx0 = bx0.min(cx0);
+            by0 = by0.min(cy0);
+            bx1 = bx1.max(cx1);
+            by1 = by1.max(cy1);
+            chunks.push([cx0, cy0, cx1, cy1]);
+        }
+        Self {
+            ring,
+            bbox: [bx0, by0, bx1, by1],
+            chunks,
+        }
+    }
+
+    fn contains(&self, point: [f64; 2]) -> bool {
+        const EPS: f64 = 1e-8;
+        if point[0] < self.bbox[0] - EPS
+            || point[0] > self.bbox[2] + EPS
+            || point[1] < self.bbox[1] - EPS
+            || point[1] > self.bbox[3] + EPS
+        {
+            return false;
+        }
+        let n = self.ring.len();
+        let mut inside = false;
+        for (c_idx, &cb) in self.chunks.iter().enumerate() {
+            if point[1] < cb[1] - EPS || point[1] > cb[3] + EPS || point[0] > cb[2] + EPS {
+                continue;
+            }
+            let start = c_idx * POLY_CHUNK_SIZE;
+            let end = (start + POLY_CHUNK_SIZE).min(n);
+            for i in start..end {
+                let a = self.ring[i];
+                let b = self.ring[if i + 1 < n { i + 1 } else { 0 }];
+                if on_segment(a, b, point) {
+                    return true;
+                }
+                if (a[1] > point[1]) != (b[1] > point[1])
+                    && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
+                {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    fn encloses(&self, inner: &[[f64; 2]]) -> bool {
+        const EPS: f64 = 1e-8;
+        let n_outer = self.ring.len();
+        let n_inner = inner.len();
+        for i in 0..n_inner {
+            let a = inner[i];
+            let b = inner[if i + 1 < n_inner { i + 1 } else { 0 }];
+            if !self.contains(a) || !self.contains([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]) {
+                return false;
+            }
+            let ex0 = a[0].min(b[0]) - EPS;
+            let ey0 = a[1].min(b[1]) - EPS;
+            let ex1 = a[0].max(b[0]) + EPS;
+            let ey1 = a[1].max(b[1]) + EPS;
+            for (c_idx, &cb) in self.chunks.iter().enumerate() {
+                if ex1 < cb[0] || cb[2] < ex0 || ey1 < cb[1] || cb[3] < ey0 {
+                    continue;
+                }
+                let start = c_idx * POLY_CHUNK_SIZE;
+                let end = (start + POLY_CHUNK_SIZE).min(n_outer);
+                for j in start..end {
+                    let c = self.ring[j];
+                    let d = self.ring[if j + 1 < n_outer { j + 1 } else { 0 }];
+                    // Proper crossings reveal an edge spanning a concave notch.
+                    if cross(a, b, c) * cross(a, b, d) < -1e-12
+                        && cross(c, d, a) * cross(c, d, b) < -1e-12
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 fn convex_envelope(rings: &[Ring]) -> Ring {
@@ -252,12 +335,20 @@ const VERIFY_EDGE_TOLERANCE_MM: f64 = 0.1;
 // of visible samples; alpha 2+ and substantial faint images are never ignored.
 const MAX_QUANTIZATION_NOISE_PIXELS: usize = (VERIFY_PIXELS_PER_MM * VERIFY_PIXELS_PER_MM) as usize;
 
+struct DecodedVerifyImage<'a> {
+    pixmap: tiny_skia::Pixmap,
+    abs_transform: Transform,
+    clip: Option<(&'a ClipPath, Transform)>,
+}
+
 #[derive(Default)]
 struct RenderBudget {
     decoded_pixels: f64,
     layer_pixels: f64,
     nodes: usize,
     images: usize,
+    can_direct_render: bool,
+    has_visible_path: bool,
 }
 
 fn simple_clip_tree(group: &Group, budget: &mut RenderBudget) -> bool {
@@ -278,7 +369,53 @@ fn simple_clip_tree(group: &Group, budget: &mut RenderBudget) -> bool {
     true
 }
 
-fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBudget) -> bool {
+fn fill_clip_group_mask(
+    group: &Group,
+    base_transform: Transform,
+    mask: &mut tiny_skia::Mask,
+) -> bool {
+    if group.opacity().get() < 1.0
+        || group.clip_path().is_some()
+        || group.mask().is_some()
+        || !group.filters().is_empty()
+    {
+        return false;
+    }
+    for node in group.children() {
+        match node {
+            Node::Group(child) => {
+                if !fill_clip_group_mask(child, base_transform, mask) {
+                    return false;
+                }
+            }
+            Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                let rule = match path.fill().map(|f| f.rule()) {
+                    Some(usvg::FillRule::EvenOdd) => tiny_skia::FillRule::EvenOdd,
+                    _ => tiny_skia::FillRule::Winding,
+                };
+                mask.fill_path(
+                    path.data(),
+                    rule,
+                    true,
+                    base_transform.pre_concat(path.abs_transform()),
+                );
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn can_verify_render<'a>(
+    group: &'a Group,
+    transform: Transform,
+    active_clip: Option<(&'a ClipPath, Transform)>,
+    budget: &mut RenderBudget,
+    decoded_images: &mut Vec<DecodedVerifyImage<'a>>,
+) -> bool {
     if group.opacity().get() == 0.0 {
         return true;
     }
@@ -287,6 +424,7 @@ fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBud
     if !group.filters().is_empty() || group.mask().is_some() {
         return false;
     }
+    let mut next_clip = active_clip;
     if group.should_isolate() {
         let Some(bounds) = group.abs_layer_bounding_box().transform(transform) else {
             return false;
@@ -308,6 +446,19 @@ fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBud
         if budget.layer_pixels > MAX_VERIFY_PIXELS * 4.0 {
             return false;
         }
+        // Single simple clip with opaque normal blend can be drawn directly with
+        // our already-decoded PNG pixmap, avoiding a second full PNG decode.
+        if clips == 1
+            && active_clip.is_none()
+            && group.opacity().get() == 1.0
+            && group.blend_mode() == usvg::BlendMode::Normal
+        {
+            if let Some(single_clip) = group.clip_path() {
+                next_clip = Some((single_clip, group.abs_transform()));
+            }
+        } else {
+            budget.can_direct_render = false;
+        }
     }
     for node in group.children() {
         budget.nodes += 1;
@@ -316,16 +467,24 @@ fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBud
         }
         match node {
             Node::Group(child) => {
-                if !can_verify_render(child, transform, budget) {
+                if !can_verify_render(child, transform, next_clip, budget, decoded_images) {
                     return false;
                 }
             }
             Node::Text(text) => {
-                if !can_verify_render(text.flattened(), transform, budget) {
+                budget.can_direct_render = false;
+                if !can_verify_render(
+                    text.flattened(),
+                    transform,
+                    next_clip,
+                    budget,
+                    decoded_images,
+                ) {
                     return false;
                 }
             }
             Node::Path(path) if path.is_visible() => {
+                budget.has_visible_path = true;
                 if path
                     .fill()
                     .is_some_and(|fill| matches!(fill.paint(), usvg::Paint::Pattern(_)))
@@ -335,6 +494,16 @@ fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBud
                 {
                     return false;
                 }
+                // Vector paths are already mathematically proven inside `candidate`,
+                // except thick strokes that could extend past VERIFY_EDGE_TOLERANCE_MM.
+                if let Some(stroke) = path.stroke() {
+                    let pt = transform.pre_concat(path.abs_transform());
+                    let scale = pt.sx.hypot(pt.ky).max(pt.kx.hypot(pt.sy));
+                    let stroke_mm = (stroke.width().get() * scale) as f64 / VERIFY_PIXELS_PER_MM;
+                    if stroke_mm > VERIFY_EDGE_TOLERANCE_MM * 1.5 {
+                        budget.can_direct_render = false;
+                    }
+                }
             }
             Node::Image(image) if image.is_visible() => {
                 budget.images += 1;
@@ -342,14 +511,24 @@ fn can_verify_render(group: &Group, transform: Transform, budget: &mut RenderBud
                 if budget.decoded_pixels > MAX_DECODE_PIXELS {
                     return false;
                 }
-                // PNG is the alpha-bearing format used by imported SVGs. Check
-                // with the same decoder as resvg, which otherwise silently skips
-                // a broken bitmap and could falsely approve a tiny cut path.
+                // PNG is the alpha-bearing format used by imported SVGs. Decode once
+                // here and retain the pixmap so we do not decode the same PNG twice.
                 let usvg::ImageKind::PNG(data) = image.kind() else {
                     return false;
                 };
-                if tiny_skia::Pixmap::decode_png(data).is_err() {
+                let Ok(pixmap) = tiny_skia::Pixmap::decode_png(data) else {
                     return false;
+                };
+                if pixmap.width() != image.size().width() as u32
+                    || pixmap.height() != image.size().height() as u32
+                {
+                    budget.can_direct_render = false;
+                } else if budget.can_direct_render {
+                    decoded_images.push(DecodedVerifyImage {
+                        pixmap,
+                        abs_transform: image.abs_transform(),
+                        clip: next_clip,
+                    });
                 }
             }
             _ => {}
@@ -375,14 +554,63 @@ fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, heigh
         (width_mm * VERIFY_PIXELS_PER_MM) as f32 / tree.size().width(),
         (height_mm * VERIFY_PIXELS_PER_MM) as f32 / tree.size().height(),
     );
-    let mut budget = RenderBudget::default();
-    if !can_verify_render(tree.root(), transform, &mut budget) || budget.images == 0 {
+    let mut budget = RenderBudget {
+        can_direct_render: true,
+        ..Default::default()
+    };
+    let mut decoded_images = Vec::new();
+    if !can_verify_render(
+        tree.root(),
+        transform,
+        None,
+        &mut budget,
+        &mut decoded_images,
+    ) || budget.images == 0
+    {
         return false;
     }
     let Some(mut artwork) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
         return false;
     };
-    resvg::render(tree, transform, &mut artwork.as_mut());
+    let mut direct_ok = budget.can_direct_render && decoded_images.len() == budget.images;
+    if direct_ok {
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        for item in &decoded_images {
+            let clip_mask = if let Some((clip_path, referring)) = item.clip {
+                let Some(mut mask) = tiny_skia::Mask::new(width as u32, height as u32) else {
+                    direct_ok = false;
+                    break;
+                };
+                let clip_tx = transform
+                    .pre_concat(referring)
+                    .pre_concat(clip_path.transform());
+                if !fill_clip_group_mask(clip_path.root(), clip_tx, &mut mask) {
+                    direct_ok = false;
+                    break;
+                }
+                Some(mask)
+            } else {
+                None
+            };
+            artwork.draw_pixmap(
+                0,
+                0,
+                item.pixmap.as_ref(),
+                &paint,
+                transform.pre_concat(item.abs_transform),
+                clip_mask.as_ref(),
+            );
+        }
+    }
+    // Release full-res decoded PNG buffers before allocating the coverage pixmap.
+    drop(decoded_images);
+    if !direct_ok {
+        artwork.fill(tiny_skia::Color::TRANSPARENT);
+        resvg::render(tree, transform, &mut artwork.as_mut());
+    }
     let mut builder = tiny_skia::PathBuilder::new();
     for (index, point) in outline.iter().enumerate() {
         let x = (point[0] * VERIFY_PIXELS_PER_MM) as f32;
@@ -422,7 +650,20 @@ fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, heigh
         Transform::identity(),
         None,
     );
-    raster_coverage_fits(&artwork, &coverage)
+    if raster_coverage_fits(&artwork, &coverage) {
+        return true;
+    }
+    // If direct image-only render had zero visible bitmap pixels while visible
+    // vector paths exist, fall back to full resvg render once for exact parity.
+    if direct_ok
+        && budget.has_visible_path
+        && artwork.pixels().iter().all(|pixel| pixel.alpha() == 0)
+    {
+        artwork.fill(tiny_skia::Color::TRANSPARENT);
+        resvg::render(tree, transform, &mut artwork.as_mut());
+        return raster_coverage_fits(&artwork, &coverage);
+    }
+    false
 }
 
 fn raster_coverage_fits(artwork: &tiny_skia::Pixmap, coverage: &tiny_skia::Pixmap) -> bool {
@@ -451,11 +692,13 @@ fn verified_vector_outline(
     fallback: &Ring,
     width_mm: f64,
     height_mm: f64,
-) -> Option<Ring> {
+) -> (Option<Ring>, f64) {
     let fallback_area = polygon_area(fallback);
     // An enclosing vector must contain every other visible vector. Start at
     // the largest; if it cannot contain the bitmap, a nested smaller one cannot.
-    let candidate = vectors.first()?;
+    let Some(candidate) = vectors.first() else {
+        return (None, 0.0);
+    };
     if candidate.len() > 2048
         || polygon_area(candidate) <= 1e-8
         || polygon_area(candidate) >= fallback_area - 1e-6
@@ -464,14 +707,33 @@ fn verified_vector_outline(
             .saturating_mul(vectors.iter().map(Vec::len).sum())
             > MAX_VECTOR_CROSS_CHECKS
         || has_self_intersection(candidate)
-        || !vectors.iter().skip(1).all(|ring| encloses(candidate, ring))
     {
-        return None;
+        return (None, 0.0);
     }
-    rendered_artwork_fits(tree, candidate, width_mm, height_mm).then(|| candidate.clone())
+    let candidate_index = OuterPolyIndex::new(candidate);
+    if !vectors
+        .iter()
+        .skip(1)
+        .all(|ring| candidate_index.encloses(ring))
+    {
+        return (None, 0.0);
+    }
+    let t_verify = std::time::Instant::now();
+    let ok = rendered_artwork_fits(tree, candidate, width_mm, height_mm);
+    let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
+    (ok.then(|| candidate.clone()), verify_ms)
 }
 
+#[cfg(test)]
 pub fn extract(tree: &usvg::Tree, width_mm: f64, height_mm: f64) -> Result<Ring, String> {
+    extract_profiled(tree, width_mm, height_mm).map(|(ring, _)| ring)
+}
+
+pub fn extract_profiled(
+    tree: &usvg::Tree,
+    width_mm: f64,
+    height_mm: f64,
+) -> Result<(Ring, f64), String> {
     let mm = Transform::from_scale(
         width_mm as f32 / tree.size().width(),
         height_mm as f32 / tree.size().height(),
@@ -501,8 +763,10 @@ pub fn extract(tree: &usvg::Tree, width_mm: f64, height_mm: f64) -> Result<Ring,
     let fallback = if largest.len() <= 2048
         && polygon_area(largest) > 1e-8
         && !has_self_intersection(largest)
-        && rings.iter().skip(1).all(|ring| encloses(largest, ring))
-    {
+        && {
+            let largest_index = OuterPolyIndex::new(largest);
+            rings.iter().skip(1).all(|ring| largest_index.encloses(ring))
+        } {
         largest.clone()
     } else {
         convex_envelope(&rings)
@@ -511,7 +775,9 @@ pub fn extract(tree: &usvg::Tree, width_mm: f64, height_mm: f64) -> Result<Ring,
     // separate hanging-hole ring. One contour cannot represent disconnected
     // pieces: enclose all components instead of keeping only the little hole.
     // Complete enclosing cut paths keep their original concavities above.
-    Ok(verified_vector_outline(tree, &vectors, &fallback, width_mm, height_mm).unwrap_or(fallback))
+    let (verified, verify_ms) =
+        verified_vector_outline(tree, &vectors, &fallback, width_mm, height_mm);
+    Ok((verified.unwrap_or(fallback), verify_ms))
 }
 
 #[cfg(test)]

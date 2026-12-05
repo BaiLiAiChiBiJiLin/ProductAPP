@@ -210,23 +210,55 @@ pub fn submit(
         return Err("付款状态无效".into());
     }
     let mut snapshot = review.value.clone();
-    resources::hydrate(conn, env, &mut snapshot, true)?;
+    // production_images() only consumes original file storagePath, physical dimensions,
+    // attributes, and notes — never inline asset.svg, item.backSvg, display, or output.
+    // Removing those unused fields from this temporary clone avoids downloading hundreds
+    // of MB of SVG text over SMB while keeping the exact untouched original SVG file
+    // referenced via `pf-file:<sha256>`.
+    if let Some(assets) = snapshot["assets"].as_array_mut() {
+        for asset in assets {
+            if let Some(obj) = asset.as_object_mut() {
+                obj.remove("svg");
+            }
+        }
+    }
+    if let Some(pages) = snapshot["pages"].as_array_mut() {
+        for page in pages {
+            if let Some(items) = page["items"].as_array_mut() {
+                for item in items {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("backSvg");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.remove("display");
+        obj.remove("output");
+    }
+    let known_file_refs = resources::hydrate_tracking_files(conn, env, &mut snapshot, true)?;
     let db = memory()?;
+    let mut canonical_dirs: std::collections::HashMap<std::path::PathBuf, String> =
+        std::collections::HashMap::new();
     for asset in snapshot["assets"].as_array().into_iter().flatten() {
         let path = std::path::Path::new(text(asset, "storagePath"));
-        let directory = std::fs::canonicalize(path.parent().ok_or("原图路径无效")?)
-            .map_err(|_| "共享图片不可访问")?;
-        // Reuse the existing dimension and original-file validation exactly.
-        let directory = directory
-            .to_string_lossy()
-            .replace(r"\\?\UNC\", r"\\")
-            .trim_start_matches(r"\\?\")
-            .to_owned();
-        db.execute(
-            "INSERT OR IGNORE INTO batch_asset_directories(batch_id,directory) VALUES(?1,?2)",
-            rusqlite::params![directory, directory],
-        )
-        .map_err(|e| e.to_string())?;
+        let parent = path.parent().ok_or("原图路径无效")?;
+        if !canonical_dirs.contains_key(parent) {
+            let directory = std::fs::canonicalize(parent)
+                .map_err(|_| "共享图片不可访问")?
+                .to_string_lossy()
+                .replace(r"\\?\UNC\", r"\\")
+                .trim_start_matches(r"\\?\")
+                .to_owned();
+            // Reuse the existing dimension and original-file validation exactly.
+            db.execute(
+                "INSERT OR IGNORE INTO batch_asset_directories(batch_id,directory) VALUES(?1,?2)",
+                rusqlite::params![&directory, &directory],
+            )
+            .map_err(|e| e.to_string())?;
+            canonical_dirs.insert(parent.to_path_buf(), directory);
+        }
         db.execute(
             "INSERT OR REPLACE INTO assets(id,payload) VALUES(?1,?2)",
             rusqlite::params![text(asset, "id"), asset.to_string()],
@@ -238,9 +270,30 @@ pub fn submit(
     let directory = temporary.path().to_path_buf();
     let images = crate::production_imposition::production_images(&db, id, &snapshot, &directory)?;
     let images = serde_json::to_value(images).map_err(|_| "生产图片格式错误")?;
+    let local_sources: Vec<(std::path::PathBuf, u64, f64, f64)> = images
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|img| {
+                    let p = std::path::PathBuf::from(
+                        img.get("filePath").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let len = if p.as_os_str().is_empty() {
+                        0
+                    } else {
+                        std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                    };
+                    let w = img.get("widthMm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let h = img.get("heightMm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    (p, len, w, h)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut job = json!({"id":jobid,"sourceReviewId":id,"customerName":snapshot["metadata"]["customerName"],"output":review.value["output"],"submittedAt":store::now(),"paymentStatus":status,"status":"pending","imageCount":images.as_array().unwrap().len(),"images":images});
-    // Notes/accessory paths produced by the local domain converter also become shared references.
-    externalize_images(conn, env, &jobid, &mut job["images"])?;
+    // Notes/accessory paths produced by the local domain converter become shared references,
+    // while original high-res SVGs already stored in pf_resources reuse their exact `pf-file:<sha256>`.
+    externalize_images_with_known(conn, env, &jobid, &mut job["images"], &known_file_refs)?;
     resources::externalize(conn, env, &format!("生产资源/{jobid}"), &mut job)?;
     let mut summary = job.clone();
     summary.as_object_mut().unwrap().remove("images");
@@ -259,6 +312,31 @@ pub fn submit(
         &review.value,
         &review.summary,
     )?;
+    if let Some(ext_images) = job["images"].as_array() {
+        let prewarm_items: Vec<_> = local_sources
+            .into_iter()
+            .zip(ext_images.iter())
+            .filter_map(|((local_path, len, w, h), ext)| {
+                let hash = ext
+                    .get("filePath")?
+                    .as_str()?
+                    .strip_prefix(resources::FILE)?;
+                if len > 0 && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Some((local_path, hash.to_ascii_lowercase(), len, w, h))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let shared_cache_dir = crate::imposition_tasks::shared_tasks_base_dir(&env.storage_root)
+            .join("imposition-tasks")
+            .join("outline-cache-v1");
+        crate::imposition_algorithms::spawn_outline_prewarm_from_local(
+            temporary,
+            prewarm_items,
+            shared_cache_dir,
+        );
+    }
     Ok(summary)
 }
 pub(super) fn externalize_images(
@@ -266,6 +344,15 @@ pub(super) fn externalize_images(
     env: &Environment,
     folder: &str,
     v: &mut Value,
+) -> Result<()> {
+    externalize_images_with_known(conn, env, folder, v, &std::collections::HashMap::new())
+}
+fn externalize_images_with_known(
+    conn: &mut impl Queryable,
+    env: &Environment,
+    folder: &str,
+    v: &mut Value,
+    known_file_refs: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
     match v {
         Value::Object(map) => {
@@ -280,12 +367,12 @@ pub(super) fn externalize_images(
                             .as_str()
                             .filter(|p| std::path::Path::new(p).is_absolute())
                         {
-                            *image = Value::String(resources::file(
-                                conn,
-                                env,
-                                &format!("生产资源/{folder}"),
-                                path,
-                            )?);
+                            let reference = if let Some(existing) = known_file_refs.get(path) {
+                                existing.clone()
+                            } else {
+                                resources::file(conn, env, &format!("生产资源/{folder}"), path)?
+                            };
+                            *image = Value::String(reference);
                         }
                     }
                 } else if matches!(key.as_str(), "filePath" | "noteImage" | "src") {
@@ -293,21 +380,21 @@ pub(super) fn externalize_images(
                         .as_str()
                         .filter(|p| std::path::Path::new(p).is_absolute())
                     {
-                        *value = Value::String(resources::file(
-                            conn,
-                            env,
-                            &format!("生产资源/{folder}"),
-                            path,
-                        )?);
+                        let reference = if let Some(existing) = known_file_refs.get(path) {
+                            existing.clone()
+                        } else {
+                            resources::file(conn, env, &format!("生产资源/{folder}"), path)?
+                        };
+                        *value = Value::String(reference);
                     }
                 } else {
-                    externalize_images(conn, env, folder, value)?;
+                    externalize_images_with_known(conn, env, folder, value, known_file_refs)?;
                 }
             }
         }
         Value::Array(values) => {
             for value in values {
-                externalize_images(conn, env, folder, value)?;
+                externalize_images_with_known(conn, env, folder, value, known_file_refs)?;
             }
         }
         _ => {}

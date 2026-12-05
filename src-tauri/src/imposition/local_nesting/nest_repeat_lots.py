@@ -11,8 +11,10 @@ from shapely import affinity
 from shapely.geometry import box
 from shapely.strtree import STRtree
 
-from nesting_common import non_orthogonal_count, pack_material_boards, pack_one
+from nesting_common import non_orthogonal_count, pack_batch, pack_material_boards, pack_one
 from nest_repeat_patterns import repeated_pattern_lots
+from nesting_profile import profile_measure, profile_stage
+from nesting_rust import native_validate_board
 
 
 def template_key(board):
@@ -46,69 +48,80 @@ def _candidates(job, args, sheet_limit):
 
 
 def _valid(job, args, boards):
-    counts = Counter()
-    region = box(args.margin, args.margin, args.board_width - args.margin,
-                 args.board_height - args.margin).buffer(1e-7)
-    checked = set()
-    for board in boards:
-        if not board:
-            return False
-        counts.update(p['i'] for p in board)
-        key = template_key(board)
-        if key in checked:
-            continue
-        checked.add(key)
-        polygons = []
-        for placement in board:
-            source = job['srcs'][placement['i']]
-            def transform(geometry):
-                return affinity.translate(affinity.rotate(geometry, placement['angle'], origin=(0, 0)),
-                                          placement['tx'], placement['ty'])
-            polygon = transform(source['poly'])
-            if not region.covers(polygon) or not region.covers(transform(source['frame'])):
+    with profile_measure("validate_lots_boards"):
+        counts = Counter()
+        region = box(args.margin, args.margin, args.board_width - args.margin,
+                     args.board_height - args.margin).buffer(1e-7)
+        checked = set()
+        for board in boards:
+            if not board:
                 return False
-            polygons.append(polygon)
-        tree = STRtree(polygons)
-        for i, polygon in enumerate(polygons):
-            for j in tree.query(polygon.buffer(args.gap + 1e-7)):
-                if j > i and (polygon.intersection(polygons[j]).area > 1e-7
-                              or polygon.distance(polygons[j]) < args.gap - 1e-6):
+            counts.update(p['i'] for p in board)
+            key = template_key(board)
+            if key in checked:
+                continue
+            checked.add(key)
+            native_ok = native_validate_board(
+                job['srcs'], board, args.board_width, args.board_height, args.gap, args.margin)
+            if native_ok is not None:
+                if not native_ok:
                     return False
-    return all(counts[i] == quantity for i, quantity in enumerate(job['quantities']))
+                continue
+            polygons = []
+            for placement in board:
+                source = job['srcs'][placement['i']]
+                def transform(geometry):
+                    return affinity.translate(affinity.rotate(geometry, placement['angle'], origin=(0, 0)),
+                                              placement['tx'], placement['ty'])
+                polygon = transform(source['poly'])
+                if not region.covers(polygon) or not region.covers(transform(source['frame'])):
+                    return False
+                polygons.append(polygon)
+            tree = STRtree(polygons)
+            for i, polygon in enumerate(polygons):
+                for j in tree.query(polygon.buffer(args.gap + 1e-7)):
+                    if j > i and (polygon.intersection(polygons[j]).area > 1e-7
+                                  or polygon.distance(polygons[j]) < args.gap - 1e-6):
+                        return False
+        return all(counts[i] == quantity for i, quantity in enumerate(job['quantities']))
 
 
 def _insert_tails(job, args, boards, remaining, progress):
-    # Import lazily: nest_replan also uses the uniform strategy for its tails.
-    from nest_replan import occupied_grid
-    srcs, bank = job['srcs'], job['bank']
-    result = list(boards)
-    visited = set()
-    # Inspect each unique template once. Splitting one physical board keeps
-    # every other repetition identical and does not duplicate a product's QT.
-    for index, board in enumerate(boards):
-        if not any(remaining):
-            break
-        key = template_key(board)
-        if key in visited:
-            continue
-        visited.add(key)
-        occupancy = occupied_grid(srcs, board, args, bank=bank)
-        trials = []
-        for variant, (mode, order) in enumerate([('top', 'large'), ('low', 'small'), ('bl', 'mixed')]):
-            rem = remaining.copy()
-            extra = pack_one(srcs, bank, rem, args.board_width, args.board_height,
-                             args.gap, args.margin, args.resolution, args.seed + 7001 + variant,
-                             mode, order, max(1, args.lookahead), initial_occupancy=occupancy)
-            trials.append((extra, rem))
-        extra, rem = max(trials, key=lambda trial: (round(sum(srcs[p['i']]['area'] for p in trial[0]), 4), len(trial[0])))
-        if extra:
-            result[index] = board + extra
-            remaining = rem
-            if progress:
-                progress(len(visited), 1, len(extra), sum(remaining))
-    if any(remaining):
-        result.extend(pack_material_boards(srcs, bank, remaining, args))
-    return result
+    with profile_stage("insert_tails"):
+        # Import lazily: nest_replan also uses the uniform strategy for its tails.
+        from nest_replan import occupied_grid
+        srcs, bank = job['srcs'], job['bank']
+        result = list(boards)
+        visited = set()
+        # Inspect each unique template once. Splitting one physical board keeps
+        # every other repetition identical and does not duplicate a product's QT.
+        for index, board in enumerate(boards):
+            if not any(remaining):
+                break
+            key = template_key(board)
+            if key in visited:
+                continue
+            visited.add(key)
+            occupancy = occupied_grid(srcs, board, args, bank=bank)
+            tail_specs = [
+                dict(
+                    srcs=srcs, remaining=remaining, board_w=args.board_width, board_h=args.board_height,
+                    gap=args.gap, margin=args.margin, res=args.resolution,
+                    seed=args.seed + 7001 + variant, mode=mode, order_mode=order,
+                    lookahead=max(1, args.lookahead), initial_occupancy=occupancy,
+                )
+                for variant, (mode, order) in enumerate([('top', 'large'), ('low', 'small'), ('bl', 'mixed')])
+            ]
+            trials = pack_batch(bank, tail_specs)
+            extra, rem = max(trials, key=lambda trial: (round(sum(srcs[p['i']]['area'] for p in trial[0]), 4), len(trial[0])))
+            if extra:
+                result[index] = board + extra
+                remaining = rem
+                if progress:
+                    progress(len(visited), 1, len(extra), sum(remaining))
+        if any(remaining):
+            result.extend(pack_material_boards(srcs, bank, remaining, args))
+        return result
 
 
 def improve_repeated_lots(job, args, baseline, progress=None):

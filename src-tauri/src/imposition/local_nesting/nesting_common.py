@@ -22,7 +22,18 @@ import shapely
 from shapely import affinity
 from shapely.geometry import box as shapely_box
 from shapely.strtree import STRtree
-from nesting_rust import MASK_EXTRA_PAD, MaskBank, dispatch, collision_grid, validated_occupancy, filter_variants
+from nesting_rust import (
+    MASK_EXTRA_PAD,
+    MaskBank,
+    collision_grid,
+    dispatch,
+    dispatch_batch,
+    filter_variants,
+    native_compact_board,
+    native_validate_board,
+    validated_occupancy,
+)
+from nesting_profile import profile_inc, profile_measure, profile_stage
 
 ORTHO_HORIZONTAL = (0.0, 180.0)
 ORTHO_VERTICAL = (90.0, 270.0)
@@ -119,8 +130,11 @@ def make_masks(srcs, out, res, angles, gap, progress=None):
         # Load through a file handle so Python does not keep both the raw
         # pickle bytes and the unpickled object in memory at the same time.
         try:
-            with cache.open('rb') as f:
-                return MaskBank(pickle.load(f))
+            with profile_measure("make_masks_cache_load"):
+                with cache.open('rb') as f:
+                    loaded = MaskBank(pickle.load(f))
+            profile_inc("mask_cache_hit")
+            return loaded
         except (MemoryError, EOFError, pickle.UnpicklingError, ValueError, OSError) as exc:
             print(f'WARNING: mask cache {cache.name} cannot be loaded ({type(exc).__name__}); rebuilding.', flush=True)
             try:
@@ -131,34 +145,36 @@ def make_masks(srcs, out, res, angles, gap, progress=None):
             # large for the current Python process.
             if isinstance(exc, MemoryError):
                 raise
+    profile_inc("mask_cache_miss")
     all_masks = {}
     guard_radius = _guard_buffer_radius(gap, res)
     padding = gap / 2 + MASK_EXTRA_PAD
-    for s in srcs:
-        items = []
-        for angle_index, a in enumerate(angles):
-            rp = affinity.rotate(s['poly'], a, origin=(0, 0))
-            cp = rp.buffer(padding, quad_segs=16)
-            bx, by, bx1, by1 = cp.bounds
-            frame_size = {}
-            # The app carries the full SVG/image frame separately from its
-            # cutting contour. Reserve that frame at sheet edges without
-            # turning its transparent corners into collision obstacles.
-            if s.get('frame') is not None:
-                frame = affinity.rotate(s['frame'], a, origin=(0, 0))
-                fx, fy, fx1, fy1 = frame.bounds
-                bx, by, bx1, by1 = fx - padding, fy - padding, fx1 + padding, fy1 + padding
-                frame_size = dict(frame_width=fx1 - fx, frame_height=fy1 - fy)
-            width, height = math.ceil((bx1 - bx) / res), math.ceil((by1 - by) / res)
-            local_rp = affinity.translate(rp, -bx, -by)
-            guard = local_rp.buffer(guard_radius, quad_segs=16)
-            mask = _rasterize_guard(guard, width, height, res)
-            items.append(dict(angle=a, bx=bx, by=by, w=width, h=height, mask=mask, **frame_size))
-            if progress:
-                progress(s['i'], angle_index + 1, len(angles))
-        all_masks[s['i']] = items
-    with cache.open('wb') as f:
-        pickle.dump(all_masks, f, protocol=pickle.HIGHEST_PROTOCOL)
+    with profile_measure("make_masks_build"):
+        for s in srcs:
+            poly = s['poly']
+            frame_geom = s.get('frame')
+            items = []
+            for angle_index, a in enumerate(angles):
+                rp = affinity.rotate(poly, a, origin=(0, 0))
+                if frame_geom is not None:
+                    frame = affinity.rotate(frame_geom, a, origin=(0, 0))
+                    fx, fy, fx1, fy1 = frame.bounds
+                    bx, by, bx1, by1 = fx - padding, fy - padding, fx1 + padding, fy1 + padding
+                    frame_size = dict(frame_width=fx1 - fx, frame_height=fy1 - fy)
+                else:
+                    # Exact original bounds: buffered arc extremes need not hit the axes.
+                    bx, by, bx1, by1 = rp.buffer(padding, quad_segs=16).bounds
+                    frame_size = {}
+                width, height = math.ceil((bx1 - bx) / res), math.ceil((by1 - by) / res)
+                local_rp = affinity.translate(rp, -bx, -by)
+                guard = local_rp.buffer(guard_radius, quad_segs=16)
+                mask = _rasterize_guard(guard, width, height, res)
+                items.append(dict(angle=a, bx=bx, by=by, w=width, h=height, mask=mask, **frame_size))
+                if progress:
+                    progress(s['i'], angle_index + 1, len(angles))
+            all_masks[s['i']] = items
+        with cache.open('wb') as f:
+            pickle.dump(all_masks, f, protocol=pickle.HIGHEST_PROTOCOL)
     return MaskBank(all_masks)
 
 
@@ -300,6 +316,11 @@ def pack_one(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed, mo
                     gap, margin, res, seed, mode, order_mode, lookahead, progress, initial_occupancy, **extra)
 
 
+def pack_batch(bank, specs):
+    """Run multiple independent single-board searches in parallel in the Rust core."""
+    return dispatch_batch(_pack_one_python, bank, specs)
+
+
 def pack_one_columns(srcs, bank, remaining, board_w, board_h, gap, margin, res, seed,
                      mode='top', order_mode='small', lookahead=1, progress=None, allowed_angles=None):
     """Search an empty board down columns using the original immutable masks.
@@ -359,57 +380,86 @@ def rasterize_placements(srcs, placed, board_w, board_h, gap, margin, res, bank=
     if bank is not None:
         fast = _mask_occupancy(srcs, bank, placed, board_w, board_h, gap, margin, res)
         if fast is not None:
+            profile_inc("rasterize_fast")
             return fast
-    origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
-    occ = np.zeros((rows, cols), dtype=np.uint8)
-    guard_radius = _guard_buffer_radius(gap, res)
-    rotated_guards = {}
-    for p in placed:
-        i = p['i']
-        ang = round(float(p['angle']) % 360.0, 6)
-        key = (i, ang)
-        if key not in rotated_guards:
-            rotated = affinity.rotate(srcs[i]['poly'], p['angle'], origin=(0, 0))
-            rotated_guards[key] = rotated.buffer(guard_radius, quad_segs=16)
-        poly = affinity.translate(rotated_guards[key], p['tx'], p['ty'])
-        min_x, min_y, max_x, max_y = poly.bounds
-        x0 = max(0, math.floor((min_x - origin) / res))
-        y0 = max(0, math.floor((min_y - origin) / res))
-        x1 = min(cols, math.ceil((max_x - origin) / res))
-        y1 = min(rows, math.ceil((max_y - origin) / res))
-        if x0 >= x1 or y0 >= y1:
-            continue
-        local = affinity.translate(poly, -(origin + x0 * res), -(origin + y0 * res))
-        occ[y0:y1, x0:x1] |= _rasterize_guard(local, x1 - x0, y1 - y0, res)
-    return occ
+    profile_inc("rasterize_slow")
+    with profile_measure("rasterize_placements_slow"):
+        origin, cols, rows = collision_grid(srcs, board_w, board_h, gap, margin, res)
+        occ = np.zeros((rows, cols), dtype=np.uint8)
+        guard_radius = _guard_buffer_radius(gap, res)
+        gr_key = round(float(guard_radius), 6)
+        inv_res = 1.0 / res
+        for p in placed:
+            i = p['i']
+            src = srcs[i]
+            ang = round(float(p['angle']) % 360.0, 6)
+            gcache = src.get('_raster_guards')
+            if gcache is None:
+                gcache = {}
+                src['_raster_guards'] = gcache
+            gkey = (ang, gr_key)
+            cached = gcache.get(gkey)
+            if cached is None:
+                rotated = affinity.rotate(src['poly'], p['angle'], origin=(0, 0))
+                guard_poly = rotated.buffer(guard_radius, quad_segs=16)
+                geoms = list(guard_poly.geoms) if hasattr(guard_poly, 'geoms') else [guard_poly]
+                rings = []
+                for geom in geoms:
+                    if geom.is_empty or not hasattr(geom, 'exterior'):
+                        continue
+                    coords = np.asarray(geom.exterior.coords, dtype=np.float64)
+                    if len(coords) >= 3:
+                        rings.append(coords[:, :2].copy())
+                cached = (guard_poly.bounds, tuple(rings))
+                gcache[gkey] = cached
+            (b0, b1, b2, b3), rings = cached
+            tx = p['tx']
+            ty = p['ty']
+            x0 = max(0, math.floor((b0 + tx - origin) * inv_res))
+            y0 = max(0, math.floor((b1 + ty - origin) * inv_res))
+            x1 = min(cols, math.ceil((b2 + tx - origin) * inv_res))
+            y1 = min(rows, math.ceil((b3 + ty - origin) * inv_res))
+            if x0 >= x1 or y0 >= y1 or not rings:
+                continue
+            dx = tx - (origin + x0 * res)
+            dy = ty - (origin + y0 * res)
+            sub = occ[y0:y1, x0:x1]
+            for ring in rings:
+                pts = np.round(((ring + (dx, dy)) * inv_res - 0.5) * 16.0).astype(np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(sub, [pts], 1, lineType=cv2.LINE_8, shift=4)
+        return occ
 
 
 def _board_geometry_valid(srcs, board, board_w, board_h, gap, margin):
-    """Exact Shapely contour, frame, and pairwise spacing validation for a single board."""
-    if not board:
-        return True
-    if any('poly' not in srcs[p['i']] for p in board):
-        return False
-    region = shapely_box(margin, margin, board_w - margin, board_h - margin).buffer(1e-7)
-    polys = []
-    for p in board:
-        src = srcs[p['i']]
-        poly = affinity.translate(affinity.rotate(src['poly'], p['angle'], origin=(0, 0)), p['tx'], p['ty'])
-        if not region.covers(poly):
+    """Exact contour, frame, and pairwise spacing validation for a single board."""
+    with profile_measure("validate_board_geometry"):
+        if not board:
+            return True
+        if any('poly' not in srcs[p['i']] for p in board):
             return False
-        if src.get('frame') is not None:
-            frame = affinity.translate(affinity.rotate(src['frame'], p['angle'], origin=(0, 0)), p['tx'], p['ty'])
-            if not region.covers(frame):
+        native_ok = native_validate_board(srcs, board, board_w, board_h, gap, margin)
+        if native_ok is not None:
+            return native_ok
+        region = shapely_box(margin, margin, board_w - margin, board_h - margin).buffer(1e-7)
+        polys = []
+        for p in board:
+            src = srcs[p['i']]
+            poly = affinity.translate(affinity.rotate(src['poly'], p['angle'], origin=(0, 0)), p['tx'], p['ty'])
+            if not region.covers(poly):
                 return False
-        polys.append(poly)
-    tree = STRtree(polys)
-    for idx, poly in enumerate(polys):
-        for other_idx in tree.query(poly.buffer(gap + 1e-7)):
-            if other_idx > idx:
-                other = polys[other_idx]
-                if poly.intersection(other).area > 1e-7 or poly.distance(other) < gap - 1e-6:
+            if src.get('frame') is not None:
+                frame = affinity.translate(affinity.rotate(src['frame'], p['angle'], origin=(0, 0)), p['tx'], p['ty'])
+                if not region.covers(frame):
                     return False
-    return True
+            polys.append(poly)
+        tree = STRtree(polys)
+        for idx, poly in enumerate(polys):
+            for other_idx in tree.query(poly.buffer(gap + 1e-7)):
+                if other_idx > idx:
+                    other = polys[other_idx]
+                    if poly.intersection(other).area > 1e-7 or poly.distance(other) < gap - 1e-6:
+                        return False
+        return True
 
 
 def compact_board(srcs, placed, board_w, board_h, gap, margin=0.0, *, passes=2):
@@ -419,31 +469,53 @@ def compact_board(srcs, placed, board_w, board_h, gap, margin=0.0, *, passes=2):
     preserving ``distance >= gap + 0.015`` and full frame bounds. Returns
     ``(compacted_placements, total_moved_mm)``.
     """
+    with profile_measure("compact_board"):
+        native = native_compact_board(srcs, placed, board_w, board_h, gap, margin, passes)
+        if native is not None:
+            return native
+        return _compact_board_impl(srcs, placed, board_w, board_h, gap, margin, passes=passes)
+
+
+def _compact_board_impl(srcs, placed, board_w, board_h, gap, margin=0.0, *, passes=2):
     n = len(placed)
     if n < 2 or any('poly' not in srcs[p['i']] for p in placed):
         return placed, 0.0
     target_gap = gap + 0.015
+    target_gap_sq = target_gap * target_gap
+    simp_tol = 0.10
+    simp_margin = 2.0 * simp_tol + 0.02
+    simp_clear = target_gap + simp_margin
+    simp_block = target_gap - simp_margin if gap > 0.0 else -1.0
     min_x_lim = margin + 1e-4
     min_y_lim = margin + 1e-4
     rot_cache = {}
     items = [dict(p) for p in placed]
     polys = []
+    spolys = []
     pbboxes = []
     fbounds = []
     for p in items:
         src = srcs[p['i']]
         key = (p['i'], round(float(p['angle']) % 360.0, 6))
         if key not in rot_cache:
+            base_simp = src.get('_compact_simp')
+            if base_simp is None:
+                base_simp = src['poly'].simplify(simp_tol, preserve_topology=True)
+                src['_compact_simp'] = base_simp
             rpoly = affinity.rotate(src['poly'], p['angle'], origin=(0, 0))
+            rsimp = affinity.rotate(base_simp, p['angle'], origin=(0, 0))
             rbound = (affinity.rotate(src['frame'], p['angle'], origin=(0, 0)).bounds
                       if src.get('frame') is not None else rpoly.bounds)
-            rot_cache[key] = (rpoly, rbound)
-        rpoly, rbound = rot_cache[key]
-        poly = affinity.translate(rpoly, p['tx'], p['ty'])
+            rot_cache[key] = (rpoly, rsimp, rbound)
+        rpoly, rsimp, rbound = rot_cache[key]
+        tx, ty = p['tx'], p['ty']
+        poly = affinity.translate(rpoly, tx, ty)
+        spoly = affinity.translate(rsimp, tx, ty)
         polys.append(poly)
+        spolys.append(spoly)
         pbboxes.append(poly.bounds)
-        fbounds.append((rbound[0] + p['tx'], rbound[1] + p['ty'],
-                        rbound[2] + p['tx'], rbound[3] + p['ty']))
+        fbounds.append((rbound[0] + tx, rbound[1] + ty,
+                        rbound[2] + tx, rbound[3] + ty))
 
     inv_s2 = 1.0 / math.sqrt(2.0)
     directions = ((0.0, -1.0), (-1.0, 0.0), (-inv_s2, -inv_s2))
@@ -469,54 +541,85 @@ def compact_board(srcs, placed, board_w, board_h, gap, margin=0.0, *, passes=2):
                 sx1 = bx1 + target_gap + 1e-4
                 sy1 = by1 + target_gap + 1e-4
                 nearby = [
-                    polys[j] for j in range(n)
+                    (j, polys[j], spolys[j], pbboxes[j]) for j in range(n)
                     if j != idx
                     and pbboxes[j][2] >= sx0 and pbboxes[j][0] <= sx1
                     and pbboxes[j][3] >= sy0 and pbboxes[j][1] <= sy1
                 ]
                 poly = polys[idx]
+                spoly = spolys[idx]
+                if not nearby:
+                    lo = max_d
+                else:
+                    # Closest neighbors in the slide direction fail collisions first.
+                    cx_ref = 0.5 * (bx0 + bx1)
+                    cy_ref = 0.5 * (by0 + by1)
+                    nearby.sort(key=lambda entry: -(entry[3][2] * (-ux) + entry[3][3] * (-uy)
+                                                    if (ux != 0.0 or uy != 0.0)
+                                                    else abs(0.5 * (entry[3][0] + entry[3][2]) - cx_ref)
+                                                         + abs(0.5 * (entry[3][1] + entry[3][3]) - cy_ref)))
 
-                def is_clear(dist):
-                    cand = affinity.translate(poly, ux * dist, uy * dist)
-                    if gap > 0.0:
-                        for other in nearby:
-                            if cand.distance(other) < target_gap:
+                    def is_clear(dist):
+                        dx_p = ux * dist
+                        dy_p = uy * dist
+                        cx0 = bx0 + dx_p
+                        cy0 = by0 + dy_p
+                        cx1 = bx1 + dx_p
+                        cy1 = by1 + dy_p
+                        cand_simp = None
+                        cand_exact = None
+                        for _, other_exact, other_simp, ob in nearby:
+                            gx = ob[0] - cx1 if ob[0] > cx1 else (cx0 - ob[2] if cx0 > ob[2] else 0.0)
+                            gy = ob[1] - cy1 if ob[1] > cy1 else (cy0 - ob[3] if cy0 > ob[3] else 0.0)
+                            if gx * gx + gy * gy >= target_gap_sq:
+                                continue
+                            if cand_simp is None:
+                                cand_simp = affinity.translate(spoly, dx_p, dy_p)
+                            sd = cand_simp.distance(other_simp)
+                            if sd >= simp_clear:
+                                continue
+                            if sd < simp_block:
                                 return False
-                    else:
-                        for other in nearby:
-                            if cand.intersection(other).area > 1e-7 or cand.distance(other) < target_gap:
-                                return False
-                    return True
+                            if cand_exact is None:
+                                cand_exact = affinity.translate(poly, dx_p, dy_p)
+                            if gap > 0.0:
+                                if cand_exact.distance(other_exact) < target_gap:
+                                    return False
+                            else:
+                                if cand_exact.intersection(other_exact).area > 1e-7 or cand_exact.distance(other_exact) < target_gap:
+                                    return False
+                        return True
 
-                probe = min(max_d, 0.15)
-                if not is_clear(probe):
-                    continue
-                lo = probe
-                hi = max_d
-                if hi > lo + 0.05:
-                    step = min(max_d, probe * 2.0)
-                    while step < max_d and is_clear(step):
-                        lo = step
-                        step = min(max_d, step * 2.0)
-                    if step == max_d and is_clear(max_d):
-                        lo = max_d
-                        hi = max_d
-                    else:
-                        hi = step
-                    for _ in range(6):
-                        if hi - lo <= 0.05:
-                            break
-                        mid = 0.5 * (lo + hi)
-                        if is_clear(mid):
-                            lo = mid
+                    probe = min(max_d, 0.15)
+                    if not is_clear(probe):
+                        continue
+                    lo = probe
+                    hi = max_d
+                    if hi > lo + 0.05:
+                        step = min(max_d, probe * 2.0)
+                        while step < max_d and is_clear(step):
+                            lo = step
+                            step = min(max_d, step * 2.0)
+                        if step == max_d and is_clear(max_d):
+                            lo = max_d
+                            hi = max_d
                         else:
-                            hi = mid
+                            hi = step
+                        for _ in range(6):
+                            if hi - lo <= 0.05:
+                                break
+                            mid = 0.5 * (lo + hi)
+                            if is_clear(mid):
+                                lo = mid
+                            else:
+                                hi = mid
                 if lo >= 0.10:
                     dx, dy = ux * lo, uy * lo
                     items[idx]['tx'] += dx
                     items[idx]['ty'] += dy
                     new_poly = affinity.translate(poly, dx, dy)
                     polys[idx] = new_poly
+                    spolys[idx] = affinity.translate(spoly, dx, dy)
                     pbboxes[idx] = new_poly.bounds
                     fbounds[idx] = (fb[0] + dx, fb[1] + dy, fb[2] + dx, fb[3] + dy)
                     pass_moved += lo
@@ -537,26 +640,34 @@ def compact_and_refill(srcs, bank, placed, remaining, board_w, board_h, gap, mar
     """
     if len(placed) < 2 or not any(remaining) or any('poly' not in srcs[p['i']] for p in placed):
         return placed
+    board_area = (board_w - 2 * margin) * (board_h - 2 * margin)
+    placed_area = sum(srcs[p['i']]['area'] for p in placed)
+    min_rem_area = min((srcs[i]['area'] for i, q in enumerate(remaining) if q > 0), default=float('inf'))
+    if board_area > 0 and placed_area + min_rem_area > board_area + 1e-6:
+        return placed
+    profile_inc("compact_refill_calls")
     compacted, moved = compact_board(srcs, placed, board_w, board_h, gap, margin, passes=2)
     if moved < 0.4:
         return placed
     try:
         occ = rasterize_placements(srcs, compacted, board_w, board_h, gap, margin, res)
         rem_trial = list(remaining)
-        extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
-                         seed, 'low', order_mode, max(1, lookahead), progress,
-                         initial_occupancy=occ)
-        if not extra and order_mode != 'small':
-            rem_trial = list(remaining)
+        with profile_stage("compact_refill"):
             extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
-                             seed + 17, 'top', 'small', 1, progress,
+                             seed, 'low', order_mode, max(1, lookahead), progress,
                              initial_occupancy=occ)
+            if not extra and order_mode != 'small':
+                rem_trial = list(remaining)
+                extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
+                                 seed + 17, 'top', 'small', 1, progress,
+                                 initial_occupancy=occ)
         if not extra:
             return placed
         merged = compacted + extra
         if not _board_geometry_valid(srcs, merged, board_w, board_h, gap, margin):
             return placed
         remaining[:] = rem_trial
+        profile_inc("compact_refill_added")
         return merged
     except MemoryError:
         return placed
@@ -604,7 +715,15 @@ def _ortho_row_trials(srcs, bank, remaining, board_w, board_h, gap, margin, res,
     return trials
 
 
-def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=None, *, max_sheets=None):
+def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=None, *, max_sheets=None, allow_compact=True):
+    with profile_stage("material"):
+        return _pack_material_boards_impl(
+            srcs, bank, quantities, args,
+            seed_offset=seed_offset, progress=progress,
+            max_sheets=max_sheets, allow_compact=allow_compact)
+
+
+def _pack_material_boards_impl(srcs, bank, quantities, args, seed_offset=0, progress=None, *, max_sheets=None, allow_compact=True):
     """Pack a quantity vector using the board-saving heuristic.
 
     This is a reusable low-level packing utility. The material strategy uses
@@ -649,6 +768,7 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
         result.extend([placed] * extra)
         return True
 
+    board_area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
     first_schedule = [('top', 'large'), ('low', 'large'), ('bl', 'mixed'),
                       ('bl', 'balanced'), ('top', 'small'), ('bl', 'random')]
     active_first = sum(q > 0 for q in remaining)
@@ -662,26 +782,51 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
                           allowed_angles=ORTHO_ALL)
         if placed:
             first_trials.append((placed, rem))
+    columns_first_done = False
     # If clean orthogonal large-first already fits the entire job on one board, stop immediately.
     if first_trials and not any(first_trials[0][1]):
         best = first_trials[0]
     else:
+        batch_specs = []
         for run in range(args.runs):
-            rem = remaining.copy()
             mode, order = first_schedule[run % len(first_schedule)]
             lookahead = max(args.lookahead, 2) if use_lookahead_first and order in ('large', 'balanced', 'mixed') else args.lookahead
-            placed = pack_one(srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
-                              args.resolution, args.seed + seed_offset + run, mode, order, lookahead,
-                              (lambda count, left: progress(0, run + 1, count, left)) if progress else None)
+            batch_specs.append(dict(
+                srcs=srcs, remaining=remaining, board_w=args.board_width, board_h=args.board_height,
+                gap=args.gap, margin=args.margin, res=args.resolution,
+                seed=args.seed + seed_offset + run, mode=mode, order_mode=order, lookahead=lookahead,
+            ))
+        rem_area_first = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+        include_cols_first = board_area > 0 and rem_area_first > board_area + 1e-6
+        if include_cols_first:
+            batch_specs.append(dict(
+                srcs=srcs, remaining=remaining, board_w=args.board_width, board_h=args.board_height,
+                gap=args.gap, margin=args.margin, res=args.resolution,
+                seed=args.seed + seed_offset, mode='top',
+                order_mode='large' if active_first > 1 else 'small',
+                lookahead=args.lookahead, columns=True,
+            ))
+        batch_out = pack_batch(bank, batch_specs)
+        for run in range(args.runs):
+            placed, rem = batch_out[run]
             first_trials.append((placed, rem))
+            if progress:
+                progress(0, run + 1, len(placed), sum(rem))
         best = select_best_board(first_trials, srcs_by_id)
+        if include_cols_first:
+            columns_first_done = True
+            col_placed, col_rem = batch_out[args.runs]
+            if progress:
+                progress(0, args.runs + 1, len(col_placed), sum(col_rem))
+            if any(best[1]):
+                best = select_best_board([best, (col_placed, col_rem)], srcs_by_id)
     if any(best[1]) and active_first <= 4:
         ortho_order = 'large' if active_first > 1 else 'small'
         for placed, rem in _ortho_row_trials(
                 srcs, bank, remaining, args.board_width, args.board_height, args.gap, args.margin,
                 args.resolution, args.seed + seed_offset, ortho_order, args.lookahead):
             best = select_best_board([best, (placed, rem)], srcs_by_id)
-    if any(best[1]):
+    if any(best[1]) and not columns_first_done:
         rem = remaining.copy()
         try:
             columns = pack_one_columns(
@@ -693,7 +838,7 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
             best = select_best_board([best, (columns, rem)], srcs_by_id)
         except MemoryError:
             pass  # Optional orientation search never discards a complete row candidate.
-    if any(best[1]):
+    if allow_compact and any(best[1]):
         rem = list(best[1])
         refilled = compact_and_refill(
             srcs, bank, best[0], rem, args.board_width, args.board_height, args.gap, args.margin,
@@ -721,18 +866,43 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
                 allowed_angles=ORTHO_ALL)
             if ortho_placed:
                 trials.append((ortho_placed, rem))
+        columns_done = False
         if trials and not any(trials[0][1]):
             placed, next_remaining = trials[0]
         else:
+            base_seed = args.seed + seed_offset + 100 + len(result) * 7
+            batch_specs = []
             for j, (mode, order) in enumerate([('top', 'large'), ('low', 'large'), ('bl', 'mixed')]):
-                rem = remaining.copy()
                 lookahead = max(args.lookahead, 2) if use_lookahead_now and order in ('large', 'balanced', 'mixed') else args.lookahead
-                placed = pack_one(srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
-                                  args.resolution, args.seed + seed_offset + 100 + len(result) * 7 + j,
-                                  mode, order, lookahead,
-                                  (lambda count, left: progress(len(result), j + 1, count, left)) if progress else None)
-                trials.append((placed, rem))
+                batch_specs.append(dict(
+                    srcs=srcs, remaining=remaining, board_w=args.board_width, board_h=args.board_height,
+                    gap=args.gap, margin=args.margin, res=args.resolution,
+                    seed=base_seed + j, mode=mode, order_mode=order, lookahead=lookahead,
+                ))
+            rem_area_now = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+            include_cols = board_area > 0 and rem_area_now > board_area + 1e-6
+            if include_cols:
+                batch_specs.append(dict(
+                    srcs=srcs, remaining=remaining, board_w=args.board_width, board_h=args.board_height,
+                    gap=args.gap, margin=args.margin, res=args.resolution,
+                    seed=base_seed, mode='top',
+                    order_mode='large' if active_now > 1 else 'small',
+                    lookahead=args.lookahead, columns=True,
+                ))
+            batch_out = pack_batch(bank, batch_specs)
+            for j in range(3):
+                cand, rem = batch_out[j]
+                trials.append((cand, rem))
+                if progress:
+                    progress(len(result), j + 1, len(cand), sum(rem))
             placed, next_remaining = select_best_board(trials, srcs_by_id)
+            if include_cols:
+                columns_done = True
+                col_placed, col_rem = batch_out[3]
+                if progress:
+                    progress(len(result), len(trials) + 1, len(col_placed), sum(col_rem))
+                if any(next_remaining):
+                    placed, next_remaining = select_best_board([(placed, next_remaining), (col_placed, col_rem)], srcs_by_id)
         if any(next_remaining) and active_now <= 4:
             ortho_order = 'large' if active_now > 1 else 'small'
             for cand, rem in _ortho_row_trials(
@@ -740,7 +910,7 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
                     args.resolution, args.seed + seed_offset + 100 + len(result) * 7,
                     ortho_order, args.lookahead):
                 placed, next_remaining = select_best_board([(placed, next_remaining), (cand, rem)], srcs_by_id)
-        if any(next_remaining):
+        if any(next_remaining) and not columns_done:
             rem = remaining.copy()
             try:
                 columns = pack_one_columns(
@@ -751,7 +921,7 @@ def pack_material_boards(srcs, bank, quantities, args, seed_offset=0, progress=N
                 placed, next_remaining = select_best_board([(placed, next_remaining), (columns, rem)], srcs_by_id)
             except MemoryError:
                 pass
-        if any(next_remaining):
+        if allow_compact and any(next_remaining):
             rem = list(next_remaining)
             refilled = compact_and_refill(
                 srcs, bank, placed, rem, args.board_width, args.board_height, args.gap, args.margin,

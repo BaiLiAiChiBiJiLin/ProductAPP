@@ -686,7 +686,7 @@ async function extractGeometries(
   const invalidIds = new Set<string>()
   let cursor = 0
   let completed = 0
-  await Promise.all(Array.from({ length: Math.min(3, candidates.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
     while (cursor < candidates.length && !isAborted()) {
       const image = candidates[cursor++]
       try {

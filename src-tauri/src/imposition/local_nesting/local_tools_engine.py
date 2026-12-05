@@ -5,6 +5,9 @@ bank, and image pixels/SVG embedded images never enter collision searches.
 """
 from __future__ import annotations
 
+import time
+_SCRIPT_START = time.perf_counter()
+
 import contextlib
 import hashlib
 import json
@@ -12,20 +15,28 @@ import math
 import os
 from pathlib import Path
 import sys
-import time
 from collections import Counter
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nesting_profile import (
+    NestingProfiler,
+    profile_measure,
+    profile_stage,
+    set_profiler,
+    write_profile_log,
+)
 from nesting_common import make_masks, pack_material_boards
 from nest_uniform import pack_uniform_boards
 from nest_replan import pack_template_replan, _placement
 from nest_combined import pack_combined_boards
-from nesting_rust import MaskBank, core_status
+from nesting_rust import MaskBank, core_status, native_validate_board
 from shapely import affinity
 from shapely.geometry import Polygon, box
 from shapely.strtree import STRtree
+
+_IMPORT_SECONDS = time.perf_counter() - _SCRIPT_START
 
 
 class Progress:
@@ -184,33 +195,44 @@ def _source(item, index, cache):
                 line_only=item.get("lineOnly") is True)
 
 
-def _validate_boards(srcs, boards, width, height, gap, allow_base_mixing=False):
+def _validate_boards(srcs, boards, width, height, gap, allow_base_mixing=False, validated_cache=None):
     """Check final true polygons, not the raster search approximation."""
-    region = box(0, 0, width, height).buffer(1e-7)
-    checked = set()
-    for board in boards:
-        if not allow_base_mixing and len({srcs[p["i"]].get("line_only", False) for p in board}) > 1:
-            raise ValueError("纯线条 SVG 必须单独开板，不能与其他图片混排")
-        signature = tuple((p["i"], p["angle"], p["tx"], p["ty"]) for p in board)
-        if signature in checked:
-            continue
-        checked.add(signature)
-        polys = []
-        for p in board:
-            source = srcs[p["i"]]
-            poly = affinity.translate(affinity.rotate(source["poly"], p["angle"], origin=(0, 0)), p["tx"], p["ty"])
-            frame = affinity.translate(affinity.rotate(source["frame"], p["angle"], origin=(0, 0)), p["tx"], p["ty"])
-            if not region.covers(poly) or not region.covers(frame):
-                raise ValueError(f'图片 {source["id"]} 的最终位置越出有效区域')
-            polys.append(poly)
-        tree = STRtree(polys)
-        for i, poly in enumerate(polys):
-            for j in tree.query(poly.buffer(gap + 1e-7)):
-                if j <= i:
-                    continue
-                other = polys[j]
-                if poly.intersection(other).area > 1e-7 or poly.distance(other) < gap - 1e-6:
-                    raise ValueError(f'图片 {srcs[board[i]["i"]]["id"]} 与 {srcs[board[j]["i"]]["id"]} 的最终轮廓间距不足')
+    with profile_measure("validate_boards"):
+        region = box(0, 0, width, height).buffer(1e-7)
+        checked = set()
+        cache_scope = (round(float(width), 6), round(float(height), 6), round(float(gap), 6), bool(allow_base_mixing))
+        for board in boards:
+            if not allow_base_mixing and len({srcs[p["i"]].get("line_only", False) for p in board}) > 1:
+                raise ValueError("纯线条 SVG 必须单独开板，不能与其他图片混排")
+            signature = tuple((p["i"], p["angle"], p["tx"], p["ty"]) for p in board)
+            if signature in checked:
+                continue
+            checked.add(signature)
+            cache_key = (cache_scope, signature) if validated_cache is not None else None
+            if cache_key is not None and cache_key in validated_cache:
+                continue
+            if native_validate_board(srcs, board, width, height, gap, 0.0) is True:
+                if cache_key is not None:
+                    validated_cache.add(cache_key)
+                continue
+            polys = []
+            for p in board:
+                source = srcs[p["i"]]
+                poly = affinity.translate(affinity.rotate(source["poly"], p["angle"], origin=(0, 0)), p["tx"], p["ty"])
+                frame = affinity.translate(affinity.rotate(source["frame"], p["angle"], origin=(0, 0)), p["tx"], p["ty"])
+                if not region.covers(poly) or not region.covers(frame):
+                    raise ValueError(f'图片 {source["id"]} 的最终位置越出有效区域')
+                polys.append(poly)
+            tree = STRtree(polys)
+            for i, poly in enumerate(polys):
+                for j in tree.query(poly.buffer(gap + 1e-7)):
+                    if j <= i:
+                        continue
+                    other = polys[j]
+                    if poly.intersection(other).area > 1e-7 or poly.distance(other) < gap - 1e-6:
+                        raise ValueError(f'图片 {srcs[board[i]["i"]]["id"]} 与 {srcs[board[j]["i"]]["id"]} 的最终轮廓间距不足')
+            if cache_key is not None:
+                validated_cache.add(cache_key)
 
 
 def _replan_partition(request, srcs, origin, validate, allow_base_mixing=False):
@@ -260,6 +282,19 @@ def _replan_partition(request, srcs, origin, validate, allow_base_mixing=False):
 
 
 def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
+    prof = NestingProfiler(import_seconds=_IMPORT_SECONDS, script_start=_SCRIPT_START)
+    set_profiler(prof)
+    t_solve_start = time.perf_counter()
+    try:
+        return _solve_impl(request, prof, cache_dir=cache_dir, progress=progress, resolution=resolution)
+    finally:
+        total_sec = time.perf_counter() - t_solve_start
+        set_profiler(None)
+        if cache_dir is None:
+            write_profile_log(ROOT, prof.format_report(total_solve_seconds=total_sec))
+
+
+def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
     progress = progress or Progress()
     plate_width = _positive(request["plateWidthMm"], "板材宽度")
     plate_height = _positive(request["plateHeightMm"], "板材高度")
@@ -284,43 +319,52 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
         if qty > 0:
             requested.append((str(item["id"]), qty))
     progress.emit("geometry", "读取唯一图片轮廓，QT 共用轮廓缓存", 0, len(items), 2, True)
-    for item_index, item in enumerate(items):
-        if int(item.get("quantity", 1)) <= 0:
-            continue
-        ident = str(item["id"])
-        try:
-            source = _source(item, len(srcs), cache)
-            mask_key = (source["digest"], args.resolution)
-            if mask_key not in sources_by_digest:
-                # tools cache keys traditionally use source name and file
-                # size. Use the contour/frame content hash as that name so
-                # changing a path without changing its text length cannot
-                # accidentally reuse old geometry.
-                mask_source = dict(source, i=0, name=source["digest"])
-                # Concave outlines can interlock at intermediate orientations.
-                # Keep the established convex search, and refine only shapes
-                # with usable notches. Every QT still shares one mask bank.
-                concavity = source["poly"].convex_hull.area - source["area"]
-                step = 7.5 if concavity > max(1e-6, source["area"] * .001) else args.rotation_step
-                angles = [index * step for index in range(round(360 / step))]
-                def mask_progress(_index, angle_no, count):
-                    progress.emit("geometry", f"图片 {ident}：生成旋转轮廓 {angle_no}/{count}；其余 QT 复用", item_index, len(items), 2 + 23 * (item_index + angle_no / count) / max(1, len(items)))
-                masks = make_masks([mask_source], cache, args.resolution, angles, gap, mask_progress)[0]
-                sources_by_digest[mask_key] = masks
-            masks = sources_by_digest[mask_key]
-            usable = [m for m in masks if m["frame_width"] <= width + 1e-7 and m["frame_height"] <= height + 1e-7]
-            if not usable:
-                raise ValueError("尝试完整一周的多个旋转角度后仍放不进有效区域，未参与拼版")
-            srcs.append(source)
-            bank[source["i"]] = usable
-        except MemoryError:
-            # Memory pressure belongs to the job, not to this artwork. The
-            # public wrapper retries all sources together at the tool's 1 mm
-            # fallback resolution rather than marking valid artwork invalid.
-            raise
-        except Exception as exc:
-            excluded.append(dict(id=ident, reason=str(exc)))
-        progress.emit("geometry", f"已处理 {item_index + 1}/{len(items)} 种图片；只缓存基础轮廓", item_index + 1, len(items), 2 + 23 * (item_index + 1) / max(1, len(items)))
+    angles48_count = 0
+    angles24_count = 0
+    vertex_counts = []
+    with profile_stage("geometry"):
+        for item_index, item in enumerate(items):
+            if int(item.get("quantity", 1)) <= 0:
+                continue
+            ident = str(item["id"])
+            try:
+                source = _source(item, len(srcs), cache)
+                vertex_counts.append(len(source["polygon"]))
+                mask_key = (source["digest"], args.resolution)
+                if mask_key not in sources_by_digest:
+                    # tools cache keys traditionally use source name and file
+                    # size. Use the contour/frame content hash as that name so
+                    # changing a path without changing its text length cannot
+                    # accidentally reuse old geometry.
+                    mask_source = dict(source, i=0, name=source["digest"])
+                    # Concave outlines can interlock at intermediate orientations.
+                    # Keep the established convex search, and refine only shapes
+                    # with usable notches. Every QT still shares one mask bank.
+                    concavity = source["poly"].convex_hull.area - source["area"]
+                    step = 7.5 if concavity > max(1e-6, source["area"] * .001) else args.rotation_step
+                    angles = [index * step for index in range(round(360 / step))]
+                    if len(angles) > 24:
+                        angles48_count += 1
+                    else:
+                        angles24_count += 1
+                    def mask_progress(_index, angle_no, count):
+                        progress.emit("geometry", f"图片 {ident}：生成旋转轮廓 {angle_no}/{count}；其余 QT 复用", item_index, len(items), 2 + 23 * (item_index + angle_no / count) / max(1, len(items)))
+                    masks = make_masks([mask_source], cache, args.resolution, angles, gap, mask_progress)[0]
+                    sources_by_digest[mask_key] = masks
+                masks = sources_by_digest[mask_key]
+                usable = [m for m in masks if m["frame_width"] <= width + 1e-7 and m["frame_height"] <= height + 1e-7]
+                if not usable:
+                    raise ValueError("尝试完整一周的多个旋转角度后仍放不进有效区域，未参与拼版")
+                srcs.append(source)
+                bank[source["i"]] = usable
+            except MemoryError:
+                # Memory pressure belongs to the job, not to this artwork. The
+                # public wrapper retries all sources together at the tool's 1 mm
+                # fallback resolution rather than marking valid artwork invalid.
+                raise
+            except Exception as exc:
+                excluded.append(dict(id=ident, reason=str(exc)))
+            progress.emit("geometry", f"已处理 {item_index + 1}/{len(items)} 种图片；只缓存基础轮廓", item_index + 1, len(items), 2 + 23 * (item_index + 1) / max(1, len(items)))
 
     quantities = [source["quantity"] for source in srcs]
     total = sum(quantities)
@@ -328,8 +372,29 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
     template_repack = request.get("templateRepack")
     allow_base_mixing = request.get("allowBaseMixing") is True
     strategy = "combined" if objective in ("combined", "least-combined") else ("uniform" if objective == "least-cutting" else "material")
+    vc_sorted = sorted(vertex_counts)
+    v_summary = (
+        f"{vc_sorted[0]}/{vc_sorted[len(vc_sorted)//2]}/{vc_sorted[-1]}/{sum(vc_sorted)}"
+        if vc_sorted else "0/0/0/0"
+    )
+    prof.meta.update(
+        strategy="template-repack" if template_repack is not None else strategy,
+        objective=objective,
+        board=f"{width:.1f}x{height:.1f}mm",
+        gap=gap,
+        resolution=args.resolution,
+        allowBaseMixing=allow_base_mixing,
+        uniqueItems=len(srcs),
+        totalQt=total,
+        angles48Count=angles48_count,
+        angles24Count=angles24_count,
+        verticesSummary=v_summary,
+        baselineReused=[],
+    )
     combined_diagnostics = {}
     boards = []
+    validated_cache = set()
+    validate_all = lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing, validated_cache)
     progress.emit("search", "开始搜索：" + ("综合最少，权重 60:40，比较基线后补排余隙并重组版式" if strategy == "combined" else ("切割方案优先，先排满模板再按 QT 配比复用" if strategy == "uniform" else "节省板材，每板多角度试排后选放入数量最多的方案")), 0, total, 25, True)
     if template_repack is not None:
         if excluded:
@@ -338,7 +403,7 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
             raise ValueError('跨方案重排没有有效图片')
         scoped, line_only, preserved = _replan_partition(
             template_repack, srcs, (left, top),
-            lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing),
+            validate_all,
             allow_base_mixing=allow_base_mixing)
         scoped_quantities = [quantity if allow_base_mixing or source["line_only"] == line_only else 0
                              for source, quantity in zip(srcs, quantities)]
@@ -346,7 +411,7 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
             progress.emit("search", _search_detail(detail, bank), done, count, 25 + 65 * done / max(1, count))
         boards = pack_template_replan(dict(srcs=srcs, bank=bank, quantities=scoped_quantities), args,
                                       scoped, origin=(left, top), objective=objective,
-                                      validate=lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing),
+                                      validate=validate_all,
                                       progress=replan_progress)
         boards.extend(preserved)
     elif srcs:
@@ -372,7 +437,7 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
             progress.emit("search", f"{label}：{group_total} 张；共用唯一轮廓缓存",
                           completed, total, 25 + 65 * completed / max(1, total), True)
             group_key = _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only)
-            validate_group = lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing)
+            validate_group = validate_all
             if strategy == "combined":
                 precomputed = {}
                 reused_core = None
@@ -381,6 +446,7 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
                     if cached_boards is not None:
                         precomputed[base_name] = cached_boards
                         reused_core = reused_core or cached_core
+                        prof.meta["baselineReused"].append(base_name)
                 group_boards = pack_combined_boards(
                     group_job, args, group_progress, origin=(left, top),
                     validate=validate_group, precomputed=precomputed or None)
@@ -404,7 +470,7 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
             boards.extend(group_boards)
             completed += group_total
     progress.emit("validation", "验证真实轮廓间距、完整图片边界和 QT 数量", total, total, 93, True)
-    _validate_boards(srcs, boards, width, height, gap, allow_base_mixing)
+    validate_all(boards)
     counts, placements, frame_origins = Counter(), [], {}
     for sheet_index, board in enumerate(boards):
         for p in board:
@@ -434,6 +500,15 @@ def _solve(request, *, cache_dir=None, progress=None, resolution=.5):
     else:
         core_label = "Python 搜索"
     progress.emit("completed", f"计算完成：{len(placements)} 张，{len(boards)} 块板材；{core_label}", len(placements), len(placements) + len(unplaced), 100, True)
+    distinct_templates = len({tuple(sorted((p["i"], p["angle"], round(p["tx"], 5), round(p["ty"], 5)) for p in b)) for b in boards})
+    prof.meta.update(
+        sheetsUsed=len(boards),
+        templates=distinct_templates,
+        placed=len(placements),
+        unplaced=len(unplaced),
+        utilization=f"{(area / (len(boards) * width * height) * 100.0) if boards else 0.0:.1f}%",
+        coreLabel=core_label,
+    )
     result = dict(placements=placements, unplaced=unplaced, sheetsUsed=len(boards),
                 utilization=area / (len(boards) * width * height) if boards else 0,
                 algorithm="tools/" + ("template-repack（整款数量迁移，固定落点与余隙补排）" if template_repack is not None else ("combined（综合最少，权重 60:40 · 余隙补排与版式重组）" if strategy == "combined" else ("uniform（切割方案优先，重复统一版式）" if strategy == "uniform" else "material（节省板材，单板尽量多放）"))) + " · " + core_label,

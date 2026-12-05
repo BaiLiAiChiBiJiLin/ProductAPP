@@ -13,7 +13,7 @@ import { useImpositionLayoutPresets } from './useImpositionLayoutPresets'
 import ImpositionImagePickerModal from './ImpositionImagePickerModal'
 import ImpositionPools from './ImpositionPools'
 import ImpositionTasksPage from './ImpositionTasksPage'
-import { getAutoImpositionTask, getRunningAutoImpositionTask, loadAutoImpositionTaskDetail, saveCompletedTaskPlan, useAutoImpositionState, type AutoImpositionTask } from './autoImpositionStore'
+import { getAutoImpositionTask, getRunningAutoImpositionTask, loadAutoImpositionTaskDetail, saveCompletedTaskPlan, syncAutoImpositionOrders, useAutoImpositionState, type AutoImpositionTask } from './autoImpositionStore'
 import { poolStorageKey } from './impositionPoolStore'
 import { useImpositionThreads } from './useImpositionThreads'
 import { zoomAtPointer } from './zoomAtPointer'
@@ -411,6 +411,33 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, initialAutoTask
     setSelectedImageId(undefined)
     setInteractionHint('')
   }, [packingObjective])
+  // Gently pre-warm SVG outlines in the background while the user selects orders
+  // and reviews settings. Shares `loadImpositionGeometry`'s in-flight/disk cache,
+  // so clicking "智能拼版" immediately reuses already-extracted or in-flight work.
+  useEffect(() => {
+    if (!active || packingLoading) return
+    const candidates = images.filter(image => getImpositionQuantity(image) > 0 && Boolean(image.filePath))
+    if (!candidates.length) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled || calculateLock.current) return
+      let cursor = 0
+      const workers = Math.min(2, candidates.length)
+      for (let w = 0; w < workers; w++) {
+        void (async () => {
+          while (!cancelled && !calculateLock.current && cursor < candidates.length) {
+            const image = candidates[cursor++]
+            try { await loadImpositionGeometry(image.filePath, image.widthMm, image.heightMm) }
+            catch { /* Ignore here; explicit calculate() surfaces invalid outlines. */ }
+          }
+        })()
+      }
+    }, 400)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [active, packingLoading, images])
   async function calculate(templateRepack?: NestTemplateRepack) {
     if (quantityLock.current || !layoutPresets.ready) return
     if (calculateLock.current || deleteLock.current || uploading || quantitySavingId || loadingJobIds.size || !packingImages.length) return
@@ -436,7 +463,7 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, initialAutoTask
       const lineOnlyIds = new Set<string>()
       const invalid = new Set<string>()
       let cursor = 0; let completed = 0
-      await Promise.all(Array.from({ length: Math.min(3, candidates.length) }, async () => {
+      await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
         while (cursor < candidates.length && mounted.current) {
           const image = candidates[cursor++]
           try {
@@ -457,11 +484,20 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, initialAutoTask
       if (!templateRepack && packingObjective === 'all') {
         const collectedChoices: PackingChoice[] = PACKING_STRATEGIES.map(strategy => ({ objective: strategy.value, status: 'waiting' }))
         const collectedPlans: Partial<Record<PackingObjective, PackingPlan>> = {}
+        const summarizedByResult = new WeakMap<NestResult, PackingPlan>()
+        const getSummaryPlan = (result: NestResult) => {
+          let plan = summarizedByResult.get(result)
+          if (!plan) {
+            plan = summarizePackingResult(result, packingImages, polygons)
+            summarizedByResult.set(result, plan)
+          }
+          return plan
+        }
         setPackingChoices(collectedChoices.map(choice => ({ ...choice })))
         await comparePackingStrategies(requestData, {
           solve: packImpositionIrregular,
           summarize: result => {
-            const { sheetsUsed, cuttingLines, unplacedCount } = summarizePackingResult(result, packingImages, polygons)
+            const { sheetsUsed, cuttingLines, unplacedCount } = getSummaryPlan(result)
             return { sheetsUsed, cuttingLines, unplacedCount }
           },
           active: () => mounted.current,
@@ -481,13 +517,13 @@ function ImpositionWorkspace({ active, jobs, initialPoolRecords, initialAutoTask
             if (result) {
               comparisonResults.current.set(choice.objective, result)
               if (initialAutoTask && choice.status === 'ready') {
-                collectedPlans[choice.objective] = summarizePackingResult(result, packingImages, polygons)
+                collectedPlans[choice.objective] = getSummaryPlan(result)
               }
             }
             if (result && choice.objective === 'least-cutting') {
               // Use this calculation's contours rather than the previous render's
               // state. Later strategies only update their own cached choices.
-              const preview = collectedPlans[choice.objective] ?? summarizePackingResult(result, packingImages, polygons)
+              const preview = collectedPlans[choice.objective] ?? getSummaryPlan(result)
               comparisonResults.current.set(choice.objective, preview)
               setActiveObjective(choice.objective)
               setBackendPlan(preview); committedPages.current = preview.pages
@@ -892,6 +928,9 @@ export default function ImpositionPage({ active, revision, onReturned, navigatio
     if (detailId === id) setDetailId(undefined)
     void returnImpositionToReview(id).then(() => {
       onReturned?.()
+      if (autoImposition.autoEnabled || autoImposition.pendingAlert) {
+        void syncAutoImpositionOrders()
+      }
     }).catch(reason => {
       setReturnError(`回退到示意图审核失败：${String(reason)}`)
     }).finally(() => {
@@ -904,8 +943,8 @@ export default function ImpositionPage({ active, revision, onReturned, navigatio
     })
   }
   if (screen === 'tasks') return <ConfigProvider locale={zhCN}><ImpositionTasksPage onBack={() => { setScreen('list'); setRefresh(value => value + 1) }} onViewDetail={taskId => { const target = getAutoImpositionTask(taskId); if (!target || target.stage !== 'completed') return; setPoolRecords(undefined); setActiveAutoTaskId(target.id); setWorkspaceJobId(target.jobs[0]?.id); setScreen('workspace') }}/></ConfigProvider>
-  if (screen === 'pools') return <ConfigProvider locale={zhCN}><ImpositionPools key={poolStorageKey()} active={active} revision={revision + refresh} onBack={() => setScreen('list')} onStart={records => { setActiveAutoTaskId(undefined); setPoolRecords(records); setWorkspaceJobId(records[0]?.id); setScreen('workspace') }}/></ConfigProvider>
-  if (screen === 'workspace') return <ConfigProvider locale={zhCN}><ImpositionWorkspace key={activeAutoTask ? `auto-${activeAutoTask.id}` : poolRecords ? 'pool' : 'manual'} active={active} jobs={workspaceJobs} initialPoolRecords={poolRecords} initialAutoTask={activeAutoTask} onSaveAutoTaskPlan={saveCompletedTaskPlan} temporaryRecords={temporaryRecords} onImported={record => setTemporaryRecords(current => [...current.filter(item => item.id !== record.id), record])} onRemoveImported={id => { setTemporaryRecords(current => current.filter(record => record.id !== id)); setWorkspaceJobId(current => current === id ? undefined : current) }} activeJobId={workspaceJobId} onBack={() => { if (activeAutoTask) { setActiveAutoTaskId(undefined); setScreen('tasks'); return } setScreen(poolRecords ? 'pools' : 'list') }} onSelectJob={setWorkspaceJobId} onReturn={returnToReview} returningId={returningId} loading={loading}/></ConfigProvider>
+  if (screen === 'pools') return <ConfigProvider locale={zhCN}><ImpositionPools key={poolStorageKey()} active={active} revision={revision + refresh} onBack={() => { setScreen('list'); setRefresh(value => value + 1) }} onStart={records => { setActiveAutoTaskId(undefined); setPoolRecords(records); setWorkspaceJobId(records[0]?.id); setScreen('workspace') }}/></ConfigProvider>
+  if (screen === 'workspace') return <ConfigProvider locale={zhCN}><ImpositionWorkspace key={activeAutoTask ? `auto-${activeAutoTask.id}` : poolRecords ? 'pool' : 'manual'} active={active} jobs={workspaceJobs} initialPoolRecords={poolRecords} initialAutoTask={activeAutoTask} onSaveAutoTaskPlan={saveCompletedTaskPlan} temporaryRecords={temporaryRecords} onImported={record => setTemporaryRecords(current => [...current.filter(item => item.id !== record.id), record])} onRemoveImported={id => { setTemporaryRecords(current => current.filter(record => record.id !== id)); setWorkspaceJobId(current => current === id ? undefined : current) }} activeJobId={workspaceJobId} onBack={() => { if (activeAutoTask) { setActiveAutoTaskId(undefined); setScreen('tasks'); return } setScreen(poolRecords ? 'pools' : 'list'); if (!poolRecords) setRefresh(value => value + 1) }} onSelectJob={setWorkspaceJobId} onReturn={returnToReview} returningId={returningId} loading={loading}/></ConfigProvider>
   return <ConfigProvider locale={zhCN}>
     <ModulePage className="imposition-page" style={colors} title="生产拼版" description="示意图审核转入的记录在这里等待拼版。"
       actions={<div className="imposition-list-actions"><Button icon={<RefreshCw size={15}/>} loading={loading} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Badge count={taskBadgeCount} size="small" offset={[-2, 2]}><Button icon={<ListChecks size={15}/>} onClick={() => setScreen('tasks')}>拼版任务</Button></Badge><Button type="primary" onClick={() => { setPoolRecords(undefined); setActiveAutoTaskId(undefined); setWorkspaceJobId(result.records[0]?.id); setScreen('workspace') }}>开始拼版</Button><Button icon={<Layers size={15}/>} onClick={() => setScreen('pools')}>拼版池</Button></div>}

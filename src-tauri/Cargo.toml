@@ -8,7 +8,9 @@ rust-version = "1.88.0"
 
 [lib]
 name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only Tauri app only needs rlib; staticlib/cdylib are only for iOS/Android
+# and caused 2 extra full link/archive steps on every dev rebuild.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
@@ -54,13 +56,19 @@ tauri-plugin-process = "2"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = ["Win32_Graphics_DirectWrite", "Win32_System_SystemInformation"] }
 
-# Keep Windows development builds within a bounded memory budget. Full debug
-# symbols and incremental state exhausted system commit during dependency mmap.
+# Keep Windows development builds within a bounded memory budget while making
+# local `app` rebuilds fast: disable debug info, enable incremental compilation
+# for `app` only, keep `app` at opt-level 0, and retain opt-level 1 on
+# dependencies (avoiding dependency cache invalidation).
 [profile.dev]
 debug = 0
-incremental = false
+incremental = true
+opt-level = 0
 
-# Preserve original SVG/PNG data while optimizing CPU-heavy export dependencies.
+[profile.dev.package."*"]
+opt-level = 1
+
+# Preserve original SVG/PNG data while optimizing CPU-heavy export/outline dependencies.
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
@@ -79,7 +87,43 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.adler]
+opt-level = 3
+
+[profile.dev.package.adler2]
+opt-level = 3
+
 [profile.dev.package.usvg]
+opt-level = 3
+
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package.kurbo]
+opt-level = 3
+
+[profile.dev.package.svgtypes]
+opt-level = 3
+
+[profile.dev.package.xmlparser]
+opt-level = 3
+
+[profile.dev.package.simplecss]
+opt-level = 3
+
+[profile.dev.package.imagesize]
 opt-level = 3
 
 [profile.dev.package.base64]

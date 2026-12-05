@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
 
@@ -24,9 +26,90 @@ const MAX_DIAGNOSTIC_QT_IDS: usize = 4_000;
 const MAX_IRREGULAR_VERTICES_PER_ITEM: usize = 4_096;
 const MAX_OUTLINE_SVG_BYTES: u64 = 32 * 1024 * 1024;
 static IRREGULAR_SOLVER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static OUTLINE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CANCELLED_REQUESTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ACTIVE_REQUEST_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+type OutlineCacheKey = (String, u64, u128, u64, u64);
+static OUTLINE_GEOMETRY_CACHE: OnceLock<Mutex<HashMap<OutlineCacheKey, ImpositionGeometry>>> =
+    OnceLock::new();
+
+fn outline_geometry_cache() -> &'static Mutex<HashMap<OutlineCacheKey, ImpositionGeometry>> {
+    OUTLINE_GEOMETRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Default)]
+struct OutlineTimingStats {
+    calls: usize,
+    mem_hits: usize,
+    disk_hits: usize,
+    shared_hits: usize,
+    stat_ms: f64,
+    open_ms: f64,
+    read_ms: f64,
+    parse_ms: f64,
+    footprint_ms: f64,
+    verify_ms: f64,
+    extract_ms: f64,
+    max_single_ms: f64,
+    total_vertices: usize,
+}
+
+static OUTLINE_TIMING_STATS: OnceLock<Mutex<OutlineTimingStats>> = OnceLock::new();
+static LAST_RUST_VALIDATE_MS: OnceLock<Mutex<f64>> = OnceLock::new();
+
+fn outline_timing_stats() -> &'static Mutex<OutlineTimingStats> {
+    OUTLINE_TIMING_STATS.get_or_init(|| Mutex::new(OutlineTimingStats::default()))
+}
+
+fn last_rust_validate_ms() -> &'static Mutex<f64> {
+    LAST_RUST_VALIDATE_MS.get_or_init(|| Mutex::new(0.0))
+}
+
+fn append_rust_profile_log(
+    root: &Path,
+    objective: &str,
+    items: usize,
+    payload_bytes: usize,
+    stdout_bytes: usize,
+    encode_ms: f64,
+    child_wall_ms: f64,
+    parse_ms: f64,
+) {
+    if cfg!(test) || std::env::var("PRINTFLOW_NESTING_PROFILE").as_deref() == Ok("0") {
+        return;
+    }
+    let outline = outline_timing_stats()
+        .lock()
+        .map(|mut stats| std::mem::take(&mut *stats))
+        .unwrap_or_default();
+    let validate_ms = last_rust_validate_ms()
+        .lock()
+        .map(|mut ms| std::mem::replace(&mut *ms, 0.0))
+        .unwrap_or(0.0);
+    let line = format!(
+        "[RUST_HOST] objective={objective} items={items} | rustValidate={validate_ms:.1}ms encode={encode_ms:.1}ms childWall={child_wall_ms:.1}ms parseJson={parse_ms:.1}ms | payload={payload_bytes}B stdout={stdout_bytes}B | svgOutlines(calls={} memHits={} diskHits={} sharedHits={} extract={:.1}ms stat={:.1}ms open={:.1}ms read={:.1}ms parse={:.1}ms footprint={:.1}ms verify={:.1}ms maxSingle={:.1}ms vertices={})\n",
+        outline.calls,
+        outline.mem_hits,
+        outline.disk_hits,
+        outline.shared_hits,
+        outline.extract_ms,
+        outline.stat_ms,
+        outline.open_ms,
+        outline.read_ms,
+        outline.parse_ms,
+        outline.footprint_ms,
+        outline.verify_ms,
+        outline.max_single_ms,
+        outline.total_vertices
+    );
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("nesting-profile.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 pub const IMPOSITION_CANCELLED_ERROR: &str = "IMPOSITION_CANCELLED";
 
@@ -353,31 +436,62 @@ fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> boo
 }
 
 fn has_self_intersection(polygon: &[[f64; 2]]) -> bool {
-    // SVG outlines are normally a few hundred points.  For an unusually
-    // dense path, the vertex limit remains the primary guard; checking the
-    // first 2048 points still catches the common malformed/self-crossing case
-    // without turning validation itself into a quadratic denial of service.
+    // SVG outlines are normally a few hundred points. For an unusually dense
+    // path, the vertex limit remains the primary guard; chunked 16-edge AABBs
+    // keep exact self-intersection checks near-linear instead of quadratic.
+    const CHUNK: usize = 16;
+    const EPSILON: f64 = 1e-8;
     let count = polygon.len().min(2_048);
     if count < 4 {
         return false;
     }
-    for first in 0..count {
-        let first_next = (first + 1) % count;
-        for second in (first + 1)..count {
-            let second_next = (second + 1) % count;
-            if first == second || first_next == second || second_next == first {
+    let chunk_count = count.div_ceil(CHUNK);
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for c in 0..chunk_count {
+        let start = c * CHUNK;
+        let end = (start + CHUNK).min(count);
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for idx in start..end {
+            let a = polygon[idx];
+            let b = polygon[if idx + 1 < count { idx + 1 } else { 0 }];
+            x0 = x0.min(a[0]).min(b[0]);
+            y0 = y0.min(a[1]).min(b[1]);
+            x1 = x1.max(a[0]).max(b[0]);
+            y1 = y1.max(a[1]).max(b[1]);
+        }
+        chunks.push([x0 - EPSILON, y0 - EPSILON, x1 + EPSILON, y1 + EPSILON]);
+    }
+    for c1 in 0..chunk_count {
+        let b1 = chunks[c1];
+        let s1 = c1 * CHUNK;
+        let e1 = (s1 + CHUNK).min(count);
+        for c2 in c1..chunk_count {
+            let b2 = chunks[c2];
+            if b1[2] < b2[0] || b2[2] < b1[0] || b1[3] < b2[1] || b2[3] < b1[1] {
                 continue;
             }
-            if first == 0 && second_next == count {
-                continue;
-            }
-            if segments_intersect(
-                polygon[first],
-                polygon[first_next],
-                polygon[second],
-                polygon[second_next],
-            ) {
-                return true;
+            let s2 = c2 * CHUNK;
+            let e2 = (s2 + CHUNK).min(count);
+            for first in s1..e1 {
+                let first_next = if first + 1 < count { first + 1 } else { 0 };
+                let second_start = if c1 == c2 { first + 1 } else { s2 };
+                for second in second_start..e2 {
+                    let second_next = if second + 1 < count { second + 1 } else { 0 };
+                    if first == second || first_next == second || second_next == first {
+                        continue;
+                    }
+                    if segments_intersect(
+                        polygon[first],
+                        polygon[first_next],
+                        polygon[second],
+                        polygon[second_next],
+                    ) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -496,6 +610,7 @@ fn pack_irregular_at_resource(
     // Keeping malformed rings in the request used to make the whole job fall
     // back to rectangles, which both wasted memory and rendered the bad asset
     // on top of otherwise valid placements.
+    let t_validate = Instant::now();
     let mut valid_request = request.clone();
     let mut invalid_ids = Vec::new();
     let mut invalid_excluded = Vec::<NestExcludedItem>::new();
@@ -537,6 +652,9 @@ fn pack_irregular_at_resource(
             false
         }
     });
+    if let Ok(mut ms) = last_rust_validate_ms().lock() {
+        *ms = t_validate.elapsed().as_secs_f64() * 1000.0;
+    }
     // A normal job may exclude an invalid asset. An edit transaction must be
     // all-or-nothing: filtering a source here would violate its complete QT.
     if request.template_repack.is_some() && !invalid_excluded.is_empty() {
@@ -775,11 +893,16 @@ fn pack_local_irregular_at_root(
             script.display()
         ));
     }
+    let objective_label = request.objective.clone();
+    let item_count = request.items.len();
+    let t_encode = Instant::now();
     let payload = serde_json::to_vec(&serde_json::json!({
         "engine": "local-tools",
         "request": request,
     }))
     .map_err(|error| error.to_string())?;
+    let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
+    let payload_bytes = payload.len();
     let mut command = Command::new(python);
     crate::imposition_compute::configure_search_threads(&mut command, request.thread_count);
     command
@@ -799,6 +922,7 @@ fn pack_local_irregular_at_root(
     if is_request_cancelled(request.request_id.as_deref()) {
         return Err(IMPOSITION_CANCELLED_ERROR.into());
     }
+    let t_child = Instant::now();
     let mut child = command
         .spawn()
         .map_err(|error| format!("{algorithm} 适配器启动失败：{error}"))?;
@@ -811,11 +935,25 @@ fn pack_local_irregular_at_root(
     // impose a wall-clock kill here; the UI receives stage events while this
     // process is running and keeps the calculation state visible.
     let output = collect_adapter_output(child, &algorithm, request.request_id.as_deref(), progress)?;
+    let child_wall_ms = t_child.elapsed().as_secs_f64() * 1000.0;
     if !output.status.success() && output.stdout.is_empty() {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{algorithm} 适配器退出失败：{}", detail.trim()));
     }
-    parse_local_result(&output.stdout, &algorithm)
+    let t_parse = Instant::now();
+    let parsed = parse_local_result(&output.stdout, &algorithm);
+    let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+    append_rust_profile_log(
+        root,
+        &objective_label,
+        item_count,
+        payload_bytes,
+        output.stdout.len(),
+        encode_ms,
+        child_wall_ms,
+        parse_ms,
+    );
+    parsed
 }
 
 fn collect_adapter_output(
@@ -906,36 +1044,471 @@ fn polygon_area(polygon: &[[f64; 2]]) -> f64 {
         / 2.0
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImpositionGeometry {
     polygon: Vec<[f64; 2]>,
     line_only: bool,
 }
 
-fn extract_svg_geometry(
+const OUTLINE_DISK_CACHE_VERSION: &str = "v1";
+const OUTLINE_DISK_CACHE_MAX_FILES: usize = 2_048;
+
+fn outline_disk_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data)
+            .join("PrintFlow")
+            .join("imposition-outlines-v1");
+    }
+    std::env::temp_dir().join("printflow-imposition-outlines-v1")
+}
+
+/// Content-addressed SVGs published by `cloud::resources::put` use a 64-hex SHA-256 stem.
+fn sha256_svg_stem(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(stem.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn outline_sha256_cache_filename(
+    sha256_stem: &str,
+    len: u64,
+    width_bits: u64,
+    height_bits: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(OUTLINE_DISK_CACHE_VERSION.as_bytes());
+    hasher.update(b"\0sha256\0");
+    hasher.update(sha256_stem.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(len.to_le_bytes());
+    hasher.update(width_bits.to_le_bytes());
+    hasher.update(height_bits.to_le_bytes());
+    format!("{:x}.json", hasher.finalize())
+}
+
+fn outline_cache_filename(key: &OutlineCacheKey) -> (String, bool) {
+    if let Some(stem) = sha256_svg_stem(Path::new(&key.0)) {
+        return (
+            outline_sha256_cache_filename(&stem, key.1, key.3, key.4),
+            true,
+        );
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(OUTLINE_DISK_CACHE_VERSION.as_bytes());
+    hasher.update(b"\0path\0");
+    hasher.update(key.0.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key.1.to_le_bytes());
+    hasher.update(key.2.to_le_bytes());
+    hasher.update(key.3.to_le_bytes());
+    hasher.update(key.4.to_le_bytes());
+    (format!("{:x}.json", hasher.finalize()), false)
+}
+
+fn shared_outline_cache_dir(file_path: &Path) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    for ancestor in file_path.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("SVGhistory"))
+        {
+            let tasks_dir = ancestor.parent()?.join("imposition-tasks");
+            static EXISTS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, bool)>>> =
+                OnceLock::new();
+            let cache = EXISTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let now = Instant::now();
+            if let Ok(map) = cache.lock() {
+                if let Some(&(checked_at, exists)) = map.get(&tasks_dir) {
+                    if now.duration_since(checked_at) <= Duration::from_secs(30) {
+                        return exists.then(|| tasks_dir.join("outline-cache-v1"));
+                    }
+                }
+            }
+            let exists = tasks_dir.is_dir();
+            if let Ok(mut map) = cache.lock() {
+                map.insert(tasks_dir.clone(), (Instant::now(), exists));
+            }
+            return exists.then(|| tasks_dir.join("outline-cache-v1"));
+        }
+    }
+    None
+}
+
+fn decode_cached_outline(bytes: &[u8]) -> Option<ImpositionGeometry> {
+    let geom: ImpositionGeometry = serde_json::from_slice(bytes).ok()?;
+    if geom.polygon.len() >= 3 && geom.polygon.len() <= MAX_IRREGULAR_VERTICES_PER_ITEM {
+        Some(geom)
+    } else {
+        None
+    }
+}
+
+fn read_outline_disk_cache(filename: &str) -> Option<ImpositionGeometry> {
+    if cfg!(test) {
+        return None;
+    }
+    let bytes = fs::read(outline_disk_cache_dir().join(filename)).ok()?;
+    decode_cached_outline(&bytes)
+}
+
+fn write_outline_disk_cache(filename: &str, geom: &ImpositionGeometry) {
+    if cfg!(test) {
+        return;
+    }
+    let dir = outline_disk_cache_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let target = dir.join(filename);
+    if let Ok(encoded) = serde_json::to_vec(geom) {
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) {
+            if tmp.write_all(&encoded).is_ok() {
+                let _ = tmp.persist(&target);
+            }
+        }
+    }
+    // Periodically bound cache directory size without scanning on every write.
+    static OUTLINE_DISK_WRITES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    if OUTLINE_DISK_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 != 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    return None;
+                }
+                let mtime = entry.metadata().ok()?.modified().ok()?;
+                Some((path, mtime))
+            })
+            .collect();
+        if files.len() > OUTLINE_DISK_CACHE_MAX_FILES {
+            files.sort_by_key(|item| item.1);
+            let remove_count = files.len() - OUTLINE_DISK_CACHE_MAX_FILES;
+            for (path, _) in files.into_iter().take(remove_count) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn read_shared_outline_cache(shared_dir: &Path, filename: &str) -> Option<ImpositionGeometry> {
+    if cfg!(test) {
+        return None;
+    }
+    // Check the directory listing via `dir_meta_cache` (1 SMB call per 10s) so
+    // misses cost 0 extra SMB round-trips.
+    let target = shared_dir.join(filename);
+    if !dir_contains_cached(shared_dir, filename) {
+        return None;
+    }
+    let bytes = fs::read(target).ok()?;
+    decode_cached_outline(&bytes)
+}
+
+fn write_shared_outline_cache(shared_dir: &Path, filename: &str, geom: &ImpositionGeometry) {
+    if cfg!(test) {
+        return;
+    }
+    if fs::create_dir_all(shared_dir).is_err() {
+        return;
+    }
+    let target = shared_dir.join(filename);
+    if let Ok(encoded) = serde_json::to_vec(geom) {
+        let len = encoded.len() as u64;
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(shared_dir) {
+            if tmp.write_all(&encoded).is_ok() && tmp.persist(&target).is_ok() {
+                record_dir_meta_entry(shared_dir, filename, len);
+            }
+        }
+    }
+}
+
+/// Pre-extract outlines from local SSD temp SVGs right after `reviews::submit`
+/// uploads them to shared storage, populating both local and shared caches with
+/// zero SMB SVG downloads.
+pub fn spawn_outline_prewarm_from_local(
+    temp_dir: tempfile::TempDir,
+    items: Vec<(PathBuf, String, u64, f64, f64)>,
+    shared_cache_dir: PathBuf,
+) {
+    if cfg!(test) || items.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("outline-prewarm".into())
+        .spawn(move || {
+            let _keep_alive = temp_dir;
+            let worker_count = items.len().min(2);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        let (ref local_path, ref sha256_stem, len, width_mm, height_mm) =
+                            items[idx];
+                        let filename = outline_sha256_cache_filename(
+                            sha256_stem,
+                            len,
+                            width_mm.to_bits(),
+                            height_mm.to_bits(),
+                        );
+                        if read_outline_disk_cache(&filename).is_some()
+                            && dir_contains_cached(&shared_cache_dir, &filename)
+                        {
+                            continue;
+                        }
+                        if let Ok((geom, _)) =
+                            extract_svg_geometry_profiled(local_path, width_mm, height_mm, Some(len))
+                        {
+                            write_outline_disk_cache(&filename, &geom);
+                            write_shared_outline_cache(&shared_cache_dir, &filename, &geom);
+                        }
+                    });
+                }
+            });
+        });
+}
+
+#[derive(Default)]
+struct ExtractSubTimings {
+    open_ms: f64,
+    read_ms: f64,
+    parse_ms: f64,
+    footprint_ms: f64,
+    verify_ms: f64,
+}
+
+struct DirMetaEntry {
+    fetched_at: Instant,
+    files: HashMap<OsString, (u64, u128)>,
+}
+
+const DIR_META_TTL: Duration = Duration::from_secs(10);
+
+fn dir_meta_cache() -> &'static Mutex<HashMap<PathBuf, DirMetaEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DirMetaEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dir_meta_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn normalize_dir_lookup_key(name: &std::ffi::OsStr) -> OsString {
+    #[cfg(windows)]
+    {
+        OsString::from(name.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_os_string()
+    }
+}
+
+fn ensure_dir_meta_loaded(dir: &Path) {
+    let now = Instant::now();
+    if let Ok(cache) = dir_meta_cache().lock() {
+        if let Some(entry) = cache.get(dir) {
+            if now.duration_since(entry.fetched_at) <= DIR_META_TTL {
+                return;
+            }
+        }
+    }
+    let lock = dir_meta_lock(dir);
+    let _dir_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Ok(cache) = dir_meta_cache().lock() {
+        if let Some(entry) = cache.get(dir) {
+            if now.duration_since(entry.fetched_at) <= DIR_META_TTL {
+                return;
+            }
+        }
+    }
+    let mut files = HashMap::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+                    .map(|dur| dur.as_nanos())
+                    .unwrap_or(0);
+                let map_key = normalize_dir_lookup_key(&entry.file_name());
+                files.insert(map_key, (meta.len(), mtime_ns));
+            }
+        }
+    }
+    if let Ok(mut cache) = dir_meta_cache().lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(
+            dir.to_path_buf(),
+            DirMetaEntry {
+                fetched_at: Instant::now(),
+                files,
+            },
+        );
+    }
+}
+
+fn dir_contains_cached(dir: &Path, filename: &str) -> bool {
+    ensure_dir_meta_loaded(dir);
+    let key = normalize_dir_lookup_key(std::ffi::OsStr::new(filename));
+    dir_meta_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(dir).map(|entry| entry.files.contains_key(&key)))
+        .unwrap_or(false)
+}
+
+fn record_dir_meta_entry(dir: &Path, filename: &str, len: u64) {
+    let key = normalize_dir_lookup_key(std::ffi::OsStr::new(filename));
+    if let Ok(mut cache) = dir_meta_cache().lock() {
+        if let Some(entry) = cache.get_mut(dir) {
+            entry.files.insert(key, (len, 0));
+        }
+    }
+}
+
+/// Batch-stat a directory once with `fs::read_dir` (1 SMB QUERY_DIRECTORY call
+/// per folder instead of N individual `CreateFileW` metadata round-trips).
+fn cached_file_len_mtime(file_path: &Path) -> Option<(u64, u128)> {
+    if !cfg!(test) {
+        if let (Some(parent), Some(name)) = (file_path.parent(), file_path.file_name()) {
+            ensure_dir_meta_loaded(parent);
+            let lookup_key = normalize_dir_lookup_key(name);
+            if let Ok(cache) = dir_meta_cache().lock() {
+                if let Some(entry) = cache.get(parent) {
+                    if let Some(&meta) = entry.files.get(&lookup_key) {
+                        return Some(meta);
+                    }
+                }
+            }
+        }
+    }
+    fs::metadata(file_path).ok().map(|meta| {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| dur.as_nanos())
+            .unwrap_or(0);
+        (meta.len(), mtime_ns)
+    })
+}
+
+fn extract_svg_geometry_profiled(
     path: &Path,
     width_mm: f64,
     height_mm: f64,
-) -> Result<ImpositionGeometry, String> {
-    let byte_length = fs::metadata(path)
-        .map_err(|error| format!("读取 SVG 轮廓失败：{error}"))?
-        .len();
-    if byte_length > MAX_OUTLINE_SVG_BYTES {
+    known_len: Option<u64>,
+) -> Result<(ImpositionGeometry, ExtractSubTimings), String> {
+    if let Some(len) = known_len {
+        if len > MAX_OUTLINE_SVG_BYTES {
+            return Err(format!(
+                "SVG 轮廓文件过大（超过 {} MB）",
+                MAX_OUTLINE_SVG_BYTES / 1024 / 1024
+            ));
+        }
+    }
+    let t_open = Instant::now();
+    let file =
+        fs::File::open(path).map_err(|error| format!("读取 SVG 轮廓失败：{error}"))?;
+    let expected_len = match known_len {
+        Some(len) => len,
+        None => {
+            let len = file
+                .metadata()
+                .map_err(|error| format!("读取 SVG 轮廓失败：{error}"))?
+                .len();
+            if len > MAX_OUTLINE_SVG_BYTES {
+                return Err(format!(
+                    "SVG 轮廓文件过大（超过 {} MB）",
+                    MAX_OUTLINE_SVG_BYTES / 1024 / 1024
+                ));
+            }
+            len
+        }
+    };
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let t_read = Instant::now();
+    let mut bytes = Vec::new();
+    let cap = (expected_len as usize).min(MAX_OUTLINE_SVG_BYTES as usize);
+    let _ = bytes.try_reserve_exact(cap.saturating_add(1));
+    file.take(MAX_OUTLINE_SVG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取 SVG 轮廓失败：{error}"))?;
+    if bytes.len() as u64 > MAX_OUTLINE_SVG_BYTES {
         return Err(format!(
             "SVG 轮廓文件过大（超过 {} MB）",
             MAX_OUTLINE_SVG_BYTES / 1024 / 1024
         ));
     }
-    let bytes = fs::read(path).map_err(|error| format!("读取 SVG 轮廓失败：{error}"))?;
+    let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
     let options = crate::assets::options();
     let tree = usvg::Tree::from_data(&bytes, &options)
         .map_err(|error| format!("解析 SVG 轮廓失败：{error}"))?;
-    let polygon = svg_footprint::extract(&tree, width_mm, height_mm)?;
-    Ok(ImpositionGeometry {
-        polygon,
-        line_only: svg_content::is_line_only(&tree),
-    })
+    let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    let (polygon, verify_ms) = svg_footprint::extract_profiled(&tree, width_mm, height_mm)?;
+    let line_only = svg_content::is_line_only(&tree);
+    let footprint_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    Ok((
+        ImpositionGeometry { polygon, line_only },
+        ExtractSubTimings {
+            open_ms,
+            read_ms,
+            parse_ms,
+            footprint_ms,
+            verify_ms,
+        },
+    ))
+}
+
+#[cfg(test)]
+fn extract_svg_geometry(
+    path: &Path,
+    width_mm: f64,
+    height_mm: f64,
+) -> Result<ImpositionGeometry, String> {
+    extract_svg_geometry_profiled(path, width_mm, height_mm, None).map(|(geom, _)| geom)
 }
 
 #[tauri::command]
@@ -1013,11 +1586,132 @@ pub async fn load_imposition_geometry(
     height_mm: f64,
 ) -> Result<ImpositionGeometry, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _outline_guard = OUTLINE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "SVG 轮廓计算锁已损坏".to_string())?;
-        extract_svg_geometry(Path::new(&path), width_mm, height_mm)
+        let t_extract = Instant::now();
+        let file_path = Path::new(&path);
+        let t_stat = Instant::now();
+        let file_meta = cached_file_len_mtime(file_path);
+        let stat_ms = t_stat.elapsed().as_secs_f64() * 1000.0;
+        let cache_key = file_meta.map(|(len, mtime_ns)| {
+            (
+                path.clone(),
+                len,
+                mtime_ns,
+                width_mm.to_bits(),
+                height_mm.to_bits(),
+            )
+        });
+        let cache_meta = cache_key.as_ref().map(|k| outline_cache_filename(k));
+        let shared_dir = cache_meta
+            .as_ref()
+            .filter(|(_, is_sha256)| *is_sha256)
+            .and_then(|_| shared_outline_cache_dir(file_path));
+        if let (Some(ref key), Some((ref filename, _))) = (&cache_key, &cache_meta) {
+            if let Ok(cache) = outline_geometry_cache().lock() {
+                if let Some(cached) = cache.get(key) {
+                    let result = cached.clone();
+                    if let Ok(mut stats) = outline_timing_stats().lock() {
+                        stats.calls += 1;
+                        stats.mem_hits += 1;
+                        stats.stat_ms += stat_ms;
+                        stats.total_vertices += result.polygon.len();
+                    }
+                    return Ok(result);
+                }
+            }
+            if let Some(disk_cached) = read_outline_disk_cache(filename) {
+                if let Ok(mut cache) = outline_geometry_cache().lock() {
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(key.clone(), disk_cached.clone());
+                }
+                let elapsed_ms = t_extract.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(mut stats) = outline_timing_stats().lock() {
+                    stats.calls += 1;
+                    stats.disk_hits += 1;
+                    stats.stat_ms += stat_ms;
+                    stats.extract_ms += elapsed_ms;
+                    if elapsed_ms > stats.max_single_ms {
+                        stats.max_single_ms = elapsed_ms;
+                    }
+                    stats.total_vertices += disk_cached.polygon.len();
+                }
+                return Ok(disk_cached);
+            }
+            if let Some(ref sdir) = shared_dir {
+                if let Some(shared_cached) = read_shared_outline_cache(sdir, filename) {
+                    write_outline_disk_cache(filename, &shared_cached);
+                    if let Ok(mut cache) = outline_geometry_cache().lock() {
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(key.clone(), shared_cached.clone());
+                    }
+                    let elapsed_ms = t_extract.elapsed().as_secs_f64() * 1000.0;
+                    if let Ok(mut stats) = outline_timing_stats().lock() {
+                        stats.calls += 1;
+                        stats.shared_hits += 1;
+                        stats.stat_ms += stat_ms;
+                        stats.extract_ms += elapsed_ms;
+                        if elapsed_ms > stats.max_single_ms {
+                            stats.max_single_ms = elapsed_ms;
+                        }
+                        stats.total_vertices += shared_cached.polygon.len();
+                    }
+                    return Ok(shared_cached);
+                }
+            }
+        }
+        let extracted = extract_svg_geometry_profiled(
+            file_path,
+            width_mm,
+            height_mm,
+            file_meta.map(|(len, _)| len),
+        );
+        let extract_ms = t_extract.elapsed().as_secs_f64() * 1000.0;
+        let result = match extracted {
+            Ok((geom, sub)) => {
+                if let (Some(key), Some((filename, _))) = (cache_key, cache_meta) {
+                    write_outline_disk_cache(&filename, &geom);
+                    if let Some(ref sdir) = shared_dir {
+                        write_shared_outline_cache(sdir, &filename, &geom);
+                    }
+                    if let Ok(mut cache) = outline_geometry_cache().lock() {
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(key, geom.clone());
+                    }
+                }
+                if let Ok(mut stats) = outline_timing_stats().lock() {
+                    stats.calls += 1;
+                    stats.extract_ms += extract_ms;
+                    stats.stat_ms += stat_ms;
+                    stats.open_ms += sub.open_ms;
+                    stats.read_ms += sub.read_ms;
+                    stats.parse_ms += sub.parse_ms;
+                    stats.footprint_ms += sub.footprint_ms;
+                    stats.verify_ms += sub.verify_ms;
+                    if extract_ms > stats.max_single_ms {
+                        stats.max_single_ms = extract_ms;
+                    }
+                    stats.total_vertices += geom.polygon.len();
+                }
+                Ok(geom)
+            }
+            Err(error) => {
+                if let Ok(mut stats) = outline_timing_stats().lock() {
+                    stats.calls += 1;
+                    stats.stat_ms += stat_ms;
+                    stats.extract_ms += extract_ms;
+                    if extract_ms > stats.max_single_ms {
+                        stats.max_single_ms = extract_ms;
+                    }
+                }
+                Err(error)
+            }
+        };
+        result
     })
     .await
     .map_err(|error| error.to_string())?

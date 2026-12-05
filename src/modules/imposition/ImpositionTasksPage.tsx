@@ -182,11 +182,29 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
       title="拼版任务"
       description={
         sharedMode && !autoEnabled
-          ? '当前处于云端只读查看模式（本机未开启自动拼版）；如需由本机自动接单拼版，请开启右上角「本机自动拼版」。'
+          ? '当前处于云端只读查看模式（本机未开启自动拼版）；如需由本机自动接单拼版，请开启下方「本机自动拼版」。'
           : '自动检测全部待拼版订单（含付款与未付款）并按串行队列执行智能拼版，列表存数据库、详情快照存共享文件服务器。'
       }
       actions={
         <div className="imposition-list-actions">
+          <Button type="primary" className="imposition-back-button" icon={<ArrowLeft size={16} />} onClick={onBack}>返回待拼版</Button>
+          <Button icon={<RefreshCw size={15} />} loading={syncing} onClick={() => void handleManualSync()}>刷新 / 检查新单</Button>
+        </div>
+      }
+      toolbar={
+        <>
+          <h2>任务设置</h2>
+          <Tooltip title="开启后本机将自动检测待拼版订单（含付款与未付款）并执行智能拼版；多台电脑协作时建议仅在拼版专用工作站开启。">
+            <label className="imposition-auto-toggle">
+              <span>本机自动拼版</span>
+              <Switch
+                size="small"
+                aria-label="本机自动拼版"
+                checked={autoEnabled}
+                onChange={checked => setAutoImpositionEnabled(checked)}
+              />
+            </label>
+          </Tooltip>
           <div className="imposition-threshold-control">
             <span>追加拆板阈值</span>
             <Tooltip
@@ -205,26 +223,13 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
               precision={0}
               value={appendThresholdPercent}
               suffix="%"
-              style={{ width: 76 }}
+              style={{ width: 84 }}
               onChange={value => {
                 if (typeof value === 'number') setAppendUtilizationThresholdPercent(value)
               }}
             />
           </div>
-          <Tooltip title="开启后本机将自动检测待拼版订单（含付款与未付款）并执行智能拼版；多台电脑协作时建议仅在拼版专用工作站开启。">
-            <label className="imposition-auto-toggle">
-              <span>本机自动拼版</span>
-              <Switch
-                size="small"
-                aria-label="本机自动拼版"
-                checked={autoEnabled}
-                onChange={checked => setAutoImpositionEnabled(checked)}
-              />
-            </label>
-          </Tooltip>
-          <Button icon={<ArrowLeft size={15} />} onClick={onBack}>返回待拼版</Button>
-          <Button icon={<RefreshCw size={15} />} loading={syncing} onClick={() => void handleManualSync()}>刷新 / 检查新单</Button>
-        </div>
+        </>
       }
       notice={
         (storageError || detailLoadError || pendingAlert) && (

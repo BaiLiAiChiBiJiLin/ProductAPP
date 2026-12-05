@@ -22,6 +22,7 @@ from nesting_common import (
 )
 from nest_uniform import pack_uniform_boards
 from nest_replan import occupied_grid
+from nesting_profile import profile_stage
 
 MAX_REPAIR_SEARCHES = 32
 MAX_DONORS = 6
@@ -588,10 +589,11 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
                 # Leave the last tick for validation of this complete baseline.
                 emit(detail, phase_start + 399 * fraction)
         try:
-            if strategy == 'uniform':
-                candidate, _, _ = pack_uniform_boards(job, args, report)
-            else:
-                candidate = pack_material_boards(srcs, bank, quantities, args, progress=report)
+            with profile_stage(f"combined.baseline_{strategy}"):
+                if strategy == 'uniform':
+                    candidate, _, _ = pack_uniform_boards(job, args, report)
+                else:
+                    candidate = pack_material_boards(srcs, bank, quantities, args, progress=report)
             _validate_complete(srcs, quantities, candidate, validate)
             candidate_rank = scorer.rank(candidate)
             candidate_score = scorer.score(candidate)
@@ -619,12 +621,14 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
     def repair_report(detail, done, count):
         emit(detail, 800 + 79 * done / max(1, count))
 
-    best = improve_occupied_boards(job, args, best, validate=validate, origin=origin,
-                                   progress=repair_report if progress else None, diagnostics=diagnostics)
+    with profile_stage("combined.improve_occupied"):
+        best = improve_occupied_boards(job, args, best, validate=validate, origin=origin,
+                                       progress=repair_report if progress else None, diagnostics=diagnostics)
     emit('模板重组：释放少量尾板与重复模板的位置，再比较完整方案', 880)
-    best = improve_template_boards(job, args, best, validate=validate, origin=origin,
-                                  progress=(lambda detail, done, count: emit(detail, 880 + 119 * done / max(1, count))) if progress else None,
-                                  diagnostics=diagnostics)
+    with profile_stage("combined.improve_template"):
+        best = improve_template_boards(job, args, best, validate=validate, origin=origin,
+                                      progress=(lambda detail, done, count: emit(detail, 880 + 119 * done / max(1, count))) if progress else None,
+                                      diagnostics=diagnostics)
     _validate_complete(srcs, quantities, best, validate)
     final_score = scorer.score(best)
     emit(f'综合搜索完成：{final_score[1]} 块板材，{final_score[2]} 套切割布局，尚余 0 QT，已通过间距与数量校验', 1000)

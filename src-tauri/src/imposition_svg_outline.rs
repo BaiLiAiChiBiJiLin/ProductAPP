@@ -7,25 +7,33 @@
 use tiny_skia::{PathSegment, Transform};
 
 const CURVE_TOLERANCE_MM: f64 = 0.03;
+const CURVE_TOLERANCE_SQ: f64 = CURVE_TOLERANCE_MM * CURVE_TOLERANCE_MM;
 const MAX_INTERMEDIATE_POINTS: usize = 65_536;
 const MAX_RING_POINTS: usize = 4_096;
 const MAX_CURVE_DEPTH: usize = 32;
 const POINT_EPSILON_MM: f64 = 1e-9;
+const POINT_EPSILON_SQ: f64 = POINT_EPSILON_MM * POINT_EPSILON_MM;
 
 type Point = [f64; 2];
 
-fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+#[inline]
+fn distance_to_segment_sq(point: Point, start: Point, end: Point) -> f64 {
     let dx = end[0] - start[0];
     let dy = end[1] - start[1];
     let length_squared = dx * dx + dy * dy;
     if length_squared == 0.0 {
-        return (point[0] - start[0]).hypot(point[1] - start[1]);
+        let px = point[0] - start[0];
+        let py = point[1] - start[1];
+        return px * px + py * py;
     }
     let t = (((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_squared)
         .clamp(0.0, 1.0);
-    (point[0] - start[0] - t * dx).hypot(point[1] - start[1] - t * dy)
+    let px = point[0] - start[0] - t * dx;
+    let py = point[1] - start[1] - t * dy;
+    px * px + py * py
 }
 
+#[inline]
 fn midpoint(left: Point, right: Point) -> Point {
     [
         left[0] * 0.5 + right[0] * 0.5,
@@ -33,8 +41,11 @@ fn midpoint(left: Point, right: Point) -> Point {
     ]
 }
 
+#[inline]
 fn same_point(left: Point, right: Point) -> bool {
-    (left[0] - right[0]).hypot(left[1] - right[1]) <= POINT_EPSILON_MM
+    let dx = left[0] - right[0];
+    let dy = left[1] - right[1];
+    dx * dx + dy * dy <= POINT_EPSILON_SQ
 }
 
 struct Sampler {
@@ -63,7 +74,7 @@ impl Sampler {
         depth: usize,
     ) -> Result<(), String> {
         let [start, control, end] = curve;
-        if distance_to_segment(control, start, end) <= CURVE_TOLERANCE_MM {
+        if distance_to_segment_sq(control, start, end) <= CURVE_TOLERANCE_SQ {
             return self.push(points, end);
         }
         if depth >= MAX_CURVE_DEPTH {
@@ -83,8 +94,8 @@ impl Sampler {
         depth: usize,
     ) -> Result<(), String> {
         let [start, control_a, control_b, end] = curve;
-        if distance_to_segment(control_a, start, end) <= CURVE_TOLERANCE_MM
-            && distance_to_segment(control_b, start, end) <= CURVE_TOLERANCE_MM
+        if distance_to_segment_sq(control_a, start, end) <= CURVE_TOLERANCE_SQ
+            && distance_to_segment_sq(control_b, start, end) <= CURVE_TOLERANCE_SQ
         {
             return self.push(points, end);
         }
@@ -119,8 +130,8 @@ fn finish_ring(
         // Remove redundant points only when they lie on the replacement
         // segment. Collinear backtracking can contain real curve extrema.
         while ring.len() >= 2
-            && distance_to_segment(ring[ring.len() - 1], ring[ring.len() - 2], point)
-                <= POINT_EPSILON_MM
+            && distance_to_segment_sq(ring[ring.len() - 1], ring[ring.len() - 2], point)
+                <= POINT_EPSILON_SQ
         {
             ring.pop();
         }
@@ -132,8 +143,8 @@ fn finish_ring(
     // Simplify the cyclic seam as well as the sequential portion. Removal
     // here is bounded by the original point count, with no quadratic scan.
     while ring.len() >= 3 {
-        if distance_to_segment(ring[ring.len() - 1], ring[ring.len() - 2], ring[0])
-            <= POINT_EPSILON_MM
+        if distance_to_segment_sq(ring[ring.len() - 1], ring[ring.len() - 2], ring[0])
+            <= POINT_EPSILON_SQ
         {
             ring.pop();
         } else {
@@ -142,8 +153,8 @@ fn finish_ring(
     }
     let mut first = 0;
     while ring.len().saturating_sub(first) >= 3
-        && distance_to_segment(ring[first], *ring.last().unwrap(), ring[first + 1])
-            <= POINT_EPSILON_MM
+        && distance_to_segment_sq(ring[first], *ring.last().unwrap(), ring[first + 1])
+            <= POINT_EPSILON_SQ
     {
         first += 1;
     }

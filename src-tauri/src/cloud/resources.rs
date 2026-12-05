@@ -219,9 +219,16 @@ pub fn externalize(
             *s = format!("{TEXT}{}", put(conn, env, folder, s.as_bytes(), "txt")?);
         }
         Value::Object(map) => {
+            let is_layout_output = map
+                .get("format")
+                .and_then(Value::as_str)
+                .is_some_and(|format| format == "layout");
             for (key, v) in map {
                 if matches!(key.as_str(), "storagePath" | "filePath" | "output") {
                     if let Some(s) = v.as_str().filter(|s| !s.is_empty() && !s.starts_with(FILE)) {
+                        if key == "output" && (is_layout_output || !Path::new(s).is_absolute()) {
+                            continue;
+                        }
                         *v = Value::String(file(conn, env, &format!("{folder}/files"), s)?);
                     }
                 } else {
@@ -238,40 +245,174 @@ pub fn externalize(
     }
     Ok(())
 }
+fn collect_refs(value: &Value, include_text: bool, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) => {
+            if let Some(id) = s.strip_prefix(FILE) {
+                out.insert(id.to_owned());
+            } else if include_text {
+                if let Some(id) = s.strip_prefix(TEXT) {
+                    out.insert(id.to_owned());
+                }
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_refs(v, include_text, out);
+            }
+        }
+        Value::Array(values) => {
+            for v in values {
+                collect_refs(v, include_text, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn batch_paths(conn: &mut impl Queryable, ids: &[String]) -> Result<HashMap<String, String>> {
+    let mut result = HashMap::new();
+    for chunk in ids.chunks(256) {
+        for id in chunk {
+            valid_id(id)?;
+        }
+        let query = format!(
+            "SELECT hash,relative_path FROM pf_resources WHERE hash IN ({})",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let params =
+            mysql::Params::Positional(chunk.iter().cloned().map(mysql::Value::from).collect());
+        let rows: Vec<(String, String)> = conn.exec(query, params).map_err(error)?;
+        result.extend(rows);
+    }
+    Ok(result)
+}
+
 pub fn hydrate(
     conn: &mut impl Queryable,
     env: &Environment,
     value: &mut Value,
     texts: bool,
 ) -> Result<()> {
-    match value {
-        Value::String(s) if texts && s.starts_with(crate::artwork_source::SNAPSHOT_PREFIX) => {
-            let source = crate::artwork_source::snapshot(s)?;
-            let record = super::reviews::get(conn, &source.id, false)?;
-            let mut refs = BTreeSet::new();
-            references(&record.value, &mut refs);
-            if !refs.contains(&source.resource_id) { return Err("资源不属于当前审核快照".into()); }
-            *s = String::from_utf8(read(conn, env, &format!("{TEXT}{}",source.resource_id))?).map_err(|_| "审核图片编码无效")?;
-        }
-        Value::String(s) if s.starts_with(FILE) => {
-            *s = path(conn, env, s)?.to_string_lossy().into_owned()
-        }
-        Value::String(s) if texts && s.starts_with(TEXT) => {
-            *s = String::from_utf8(read(conn, env, s)?).map_err(|_| "审核图片内容编码无效")?
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                hydrate(conn, env, v, texts)?;
-            }
-        }
-        Value::Array(values) => {
-            for v in values {
-                hydrate(conn, env, v, texts)?;
-            }
-        }
-        _ => {}
-    }
+    let _ = hydrate_tracking_files(conn, env, value, texts)?;
     Ok(())
+}
+
+/// Resolves all `FILE` (and optionally `TEXT` / snapshot) references using a
+/// single batched `pf_resources` lookup, returning a map from each resolved
+/// file path back to its canonical `pf-file:<hash>` reference so callers such
+/// as `reviews::submit` can reuse untouched original artwork without re-reading
+/// or re-uploading multi-megabyte SVGs over SMB.
+pub fn hydrate_tracking_files(
+    conn: &mut impl Queryable,
+    env: &Environment,
+    value: &mut Value,
+    texts: bool,
+) -> Result<HashMap<String, String>> {
+    let mut ids = BTreeSet::new();
+    collect_refs(value, texts, &mut ids);
+    let id_list: Vec<String> = ids.into_iter().collect();
+    let paths = if id_list.is_empty() {
+        HashMap::new()
+    } else {
+        batch_paths(conn, &id_list)?
+    };
+    let mut canonical_root: Option<PathBuf> = None;
+    let mut text_cache: HashMap<String, String> = HashMap::new();
+    let mut tracked_files: HashMap<String, String> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        conn: &mut impl Queryable,
+        env: &Environment,
+        value: &mut Value,
+        texts: bool,
+        paths: &HashMap<String, String>,
+        canonical_root: &mut Option<PathBuf>,
+        text_cache: &mut HashMap<String, String>,
+        tracked_files: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        match value {
+            Value::String(s)
+                if texts && s.starts_with(crate::artwork_source::SNAPSHOT_PREFIX) =>
+            {
+                let source = crate::artwork_source::snapshot(s)?;
+                let record = super::reviews::get(conn, &source.id, false)?;
+                let mut refs = BTreeSet::new();
+                references(&record.value, &mut refs);
+                if !refs.contains(&source.resource_id) {
+                    return Err("资源不属于当前审核快照".into());
+                }
+                *s = String::from_utf8(read(conn, env, &format!("{TEXT}{}", source.resource_id))?)
+                    .map_err(|_| "审核图片编码无效")?;
+            }
+            Value::String(s) if s.starts_with(FILE) => {
+                let id = s.strip_prefix(FILE).unwrap();
+                let relative = paths.get(id).ok_or("共享资源记录不存在")?;
+                let resolved = resolve(&env.storage_root, relative)?
+                    .to_string_lossy()
+                    .into_owned();
+                tracked_files.insert(resolved.clone(), s.clone());
+                *s = resolved;
+            }
+            Value::String(s) if texts && s.starts_with(TEXT) => {
+                let id = s.strip_prefix(TEXT).unwrap().to_owned();
+                let content = if let Some(cached) = text_cache.get(&id) {
+                    cached.clone()
+                } else {
+                    let relative = paths.get(&id).ok_or("共享资源记录不存在")?;
+                    let file_path = resolve(&env.storage_root, relative)?;
+                    let loaded =
+                        read_manifest_text(&env.storage_root, canonical_root, &id, &file_path)?;
+                    text_cache.insert(id, loaded.clone());
+                    loaded
+                };
+                *s = content;
+            }
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    walk(
+                        conn,
+                        env,
+                        v,
+                        texts,
+                        paths,
+                        canonical_root,
+                        text_cache,
+                        tracked_files,
+                    )?;
+                }
+            }
+            Value::Array(values) => {
+                for v in values {
+                    walk(
+                        conn,
+                        env,
+                        v,
+                        texts,
+                        paths,
+                        canonical_root,
+                        text_cache,
+                        tracked_files,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    walk(
+        conn,
+        env,
+        value,
+        texts,
+        &paths,
+        &mut canonical_root,
+        &mut text_cache,
+        &mut tracked_files,
+    )?;
+    Ok(tracked_files)
 }
 
 /// Opening a batch resolves resource metadata in one lookup. Main storage
@@ -532,26 +673,45 @@ pub fn update_refs(conn: &mut impl Queryable, kind: &str, id: &str, value: &Valu
     let mut refs = BTreeSet::new();
     references(value, &mut refs);
     release_refs(conn, kind, id)?;
+    if refs.is_empty() {
+        return Ok(());
+    }
     let record_number = super::store::record_id(conn, kind, id)?;
-    for resource in refs {
-        valid_id(&resource)?;
-        let exists: Option<String> = conn
-            .exec_first(
-                "SELECT hash FROM pf_resources WHERE hash=? FOR UPDATE",
-                (&resource,),
+    let ids: Vec<String> = refs.into_iter().collect();
+    for resource in &ids {
+        valid_id(resource)?;
+    }
+    for chunk in ids.chunks(256) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let params =
+            mysql::Params::Positional(chunk.iter().cloned().map(mysql::Value::from).collect());
+        let found: Vec<(u64, String)> = conn
+            .exec(
+                format!(
+                    "SELECT id, hash FROM pf_resources WHERE hash IN ({placeholders}) FOR UPDATE"
+                ),
+                params.clone(),
             )
             .map_err(error)?;
-        if exists.is_none() {
+        if found.len() != chunk.len() {
             return Err("引用了不存在的共享图片资源".into());
         }
         conn.exec_drop(
-            "UPDATE pf_resources SET released_at=NULL WHERE hash=?",
-            (&resource,),
+            format!("UPDATE pf_resources SET released_at=NULL WHERE hash IN ({placeholders})"),
+            params,
         )
         .map_err(error)?;
+        let value_placeholders = vec!["(?,?)"; found.len()].join(",");
+        let mut insert_params = Vec::with_capacity(found.len() * 2);
+        for (resource_id, _) in &found {
+            insert_params.push(mysql::Value::from(record_number));
+            insert_params.push(mysql::Value::from(*resource_id));
+        }
         conn.exec_drop(
-            "INSERT INTO pf_resource_refs(record_id,resource_id) SELECT ?,id FROM pf_resources WHERE hash=?",
-            (record_number, resource),
+            format!(
+                "INSERT INTO pf_resource_refs(record_id,resource_id) VALUES {value_placeholders}"
+            ),
+            mysql::Params::Positional(insert_params),
         )
         .map_err(error)?;
     }
