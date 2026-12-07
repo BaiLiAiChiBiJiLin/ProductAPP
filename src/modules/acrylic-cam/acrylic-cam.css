@@ -1,0 +1,2909 @@
+/* Scoped styles for AcrylicCAM module — aligned with PrintFlow UI design system */
+
+.acam-page {
+  --acam-bg-page: #f1f5f9;
+  --acam-bg-surface: #ffffff;
+  --acam-bg-subtle: #f8fafc;
+  --acam-bg-canvas: #f4f7fb;
+  --acam-border: #e2e8f0;
+  --acam-border-strong: #cbd5e1;
+  --acam-text: #0f172a;
+  --acam-text-secondary: #475569;
+  --acam-text-muted: #64748b;
+  --acam-accent: #1677ff;
+  --acam-accent-hover: #4096ff;
+  --acam-accent-soft: #eff6ff;
+  --acam-accent-border: #93c5fd;
+  --acam-color-dxf: #334155;
+  --acam-color-tab: #eab308;
+  --acam-mono: 'Consolas', 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --acam-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --acam-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --acam-shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.14);
+
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--acam-bg-page);
+  color: var(--acam-text);
+  font-size: 13px;
+}
+
+.acam-page button,
+.acam-modal-backdrop button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.acam-mono {
+  font-family: 'Consolas', 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.acam-hidden {
+  display: none;
+}
+
+/* ============================================================================
+   PrintFlow-Unified Workspace Header (Compact, Light, Responsive 1100px–2560px)
+   ============================================================================ */
+.acam-topbar {
+  min-height: 52px;
+  flex-shrink: 0;
+  padding: 8px 16px;
+  background: #ffffff;
+  color: #0f172a;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  border-bottom: 1px solid var(--acam-border);
+  z-index: 10;
+}
+
+.acam-topbar-left,
+.acam-topbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.acam-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.acam-brand-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--acam-accent-soft);
+  border: 1px solid #bfdbfe;
+  color: var(--acam-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.acam-brand-text {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.acam-brand-text h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #1e293b;
+}
+
+.acam-brand-text span {
+  font-size: 11.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.acam-divider {
+  width: 1px;
+  height: 20px;
+  background: #e2e8f0;
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.acam-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.acam-tool-btn:hover:not(:disabled) {
+  border-color: var(--acam-accent);
+  color: var(--acam-accent);
+  background: var(--acam-accent-soft);
+}
+
+.acam-tool-btn.primary-outline {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+.acam-tool-btn.cimco-btn {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.acam-tool-btn.cimco-btn:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #60a5fa;
+  color: #1e40af;
+}
+
+.acam-tool-btn.export-quick {
+  background: var(--acam-accent);
+  border-color: var(--acam-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.acam-tool-btn.export-quick:hover:not(:disabled) {
+  background: var(--acam-accent-hover);
+  border-color: var(--acam-accent-hover);
+  color: #ffffff;
+}
+
+.acam-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.acam-origin-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acam-origin-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.acam-segmented {
+  display: inline-flex;
+  padding: 2px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.acam-segmented button {
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #475569;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.acam-segmented button:hover:not(.active) {
+  color: #1e293b;
+}
+
+.acam-segmented button.active {
+  color: #1677ff;
+  background: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+/* ============================================================================
+   Main Split Workspace (Canvas + Adaptive Right Parameters Panel)
+   ============================================================================ */
+.acam-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.acam-viewport-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.acam-error-ribbon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: #fff1f0;
+  border-bottom: 1px solid #ffccc7;
+  color: #cf1322;
+  font-size: 12px;
+}
+
+.acam-error-icon {
+  flex-shrink: 0;
+  color: #ff4d4f;
+}
+
+.acam-statusbar {
+  height: 34px;
+  flex-shrink: 0;
+  padding: 0 14px;
+  background: #ffffff;
+  border-top: 1px solid var(--acam-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.acam-status-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acam-status-group strong {
+  color: #1e293b;
+  font-weight: 600;
+}
+
+.acam-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: #1e293b;
+  flex-shrink: 0;
+}
+
+.acam-sep {
+  color: #cbd5e1;
+}
+
+/* ============================================================================
+   2D Konva Toolpath Canvas
+   ============================================================================ */
+.acam-canvas-viewport {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--acam-bg-canvas);
+  overflow: hidden;
+  user-select: none;
+  cursor: grab;
+}
+
+.acam-canvas-viewport:active {
+  cursor: grabbing;
+}
+
+.acam-canvas-overlay-top {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 10;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.acam-layer-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 8px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--acam-border);
+  border-radius: 8px;
+  box-shadow: var(--acam-shadow-sm);
+  max-width: 100%;
+}
+
+.acam-layer-bar-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #64748b;
+  margin-right: 2px;
+}
+
+.acam-layer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #475569;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.acam-layer-chip input {
+  display: none;
+}
+
+.acam-layer-chip.active {
+  color: #0f172a;
+  background: #ffffff;
+  border-color: #94a3b8;
+  font-weight: 600;
+}
+
+.acam-layer-chip:not(.active) {
+  opacity: 0.45;
+}
+
+.acam-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.acam-swatch-dxf {
+  background: var(--acam-color-dxf);
+}
+
+.acam-swatch-tab {
+  background: var(--acam-color-tab);
+  border: 1px solid #854d0e;
+}
+
+.acam-sim-stack {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.acam-sim-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--acam-border);
+  border-radius: 8px;
+  box-shadow: var(--acam-shadow-sm);
+}
+
+.acam-sim-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  transition: all 0.15s;
+}
+
+.acam-sim-btn:hover {
+  background: #eff6ff;
+  border-color: var(--acam-accent);
+  color: var(--acam-accent);
+}
+
+.acam-sim-btn.primary {
+  background: var(--acam-accent);
+  border-color: var(--acam-accent);
+  color: #ffffff;
+}
+
+.acam-sim-btn.primary:hover {
+  background: var(--acam-accent-hover);
+  border-color: var(--acam-accent-hover);
+  color: #ffffff;
+}
+
+.acam-sim-slider {
+  width: 96px;
+  accent-color: var(--acam-accent);
+  cursor: pointer;
+}
+
+.acam-sim-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  font-size: 11px;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(8px);
+  border-radius: 6px;
+  box-shadow: var(--acam-shadow-md);
+  pointer-events: none;
+}
+
+.acam-sim-op-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.acam-sim-pct {
+  color: #60a5fa;
+  font-weight: 600;
+}
+
+.acam-zoom-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--acam-border);
+  border-radius: 8px;
+  box-shadow: var(--acam-shadow-sm);
+}
+
+.acam-icon-btn {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: #475569;
+  border-radius: 5px;
+  padding: 0;
+  transition: background 0.15s, color 0.15s;
+}
+
+.acam-icon-btn:hover {
+  background: var(--acam-accent-soft);
+  color: var(--acam-accent);
+}
+
+.acam-hud-coords {
+  position: absolute;
+  left: 10px;
+  bottom: 12px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 11px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #475569;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--acam-border);
+  border-radius: 6px;
+  box-shadow: var(--acam-shadow-sm);
+  pointer-events: none;
+  max-width: calc(100% - 70px);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.acam-hud-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acam-hud-divider {
+  width: 1px;
+  height: 12px;
+  background: #cbd5e1;
+  flex-shrink: 0;
+}
+
+.acam-empty-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  pointer-events: none;
+}
+
+.acam-empty-card {
+  pointer-events: auto;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 440px;
+  width: 100%;
+  padding: 28px 34px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1.5px dashed #93c5fd;
+  border-radius: 12px;
+  color: #475569;
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+}
+
+.acam-empty-card:hover {
+  transform: translateY(-1px);
+  background: #f8fbff;
+  border-color: var(--acam-accent);
+  box-shadow: 0 12px 32px rgba(22, 119, 255, 0.14);
+}
+
+.acam-empty-icon-ring {
+  width: 56px;
+  height: 56px;
+  border-radius: 999px;
+  background: #eff6ff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.acam-empty-icon {
+  color: var(--acam-accent);
+}
+
+.acam-empty-card h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.acam-empty-card p {
+  margin: 0 0 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #64748b;
+}
+
+.acam-empty-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 20px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--acam-accent);
+  border-radius: 6px;
+  transition: background 0.15s;
+}
+
+.acam-empty-card:hover .acam-empty-upload-btn {
+  background: var(--acam-accent-hover);
+}
+
+.acam-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  background: rgba(22, 119, 255, 0.1);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.acam-drop-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 44px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 2px dashed var(--acam-accent);
+  border-radius: 10px;
+  color: var(--acam-accent);
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: var(--acam-shadow-lg);
+}
+
+/* ============================================================================
+   Right Process Parameters Panel (Container-Query Responsive for 1100px–2560px)
+   ============================================================================ */
+.acam-params-panel {
+  width: clamp(340px, 31vw, 480px);
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border-left: 1px solid var(--acam-border);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: acam-panel;
+}
+
+.acam-profile-bar {
+  padding: 10px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--acam-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.acam-profile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.acam-profile-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.acam-profile-mini-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.acam-sync-btn {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.acam-sync-btn:hover {
+  background: var(--acam-accent-soft);
+  border-color: var(--acam-accent);
+  color: var(--acam-accent);
+}
+
+.acam-profile-inline-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.acam-profile-select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-profile-select:focus {
+  outline: none;
+  border-color: var(--acam-accent);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.12);
+}
+
+.acam-pf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-pf-btn:hover {
+  border-color: var(--acam-accent);
+  color: var(--acam-accent);
+  background: var(--acam-accent-soft);
+}
+
+.acam-pf-btn.primary {
+  background: var(--acam-accent);
+  border-color: var(--acam-accent);
+  color: #ffffff;
+}
+
+.acam-pf-btn.primary:hover {
+  background: var(--acam-accent-hover);
+  border-color: var(--acam-accent-hover);
+  color: #ffffff;
+}
+
+.acam-pf-btn.starred {
+  background: #fffbeb;
+  border-color: #f59e0b;
+  color: #b45309;
+}
+
+.acam-pf-btn.danger {
+  flex: 0 0 30px;
+  padding: 0;
+  color: #dc2626;
+  border-color: #fecaca;
+}
+
+.acam-pf-btn.danger:hover {
+  background: #fef2f2;
+  border-color: #f87171;
+  color: #b91c1c;
+}
+
+.acam-save-as-box {
+  display: flex;
+  gap: 6px;
+}
+
+.acam-save-as-box input {
+  flex: 1;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 1px solid var(--acam-accent);
+  border-radius: 6px;
+}
+
+.acam-save-as-box .acam-pf-btn {
+  flex: 0 0 32px;
+  height: 30px;
+  padding: 0;
+}
+
+.acam-panel-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+.acam-param-card {
+  background: #ffffff;
+  border: 1px solid var(--acam-border);
+  border-radius: 8px;
+  padding: 10px 11px;
+}
+
+.acam-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.acam-card-head.clickable {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
+.acam-card-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acam-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.acam-icon-slate {
+  color: #64748b;
+}
+
+.acam-calc-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.acam-ops-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.acam-ops-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.acam-ops-title-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acam-ops-header h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.acam-count-badge {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  font-weight: 600;
+}
+
+.acam-ops-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acam-op-hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-op-hdr-btn.primary {
+  background: var(--acam-accent);
+  border-color: var(--acam-accent);
+  color: #ffffff;
+}
+
+.acam-op-hdr-btn.primary:hover {
+  background: var(--acam-accent-hover);
+}
+
+.acam-add-op-wrap {
+  position: relative;
+}
+
+.acam-add-op-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 5px);
+  z-index: 40;
+  width: min(310px, calc(100vw - 32px));
+  max-height: 360px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.acam-add-op-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #0f172a;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  text-align: left;
+  width: 100%;
+}
+
+.acam-add-op-item:hover {
+  background: #eff6ff;
+}
+
+.acam-menu-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.acam-menu-op-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acam-menu-op-meta {
+  font-size: 11px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.acam-menu-divider {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 3px 4px;
+}
+
+.acam-add-op-item.manage-item {
+  color: var(--acam-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.acam-op-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.acam-op-card {
+  background: #ffffff;
+  border: 1px solid var(--acam-border);
+  border-left-width: 3.5px;
+  border-radius: 8px;
+  overflow: hidden;
+  transition: opacity 0.15s, border-color 0.15s;
+}
+
+.acam-op-card.disabled {
+  opacity: 0.56;
+}
+
+.acam-op-card-head {
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.acam-op-card-head:hover {
+  background: #f8fafc;
+}
+
+.acam-op-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.acam-chev {
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.acam-step-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.acam-tool-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.acam-op-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acam-op-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acam-op-head-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.acam-op-mini-btn {
+  width: 24px;
+  height: 24px;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.acam-op-mini-btn:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: var(--acam-accent);
+}
+
+.acam-op-mini-btn.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  color: #dc2626;
+  border-color: #fecaca;
+}
+
+.acam-op-mini-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.acam-op-card-body {
+  padding: 10px 10px 11px;
+  border-top: 1px solid #f1f5f9;
+  background: #fafcff;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.acam-selector-box {
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-depth-cuts-card {
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.acam-dc-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.acam-depth-cuts-inner {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.acam-seg-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 2px;
+  background: #e2e8f0;
+  border-radius: 6px;
+  height: 30px;
+}
+
+.acam-seg-toggle button {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: all 0.14s;
+}
+
+.acam-seg-toggle button.active {
+  background: #ffffff;
+  color: var(--acam-accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.acam-op-flags-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.acam-op-flags-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.acam-flag-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  cursor: pointer;
+}
+
+.acam-flag-chk input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--acam-accent);
+}
+
+.acam-flag-chk.span-3 {
+  grid-column: 1 / -1;
+}
+
+.acam-rough-depth-rule-box {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 7px 8px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  transition: opacity 0.15s;
+}
+
+.acam-rough-depth-rule-box.disabled {
+  opacity: 0.5;
+  background: #f1f5f9;
+}
+
+.acam-rule-radio-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #334155;
+  cursor: pointer;
+}
+
+.acam-rule-radio-row input[type='radio'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--acam-accent);
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.acam-rule-num-input {
+  margin-left: auto;
+  width: 54px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  background: #ffffff;
+}
+
+.acam-rule-num-input:disabled {
+  background: #f1f5f9;
+  color: #94a3b8;
+}
+
+.acam-op-foot-btns {
+  display: flex;
+  gap: 5px;
+}
+
+.acam-toggle-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+@container acam-panel (min-width: 430px) {
+  .acam-toggle-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px 8px;
+  }
+}
+
+.acam-tg-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.acam-tg-label-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.acam-sub-tag {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.acam-row-label {
+  font-size: 12px;
+  color: #1e293b;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.acam-mini-seg {
+  display: inline-flex;
+  padding: 2px;
+  background: #e2e8f0;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.acam-mini-seg button {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.acam-mini-seg button.active {
+  background: #ffffff;
+  color: var(--acam-accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.acam-inline-num-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.acam-inline-num {
+  width: 52px;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--acam-mono);
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+}
+
+.acam-unit-label {
+  font-size: 11.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+/* Adaptive Form Grids inside right panel & tool modal */
+.acam-field-grid {
+  display: grid;
+  gap: 7px;
+}
+
+.acam-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.acam-cols-3 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@container acam-panel (min-width: 430px) {
+  .acam-cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.acam-cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.acam-cols-5 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@container acam-panel (min-width: 440px) {
+  .acam-cols-5 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+.acam-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.acam-field.span-2 {
+  grid-column: span 2;
+}
+
+.acam-field > span {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acam-field input,
+.acam-field select {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #0f172a;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-field input[type='number'] {
+  font-family: var(--acam-mono);
+}
+
+.acam-field input:focus,
+.acam-field select:focus {
+  outline: none;
+  border-color: var(--acam-accent);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.12);
+}
+
+.acam-dual-input {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.acam-tri-input {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
+}
+
+.acam-mt-8 {
+  margin-top: 8px;
+}
+
+.acam-mt-10 {
+  margin-top: 10px;
+}
+
+.acam-auto-note {
+  padding: 9px 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-left: 3.5px solid #f59e0b;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.acam-note-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #92400e;
+}
+
+.acam-note-ic {
+  color: #d97706;
+  flex-shrink: 0;
+}
+
+.acam-note-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.acam-note-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 5px;
+  line-height: 1.4;
+}
+
+.acam-note-pill.off {
+  background: #f1f5f9;
+  color: #64748b;
+  border: 1px solid #e2e8f0;
+}
+
+.acam-note-pill.warn {
+  background: #fff1f0;
+  color: #cf1322;
+  border: 1px solid #ffa39e;
+}
+
+.acam-note-pill.info {
+  background: #e6f4ff;
+  color: #1677ff;
+  border: 1px solid #91caff;
+}
+
+.acam-note-pill.ok {
+  background: #f6ffed;
+  color: #389e0d;
+  border: 1px solid #b7eb8f;
+}
+
+/* Switch (Ant-style compact toggle) */
+.acam-switch {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 18px;
+}
+
+.acam-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.acam-slider {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  background: #cbd5e1;
+  border-radius: 999px;
+  transition: 0.2s;
+}
+
+.acam-slider::before {
+  content: '';
+  position: absolute;
+  height: 14px;
+  width: 14px;
+  left: 2px;
+  bottom: 2px;
+  background: #ffffff;
+  border-radius: 50%;
+  transition: 0.2s;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.acam-switch input:checked + .acam-slider {
+  background: var(--acam-accent);
+}
+
+.acam-switch input:checked + .acam-slider::before {
+  transform: translateX(16px);
+}
+
+/* Sticky Panel Footer */
+.acam-panel-footer {
+  padding: 10px 12px;
+  background: #f8fafc;
+  border-top: 1px solid var(--acam-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.acam-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.acam-summary-row strong {
+  color: #1e293b;
+}
+
+.acam-footer-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 8px;
+}
+
+.acam-btn-secondary,
+.acam-btn-primary {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: all 0.15s;
+}
+
+.acam-btn-secondary {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+.acam-btn-secondary:hover:not(:disabled) {
+  border-color: var(--acam-accent);
+  color: var(--acam-accent);
+  background: var(--acam-accent-soft);
+}
+
+.acam-btn-primary {
+  background: var(--acam-accent);
+  color: #ffffff;
+}
+
+.acam-btn-primary:hover:not(:disabled) {
+  background: var(--acam-accent-hover);
+}
+
+.acam-btn-secondary:disabled,
+.acam-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+   G-Code Preview Modal (PrintFlow Light Header + Crisp Code Viewer)
+   ============================================================================ */
+.acam-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1050;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.acam-gcode-dialog {
+  width: min(880px, calc(100vw - 32px));
+  height: min(640px, calc(100vh - 32px));
+  background: #ffffff;
+  color: #0f172a;
+  border-radius: 10px;
+  box-shadow: 0 20px 54px rgba(15, 23, 42, 0.28);
+  border: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.acam-gcode-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.acam-gcode-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #1677ff;
+}
+
+.acam-gcode-title h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.acam-modal-close {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.acam-modal-close:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.acam-modal-close.dark {
+  color: #94a3b8;
+}
+
+.acam-modal-close.dark:hover {
+  background: #334155;
+  color: #ffffff;
+}
+
+.acam-gcode-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  flex-wrap: wrap;
+}
+
+.acam-gcode-tabs-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.acam-gcode-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: #475569;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.acam-gcode-tab-btn.active {
+  color: #1677ff;
+  background: #eff6ff;
+  border-color: #93c5fd;
+  font-weight: 600;
+}
+
+.acam-line-badge {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.acam-gcode-tab-btn.active .acam-line-badge {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.acam-tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acam-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-mini-btn:hover {
+  border-color: #1677ff;
+  color: #1677ff;
+  background: #eff6ff;
+}
+
+.acam-mini-btn.primary {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
+}
+
+.acam-mini-btn.primary:hover {
+  background: #4096ff;
+  border-color: #4096ff;
+  color: #ffffff;
+}
+
+.acam-code-container {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 0;
+  background: #0f172a;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.acam-code-row {
+  display: flex;
+  padding: 0 14px;
+}
+
+.acam-code-row:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.acam-line-no {
+  width: 46px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 12px;
+  color: #64748b;
+  user-select: none;
+}
+
+.acam-line-text {
+  white-space: pre;
+  color: #e2e8f0;
+}
+
+.acam-line-text.comment {
+  color: #64748b;
+  font-style: italic;
+}
+
+.acam-line-text.rapid {
+  color: #38bdf8;
+}
+
+.acam-line-text.arc {
+  color: #c084fc;
+  font-weight: 500;
+}
+
+.acam-line-text.tool {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.acam-line-text.header {
+  color: #4ade80;
+  font-weight: 600;
+}
+
+/* ============================================================================
+   Tool Library Modal (PrintFlow Clean Light Modal, Fits 1100×700 to 2560×1440)
+   ============================================================================ */
+.acam-tool-modal {
+  width: min(1060px, calc(100vw - 32px));
+  height: min(720px, calc(100vh - 32px));
+  background: #f8fafc;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.26);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #0f172a;
+}
+
+.acam-tool-modal-head {
+  padding: 12px 16px;
+  background: #ffffff;
+  color: #0f172a;
+  border-bottom: 1px solid #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.acam-tool-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.acam-head-icon-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1677ff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.acam-tool-modal-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.acam-tool-modal-head p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.acam-tool-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.acam-m-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.acam-m-btn:hover {
+  border-color: #1677ff;
+  color: #1677ff;
+  background: #eff6ff;
+}
+
+.acam-m-btn.primary {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.acam-m-btn.primary:hover {
+  background: #4096ff;
+  border-color: #4096ff;
+  color: #ffffff;
+}
+
+.acam-tool-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.acam-tool-list-pane {
+  width: clamp(245px, 28%, 310px);
+  flex-shrink: 0;
+  border-right: 1px solid #e2e8f0;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.acam-tool-table-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #64748b;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  flex-shrink: 0;
+}
+
+.acam-col-slot {
+  width: 54px;
+  flex-shrink: 0;
+}
+
+.acam-col-name {
+  flex: 1;
+}
+
+.acam-col-dia {
+  width: 48px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.acam-tool-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.acam-tool-row {
+  padding: 8px 9px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+
+.acam-tool-row:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+
+.acam-tool-row.active {
+  border-color: #1677ff;
+  background: #eff6ff;
+  box-shadow: 0 0 0 1px #1677ff;
+}
+
+.acam-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.acam-t-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.acam-t-badge.lg {
+  font-size: 12px;
+  padding: 3px 8px;
+}
+
+.acam-t-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acam-t-dia {
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  flex-shrink: 0;
+}
+
+.acam-row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+
+.acam-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.acam-mini-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.acam-mini-pill.accent {
+  background: #e6f4ff;
+  color: #1677ff;
+}
+
+.acam-mini-pill.warn {
+  background: #fff1f0;
+  color: #cf1322;
+}
+
+.acam-row-actions {
+  display: flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.acam-row-actions button {
+  width: 24px;
+  height: 24px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.acam-row-actions button:hover:not(:disabled) {
+  color: #1677ff;
+  border-color: #93c5fd;
+}
+
+.acam-row-actions button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.acam-tool-editor-pane {
+  flex: 1;
+  min-width: 0;
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  container-type: inline-size;
+  container-name: acam-tool-editor;
+}
+
+.acam-tool-editor-pane .acam-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.acam-tool-editor-pane .acam-cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@container acam-tool-editor (max-width: 620px) {
+  .acam-tool-editor-pane .acam-cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .acam-tool-editor-pane .acam-cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.acam-editor-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.acam-editor-banner h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.acam-banner-meta {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.acam-cfg-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.acam-cfg-card-title {
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1677ff;
+  padding-left: 8px;
+  border-left: 3px solid #1677ff;
+}
+
+.acam-color-strip {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.acam-color-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.acam-color-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.acam-swatch-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  padding: 0;
+  transition: transform 0.12s;
+}
+
+.acam-swatch-btn:hover {
+  transform: scale(1.12);
+}
+
+.acam-swatch-btn.active {
+  border-color: #0f172a;
+  box-shadow: 0 0 0 2px #ffffff inset;
+}
+
+.acam-sub-box {
+  padding: 9px 11px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.acam-sub-box.enabled {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+
+.acam-mcode-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container acam-tool-editor (max-width: 660px) {
+  .acam-mcode-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.acam-mcode-tile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.acam-mcode-tile input {
+  width: 16px;
+  height: 16px;
+  accent-color: #1677ff;
+  flex-shrink: 0;
+}
+
+.acam-mcode-tile strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.acam-mcode-tile span {
+  display: block;
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 1px;
+}
+
+.acam-mcode-tile.on {
+  background: #eff6ff;
+  border-color: #3b82f6;
+}
+
+.acam-mcode-tile.on strong {
+  color: #1d4ed8;
+}
+
+.acam-mcode-tile.warn-tile.on {
+  background: #fff1f0;
+  border-color: #ff4d4f;
+}
+
+.acam-mcode-tile.warn-tile.on strong {
+  color: #cf1322;
+}
+
+/* ============================================================================
+   CIMCO Backplot Simulator Modal (Responsive 1100×700 – 2560×1440)
+   ============================================================================ */
+.acam-cimco-shell {
+  width: min(1240px, calc(100vw - 24px));
+  height: min(760px, calc(100vh - 24px));
+  background: #0b1120;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.acam-cimco-header {
+  min-height: 46px;
+  flex-shrink: 0;
+  padding: 6px 12px;
+  background: #111827;
+  border-bottom: 1px solid #1f2937;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.acam-cimco-header-left,
+.acam-cimco-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acam-brand-ic {
+  color: #38bdf8;
+}
+
+.acam-cimco-header h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.acam-file-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #1e293b;
+  color: #93c5fd;
+  border: 1px solid #334155;
+}
+
+.acam-hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #e2e8f0;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 6px;
+}
+
+.acam-hdr-btn:hover:not(:disabled) {
+  background: #334155;
+}
+
+.acam-hdr-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.acam-hdr-btn.primary {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
+}
+
+.acam-hdr-btn.primary:hover {
+  background: #4096ff;
+}
+
+.acam-hdr-btn.overlay-btn {
+  background: #881337;
+  border-color: #be123c;
+  color: #ffe4e6;
+}
+
+.acam-hdr-btn.overlay-btn:hover:not(:disabled) {
+  background: #9f1239;
+}
+
+.acam-hdr-btn.danger {
+  color: #fca5a5;
+  border-color: #7f1d1d;
+}
+
+.acam-hdr-sep {
+  width: 1px;
+  height: 18px;
+  background: #334155;
+}
+
+.acam-cimco-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.acam-code-pane {
+  width: clamp(260px, 28%, 360px);
+  flex-shrink: 0;
+  background: #0f172a;
+  border-right: 1px solid #1e293b;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.acam-pane-subbar {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: #94a3b8;
+  background: #131c31;
+  border-bottom: 1px solid #1e293b;
+}
+
+.acam-code-scroll {
+  flex: 1;
+  overflow-y: auto;
+  position: relative;
+  font-size: 11.5px;
+}
+
+.acam-virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.acam-virtual-rows {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+}
+
+.acam-code-line {
+  height: 21px;
+  line-height: 21px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  cursor: pointer;
+  white-space: pre;
+}
+
+.acam-code-line:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.acam-code-line.active {
+  background: rgba(56, 189, 248, 0.22);
+  box-shadow: inset 3px 0 0 #38bdf8;
+}
+
+.acam-ln {
+  width: 42px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 8px;
+  color: #475569;
+  user-select: none;
+}
+
+.acam-lt {
+  color: #e2e8f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acam-lt.c {
+  color: #64748b;
+  font-style: italic;
+}
+
+.acam-lt.g0 {
+  color: #38bdf8;
+}
+
+.acam-lt.arc {
+  color: #c084fc;
+}
+
+.acam-lt.tm {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.acam-tools-footer {
+  padding: 7px 9px;
+  background: #111827;
+  border-top: 1px solid #1e293b;
+}
+
+.acam-tools-title {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-bottom: 5px;
+}
+
+.acam-tools-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.acam-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  color: #f8fafc;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 999px;
+}
+
+.acam-tool-chip.muted {
+  opacity: 0.4;
+}
+
+.acam-tool-chip .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+
+.acam-tool-len {
+  color: #94a3b8;
+}
+
+.acam-plot-pane {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  background: #090f1d;
+  overflow: hidden;
+  cursor: grab;
+}
+
+.acam-plot-pane:active {
+  cursor: grabbing;
+}
+
+.acam-plot-toolbar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acam-plot-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid #334155;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.acam-plot-toggle input {
+  accent-color: #38bdf8;
+}
+
+.acam-overlay-chip {
+  border-color: #be123c;
+  color: #fecdd3;
+}
+
+.acam-swatch-rapid {
+  width: 10px;
+  height: 2px;
+  background: #f59e0b;
+}
+
+.acam-swatch-overlay {
+  width: 10px;
+  height: 3px;
+  background: #f43f5e;
+}
+
+.acam-bbox-pill {
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+}
+
+.acam-plot-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid #334155;
+  border-radius: 7px;
+}
+
+.acam-z-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #cbd5e1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.acam-z-btn:hover {
+  background: #334155;
+  color: #ffffff;
+}
+
+.acam-cursor-hud {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  font-size: 11px;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.acam-empty-nc {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  padding: 20px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.acam-empty-nc h3 {
+  margin: 10px 0 4px;
+  color: #f8fafc;
+  font-size: 15px;
+}
+
+.acam-cimco-footer {
+  min-height: 48px;
+  flex-shrink: 0;
+  padding: 6px 12px;
+  background: #111827;
+  border-top: 1px solid #1f2937;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.acam-transport {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 260px;
+}
+
+.acam-tr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e2e8f0;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 6px;
+}
+
+.acam-tr-btn:hover {
+  background: #334155;
+}
+
+.acam-tr-btn.play-btn {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
+  min-width: 68px;
+  justify-content: center;
+}
+
+.acam-tr-btn.play-btn:hover {
+  background: #4096ff;
+}
+
+.acam-tr-slider {
+  flex: 1;
+  max-width: 300px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.acam-dro {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.acam-dro-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.acam-dro-mode {
+  color: #38bdf8;
+  font-weight: 600;
+}
+
+.acam-dro-coord strong {
+  color: #f8fafc;
+}
+
+.acam-nc-drop-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(22, 119, 255, 0.2);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.acam-nc-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 48px;
+  background: #0f172a;
+  border: 2px dashed #38bdf8;
+  border-radius: 12px;
+  color: #38bdf8;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* Result feedback modal path box */
+.acam-result-path {
+  margin: 10px 0 0;
+  padding: 9px 11px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #0f172a;
+  word-break: break-all;
+  user-select: all;
+}
+
+/* ============================================================================
+   Window Size Breakpoints (Optimized for default 1280×800 & min 1100×700)
+   ============================================================================ */
+@media (max-width: 1240px) {
+  .acam-brand-text span,
+  .acam-origin-label {
+    display: none;
+  }
+  .acam-topbar {
+    padding: 7px 12px;
+    gap: 6px 8px;
+  }
+  .acam-tool-btn {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .acam-segmented button {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-height: 760px) {
+  .acam-empty-card {
+    padding: 22px 26px;
+  }
+  .acam-empty-icon-ring {
+    width: 48px;
+    height: 48px;
+    margin-bottom: 10px;
+  }
+  .acam-empty-card h3 {
+    font-size: 15px;
+  }
+}

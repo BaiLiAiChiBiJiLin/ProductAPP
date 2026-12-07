@@ -1,3 +1,4 @@
+mod acrylic_cam_io;
 mod asset_storage;
 mod asset_preview_png;
 mod asset_previews;
@@ -1760,6 +1761,8 @@ pub fn run() {
             custom_products::list_custom_products,
             custom_products::save_custom_product,
             custom_products::import_custom_product_image,
+            acrylic_cam_io::save_acrylic_cam_file,
+            acrylic_cam_io::read_acrylic_cam_file,
             coreldraw::open_with_coreldraw
         ])
         .run(tauri::generate_context!())

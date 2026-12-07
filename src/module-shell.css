@@ -1,6 +1,6 @@
 .module-stage{position:relative;flex:1;min-height:0;overflow:hidden;background:#f1f5f9}
 .module-view{position:absolute;inset:0;display:flex;flex-direction:column;overflow:hidden;contain:layout paint;background:#f1f5f9}
-.module-view>.product-upload-page,.module-view>.arrange-page{flex:1;min-height:0}
+.module-view>.product-upload-page,.module-view>.arrange-page,.module-view>.acam-page{flex:1;min-height:0}
 .module-view.is-hidden{display:none;pointer-events:none}
 .module-view.is-active{z-index:2}
 .module-view.is-entering,.module-view.is-leaving{will-change:transform;animation-duration:.52s;animation-timing-function:cubic-bezier(.4,0,.2,1);animation-fill-mode:both;pointer-events:none}

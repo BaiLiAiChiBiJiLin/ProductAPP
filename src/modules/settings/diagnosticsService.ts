@@ -23,11 +23,11 @@ export async function exportDiagnosticBundle(): Promise<DiagnosticExportResult |
   await flushDiagnosticEvents().catch(() => { warnings.push('部分近期事件暂不可用，已导出其他诊断信息。') })
   const events = diagnosticEventStatus()
   if (events.pending || events.failed || events.dropped) warnings.push('部分近期事件未能完整记录，已导出其他诊断信息。')
-  let timeout: ReturnType<typeof setTimeout> | undefined
+  let timeout: number | undefined
   const mode = await Promise.race([
     storageMode().catch(() => undefined),
-    new Promise<undefined>(resolve => { timeout = setTimeout(resolve, 1_500) }),
-  ]).finally(() => { if (timeout !== undefined) clearTimeout(timeout) })
+    new Promise<undefined>(resolve => { timeout = window.setTimeout(resolve, 1_500) }),
+  ]).finally(() => { if (timeout !== undefined) window.clearTimeout(timeout) })
   if (!mode) warnings.push('存储模式暂不可用，已导出其他诊断信息。')
   const tasks = cloudSyncTasks().map(task => {
     const error = task.error ? classifyCloudSyncError(task.error) : undefined
