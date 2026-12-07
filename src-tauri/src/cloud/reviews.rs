@@ -1,7 +1,7 @@
 use super::{
     config::Environment,
     resources, review_snapshot::{self,Artwork},
-    store::{self, required, text, Record, Result},
+    store::{self, required, text, Record, Result, SessionUser},
 };
 use mysql::prelude::Queryable;
 use serde_json::{json, Value};
@@ -116,14 +116,15 @@ pub fn save(
     store::write(conn, "review", &id, None, expected + 1, &value, &summary)?;
     Ok(json!({"version":expected+1}))
 }
-pub fn load(conn: &mut impl Queryable, env: &Environment, user: &str, id: &str) -> Result<Value> {
+pub fn load(conn: &mut impl Queryable, env: &Environment, user: &SessionUser, id: &str) -> Result<Value> {
     let record = get(conn, id, false)?;
     let mut value = record.value;
     resources::hydrate(conn, env, &mut value, false)?;
     value["version"] = json!(record.version);
-    // Public editing must not grant write access to another user's private batch.
+    // Public editing must not grant write access to another user's private batch,
+    // except for verified super admins.
     let owned = store::read(conn, "batch", text(&value, "sourceBatchId"), false)?
-        .is_some_and(|b| b.owner.as_deref() == Some(user));
+        .is_some_and(|b| user.is_admin || b.owner.as_deref() == Some(&user.id));
     value["detachedFromBatch"] = json!(!owned);
     Ok(value)
 }

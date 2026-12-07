@@ -6,11 +6,11 @@ import type { BatchMetadata } from '../types'
 import { loadAssetSvg } from './assetSvgService'
 import { clearAssetPreviewCache } from './assetPreviewService'
 
-export type BatchRecord = { id: string; savedAt: string; assets: Asset[]; metadata?: BatchMetadata }
+export type BatchRecord = { id: string; savedAt: string; assets: Asset[]; metadata?: BatchMetadata; ownerName?: string }
 export type BatchLoadProgress = { completed: number; total: number }
-export type BatchSummary = { id: string; savedAt: string; customerName: string; assetCount: number }
-export type BatchListQuery = { page: number; pageSize: number; search?: string; dateFrom?: string; dateTo?: string }
-export type BatchListResult = { records: BatchSummary[]; total: number; page: number; pageSize: number }
+export type BatchSummary = { id: string; savedAt: string; customerName: string; assetCount: number; ownerName?: string }
+export type BatchListQuery = { page: number; pageSize: number; search?: string; dateFrom?: string; dateTo?: string; ownerName?: string }
+export type BatchListResult = { records: BatchSummary[]; total: number; page: number; pageSize: number; owners?: string[] }
 
 export function listHistoryBatches(query: BatchListQuery): Promise<BatchListResult> {
   if (!isTauri()) return Promise.resolve({ records: [], total: 0, page: 1, pageSize: query.pageSize })

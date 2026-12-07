@@ -11,9 +11,12 @@ export type SharedTransferProgress = { phase: string; completed: number; total: 
 
 export const currentSharedUser = () => localStorage.getItem('printflow-account-name')?.trim() || SOFTWARE_ACCOUNT_NAME
 const initializations = new Map<string, Promise<string>>()
-export async function initializeSharedUser(userName: string): Promise<string> {
+export async function initializeSharedUser(userName: string, adminPassphrase?: string): Promise<string> {
   if (!isTauri() || !userName.trim()) return Promise.resolve('')
-  if ((await storageMode()).shared) return invoke<string>('initialize_shared_user', { userName })
+  if ((await storageMode()).shared) {
+    const args = adminPassphrase ? { userName, adminPassphrase } : { userName }
+    return invoke<string>('initialize_shared_user', args)
+  }
   let request = initializations.get(userName)
   if (!request) {
     request = Promise.resolve(invoke<string>('initialize_shared_user', { userName })).catch(error => { initializations.delete(userName); throw error })

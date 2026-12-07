@@ -94,6 +94,13 @@ pub fn json_value(text: String) -> Result<Value> {
     serde_json::from_str(&text).map_err(|_| "云端记录格式错误".into())
 }
 
+#[derive(Clone, Debug)]
+pub struct SessionUser {
+    pub id: String,
+    pub name: String,
+    pub is_admin: bool,
+}
+
 #[derive(Clone)]
 pub struct Record {
     pub value: Value,
@@ -120,6 +127,12 @@ pub fn owned(record: &Record, user: &str) -> Result<()> {
         return Err("该历史批次已转移或不属于当前用户，请刷新列表".into());
     }
     Ok(())
+}
+pub fn owned_or_admin(record: &Record, user: &SessionUser) -> Result<()> {
+    if user.is_admin {
+        return Ok(());
+    }
+    owned(record, &user.id)
 }
 pub fn check_version(record: Option<&Record>, expected: u64) -> Result<()> {
     if record.map_or(0, |r| r.version) != expected {
@@ -185,7 +198,7 @@ pub fn remove(conn: &mut impl Queryable, kind: &str, id: &str) -> Result<()> {
     .map_err(error)
 }
 
-pub fn list(conn: &mut PooledConn, kind: &str, user: &str, args: &Value) -> Result<Value> {
+pub fn list(conn: &mut PooledConn, kind: &str, user: &SessionUser, args: &Value) -> Result<Value> {
     let q = &args["query"];
     let size = q["pageSize"].as_u64().unwrap_or(20).clamp(1, 100);
     let normalize = |key| -> Result<String> {
@@ -205,11 +218,84 @@ pub fn list(conn: &mut PooledConn, kind: &str, user: &str, args: &Value) -> Resu
     if !from.is_empty() && !to.is_empty() && from >= to {
         return Err("日期范围无效".into());
     }
-    let owner = if kind == "batch" { user } else { "" };
+    let owner = if kind == "batch" && !user.is_admin {
+        user.id.as_str()
+    } else {
+        ""
+    };
+    let owner_name_filter = if kind == "batch" && user.is_admin {
+        text(q, "ownerName").trim()
+    } else {
+        ""
+    };
     let search = text(q, "search").trim();
+    let mut tx = conn.start_transaction(TxOpts::default()).map_err(error)?;
+    if kind == "batch" {
+        let batch_condition = "r.kind='batch' AND (?='' OR r.owner_id=?) AND (?='' OR u.name=?) AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT(r.name,' ',COALESCE(u.name,''))))>0) AND (?='' OR r.saved_at>=?) AND (?='' OR r.saved_at<?)";
+        let batch_params = (
+            owner,
+            owner,
+            owner_name_filter,
+            owner_name_filter,
+            search,
+            search,
+            &from,
+            &from,
+            &to,
+            &to,
+        );
+        let total: u64 = tx
+            .exec_first(
+                format!("SELECT COUNT(*) FROM pf_records r LEFT JOIN `user` u ON u.id=r.owner_id WHERE {batch_condition}"),
+                batch_params.clone(),
+            )
+            .map_err(error)?
+            .unwrap_or(0);
+        let page = q["page"]
+            .as_u64()
+            .unwrap_or(1)
+            .clamp(1, total.saturating_sub(1) / size + 1);
+        let rows: Vec<(String, u64, Option<String>)> = tx
+            .exec(
+                format!(
+                    "SELECT CAST(r.summary AS CHAR),r.version,u.name FROM pf_records r LEFT JOIN `user` u ON u.id=r.owner_id WHERE {batch_condition} ORDER BY r.saved_at DESC,r.id DESC LIMIT {size} OFFSET {}",
+                    (page - 1) * size
+                ),
+                batch_params,
+            )
+            .map_err(error)?;
+        let records = rows
+            .into_iter()
+            .map(|(s, version, owner_name)| {
+                let mut v = json_value(s)?;
+                v["version"] = json!(version);
+                if user.is_admin {
+                    if let Some(name) = owner_name {
+                        v["ownerName"] = json!(name);
+                    }
+                }
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let owners: Option<Vec<String>> = if user.is_admin {
+            Some(
+                tx.query(
+                    "SELECT DISTINCT u.name FROM pf_records r JOIN `user` u ON u.id=r.owner_id WHERE r.kind='batch' ORDER BY u.name",
+                )
+                .map_err(error)?,
+            )
+        } else {
+            None
+        };
+        tx.commit().map_err(error)?;
+        let mut response = json!({"records":records,"total":total,"page":page,"pageSize":size});
+        if let Some(owners) = owners {
+            response["owners"] = json!(owners);
+        }
+        return Ok(response);
+    }
     let condition = "kind=? AND (?='' OR owner_id=?) AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT(name,' ',COALESCE(JSON_UNQUOTE(JSON_EXTRACT(summary,'$.output')),''))))>0) AND (?='' OR saved_at>=?) AND (?='' OR saved_at<?) AND (kind<>'job' OR status IN ('pending','imposing','completed'))";
     let parameters = (kind, owner, owner, search, search, &from, &from, &to, &to);
-    let mut tx = conn.start_transaction(TxOpts::default()).map_err(error)?;
     let total: u64 = tx
         .exec_first(
             format!("SELECT COUNT(*) FROM pf_records WHERE {condition}"),

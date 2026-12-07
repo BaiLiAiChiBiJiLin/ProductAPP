@@ -6,12 +6,12 @@ import Loading from '../../../components/Loading'
 import { listTransferUsers, previewBatchTransfer, type SharedTransferProgress, type TransferPreview } from '../services/sharedTransferService'
 
 type Props = {
-  open: boolean; userName: string; batchId: string | null; batchName: string; assetCount: number
+  open: boolean; userName: string; ownerName?: string; batchId: string | null; batchName: string; assetCount: number
   onCancel: () => void; onTransfer: (recipient: string) => Promise<void>
   saveBeforeTransfer?: boolean
 }
 
-export default function TransferBatchModal({ open, userName, batchId, batchName, assetCount, onCancel, onTransfer, saveBeforeTransfer = true }: Props) {
+export default function TransferBatchModal({ open, userName, ownerName, batchId, batchName, assetCount, onCancel, onTransfer, saveBeforeTransfer = true }: Props) {
   const [users, setUsers] = useState<string[]>([])
   const [recipient, setRecipient] = useState<string>()
   const [loading, setLoading] = useState(false)
@@ -31,11 +31,15 @@ export default function TransferBatchModal({ open, userName, batchId, batchName,
       throw failure
     }) : Promise.resolve(undefined)
     void Promise.all([listTransferUsers(userName), readPreview]).then(([names, details]) => {
-      if (!cancelled) { setUsers(names); setPreview(details) }
+      if (!cancelled) {
+        const filtered = ownerName ? names.filter(name => name !== ownerName) : names
+        setUsers(filtered)
+        setPreview(details)
+      }
     }).catch(failure => { if (!cancelled) setError(`读取共享用户或关联记录失败：${String(failure)}`) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [open, userName, batchId, revision])
+  }, [open, userName, ownerName, batchId, revision])
 
   useEffect(() => {
     if (!open || !isTauri()) return

@@ -1,18 +1,18 @@
 use super::{
     config::Environment,
     resources,
-    store::{self, error, required, Record, Result},
+    store::{self, error, required, Record, Result, SessionUser},
 };
 use mysql::prelude::Queryable;
 use serde_json::{json, Value};
 
-pub fn get(conn: &mut impl Queryable, id: &str, user: &str, lock: bool) -> Result<Record> {
+pub fn get(conn: &mut impl Queryable, id: &str, user: &SessionUser, lock: bool) -> Result<Record> {
     let record = store::read(conn, "batch", id, lock)?.ok_or("历史批次不存在")?;
-    store::owned(&record, user)?;
+    store::owned_or_admin(&record, user)?;
     Ok(record)
 }
 
-pub fn delete(conn: &mut impl Queryable, user: &str, id: &str, expected: u64) -> Result<Value> {
+pub fn delete(conn: &mut impl Queryable, user: &SessionUser, id: &str, expected: u64) -> Result<Value> {
     let batch = store::read(conn, "batch", id, true)?;
     validate_delete(batch.as_ref(), user, expected)?;
     if batch.is_some() {
@@ -21,7 +21,7 @@ pub fn delete(conn: &mut impl Queryable, user: &str, id: &str, expected: u64) ->
     Ok(Value::Null)
 }
 
-fn validate_delete(batch: Option<&Record>, user: &str, expected: u64) -> Result<()> {
+fn validate_delete(batch: Option<&Record>, user: &SessionUser, expected: u64) -> Result<()> {
     let Some(batch) = batch else {
         // A batch can be cancelled locally before its first cloud save. Treat
         // that exact version-zero delete as idempotent, while still rejecting
@@ -30,7 +30,7 @@ fn validate_delete(batch: Option<&Record>, user: &str, expected: u64) -> Result<
             .then_some(())
             .ok_or_else(|| "历史批次不存在".into());
     };
-    store::owned(batch, user)?;
+    store::owned_or_admin(batch, user)?;
     store::check_version(Some(batch), expected)
 }
 
@@ -38,10 +38,26 @@ fn validate_delete(batch: Option<&Record>, user: &str, expected: u64) -> Result<
 mod deletion_tests {
     use super::*;
 
+    fn regular(id: &str) -> SessionUser {
+        SessionUser {
+            id: id.into(),
+            name: id.into(),
+            is_admin: false,
+        }
+    }
+
+    fn admin(id: &str) -> SessionUser {
+        SessionUser {
+            id: id.into(),
+            name: id.into(),
+            is_admin: true,
+        }
+    }
+
     #[test]
     fn cancelling_an_unsaved_batch_is_idempotent() {
-        assert!(validate_delete(None, "alice", 0).is_ok());
-        assert!(validate_delete(None, "alice", 1).is_err());
+        assert!(validate_delete(None, &regular("alice"), 0).is_ok());
+        assert!(validate_delete(None, &regular("alice"), 1).is_err());
     }
 
     #[test]
@@ -52,24 +68,26 @@ mod deletion_tests {
             version: 2,
             owner: Some("alice".into()),
         };
-        assert!(validate_delete(Some(&batch), "alice", 2).is_ok());
-        assert!(validate_delete(Some(&batch), "bob", 2).is_err());
-        assert!(validate_delete(Some(&batch), "alice", 0).is_err());
-        assert!(validate_delete(Some(&batch), "alice", 1).is_err());
+        assert!(validate_delete(Some(&batch), &regular("alice"), 2).is_ok());
+        assert!(validate_delete(Some(&batch), &regular("bob"), 2).is_err());
+        assert!(validate_delete(Some(&batch), &admin("root"), 2).is_ok());
+        assert!(validate_delete(Some(&batch), &admin("root"), 1).is_err());
+        assert!(validate_delete(Some(&batch), &regular("alice"), 0).is_err());
+        assert!(validate_delete(Some(&batch), &regular("alice"), 1).is_err());
     }
 }
 
 pub fn save(
     conn: &mut impl Queryable,
     env: &Environment,
-    user: &str,
+    user: &SessionUser,
     args: &Value,
     expected: u64,
 ) -> Result<Value> {
     let id = required(args, "id")?;
     let old = store::read(conn, "batch", id, true)?;
     if let Some(old) = &old {
-        store::owned(old, user)?;
+        store::owned_or_admin(old, user)?;
     }
     store::check_version(old.as_ref(), expected)?;
     let mut assets: Vec<crate::assets::Asset> =
@@ -115,7 +133,12 @@ pub fn save(
     let mut value = json!({"id":id,"savedAt":store::now(),"assets":assets,"metadata":args["metadata"],"directory":folder});
     resources::externalize(conn, env, &format!("{folder}/attachments"), &mut value)?;
     let summary = json!({"id":id,"savedAt":value["savedAt"],"customerName":value["metadata"]["customerName"].as_str().filter(|v|!v.trim().is_empty()).unwrap_or(&first),"assetCount":assets.len()});
-    store::write(conn, "batch", id, Some(user), version, &value, &summary)?;
+    // Preserve the original batch owner when a super admin edits someone else's batch.
+    let target_owner = old
+        .as_ref()
+        .and_then(|r| r.owner.as_deref())
+        .unwrap_or(&user.id);
+    store::write(conn, "batch", id, Some(target_owner), version, &value, &summary)?;
     Ok(
         json!({"assets":value["assets"],"metadata":value["metadata"],"batchId":id,"duplicate":false,"version":version}),
     )
@@ -308,17 +331,32 @@ mod artwork_recovery_tests {
     }
 }
 
-pub fn load(conn: &mut impl Queryable, env: &Environment, user: &str, id: &str) -> Result<Value> {
+pub fn load(
+    conn: &mut impl Queryable,
+    env: &Environment,
+    user: &SessionUser,
+    id: &str,
+) -> Result<Value> {
     let record = get(conn, id, user, false)?;
     let mut value = record.value;
     resources::hydrate_manifest(conn, env, &mut value)?;
     value["version"] = json!(record.version);
+    if user.is_admin {
+        if let Some(owner_id) = record.owner.as_deref() {
+            let owner_name: Option<String> = conn
+                .exec_first("SELECT name FROM `user` WHERE id=?", (owner_id,))
+                .map_err(error)?;
+            if let Some(name) = owner_name {
+                value["ownerName"] = json!(name);
+            }
+        }
+    }
     Ok(value)
 }
 pub fn artwork(
     conn: &mut impl Queryable,
     env: &Environment,
-    user: &str,
+    user: &SessionUser,
     args: &Value,
 ) -> Result<Value> {
     let record = get(conn, required(args, "batchId")?, user, false)?;
@@ -337,7 +375,7 @@ pub fn artwork(
 pub fn thumbnails(
     conn: &mut impl Queryable,
     env: &Environment,
-    user: &str,
+    user: &SessionUser,
     id: &str,
 ) -> Result<Value> {
     let record = get(conn, id, user, false)?;
@@ -360,7 +398,7 @@ pub fn thumbnails(
 }
 pub fn transfer(
     conn: &mut impl Queryable,
-    user: &str,
+    user: &SessionUser,
     args: &Value,
     expected: u64,
     request: &str,
@@ -376,8 +414,13 @@ pub fn transfer(
         )
         .map_err(error)?
         .ok_or("接收用户不存在或已停用")?;
-    if target == user {
-        return Err("不能转移给自己".into());
+    let current_owner = record.owner.as_deref().unwrap_or(&user.id);
+    if target == current_owner {
+        return Err(if user.is_admin && current_owner != user.id {
+            "该批次已属于目标用户".into()
+        } else {
+            "不能转移给自己".into()
+        });
     }
     conn.exec_drop(
         "UPDATE pf_records SET owner_id=?,version=version+1 WHERE kind='batch' AND record_key=?",
@@ -387,7 +430,7 @@ pub fn transfer(
     let batch_number = store::record_id(conn, "batch", id)?;
     conn.exec_drop(
         "INSERT INTO pf_transfers(request_id,batch_id,batch_key,from_user,to_user) SELECT id,?,?,?,? FROM pf_requests WHERE request_key=?",
-        (batch_number, id, user, &target, request),
+        (batch_number, id, current_owner, &target, request),
     )
     .map_err(error)?;
     Ok(

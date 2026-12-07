@@ -326,15 +326,19 @@ fn execute_cloud(
 }
 
 async fn execute(app: tauri::AppHandle, operation: Operation) -> Result<Snapshot> {
-    let can_manage = tauri::is_dev();
-    check_access(&operation, can_manage)?;
     tauri::async_runtime::spawn_blocking(move || match crate::cloud::config::load()? {
-        Some(environment) => execute_cloud(
-            &mut crate::cloud::store::connect(&environment)?,
-            operation,
-            can_manage,
-        ),
-        None => execute_local(&mut crate::database(&app)?, operation, can_manage),
+        Some(environment) => {
+            let mut conn = crate::cloud::store::connect(&environment)?;
+            let can_manage = tauri::is_dev()
+                || crate::cloud::is_current_user_admin(&app, &environment, &mut conn);
+            check_access(&operation, can_manage)?;
+            execute_cloud(&mut conn, operation, can_manage)
+        }
+        None => {
+            let can_manage = tauri::is_dev();
+            check_access(&operation, can_manage)?;
+            execute_local(&mut crate::database(&app)?, operation, can_manage)
+        }
     })
     .await
     .map_err(|e| error(format!("读取任务失败：{e}")))?

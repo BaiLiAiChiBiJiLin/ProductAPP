@@ -12,7 +12,7 @@ export function storageMode(): Promise<StorageMode> {
 }
 const sharedCommands = new Set([
   'save_batch', 'load_batch', 'list_batches', 'delete_batch', 'delete_asset', 'load_batch_asset_svg', 'load_batch_thumbnails', 'load_batch_asset_preview',
-  'initialize_shared_user', 'list_shared_transfer_users', 'shared_transfer_directory', 'preview_shared_batch_transfer', 'send_shared_batch', 'refresh_shared_transfers',
+  'initialize_shared_user', 'logout_shared_user', 'get_cloud_user_profile', 'list_shared_transfer_users', 'shared_transfer_directory', 'preview_shared_batch_transfer', 'send_shared_batch', 'refresh_shared_transfers',
   'save_schematic_review', 'load_schematic_review', 'list_schematic_reviews', 'load_schematic_review_resource', 'delete_schematic_review', 'update_schematic_review_payment_status',
   'submit_schematic_review_to_imposition', 'list_pending_impositions', 'load_imposition_job', 'return_imposition_to_review', 'update_imposition_image_quantity', 'update_imposition_image_quantities',
   'load_storage_settings', 'save_storage_settings', 'load_cloud_pools', 'save_cloud_pools',
@@ -193,11 +193,22 @@ export async function invoke<T>(command: string, args: Args = {}): Promise<T> {
   if (!sharedCommands.has(command)) return nativeInvoke<T>(command, args)
   const mode = await storageMode()
   if (!mode.shared) return nativeInvoke<T>(command, args)
-  const name = command === 'initialize_shared_user' ? String(args.userName ?? '') : localStorage.getItem('printflow-account-name')?.trim() ?? ''
+  if (command === 'logout_shared_user') {
+    resetCloudSession()
+    return nativeInvoke<T>('cloud_operation', { command, args })
+  }
+  const name = command === 'initialize_shared_user'
+    ? String(args.userName ?? '')
+    : command === 'get_cloud_user_profile' && typeof args.userName === 'string' && args.userName.trim()
+      ? args.userName.trim()
+      : localStorage.getItem('printflow-account-name')?.trim() || (command === 'get_cloud_user_profile' ? registeredName : '')
   if (!name) throw new Error('请先设置用户名')
-  if (!userRequest || registeredName !== name) {
+  const adminPassphrase = command === 'initialize_shared_user' && typeof args.adminPassphrase === 'string' && args.adminPassphrase
+    ? args.adminPassphrase : undefined
+  if (!userRequest || registeredName !== name || adminPassphrase !== undefined) {
     registeredName = name
-    userRequest = nativeInvoke('cloud_operation', { command: 'initialize_shared_user', args: { userName: name } })
+    const initArgs = adminPassphrase !== undefined ? { userName: name, adminPassphrase } : { userName: name }
+    userRequest = nativeInvoke('cloud_operation', { command: 'initialize_shared_user', args: initArgs })
       .catch(error => { userRequest = undefined; throw error })
   }
   const initialized = await userRequest

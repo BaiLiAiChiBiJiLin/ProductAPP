@@ -20,6 +20,30 @@ test('shared failures never fall back to local business commands', async () => {
   await expect(invoke('list_batches', { query: {} })).rejects.toThrow('offline')
   expect(api.invoke.mock.calls.map(call => call[0])).toEqual(['storage_mode', 'cloud_operation', 'cloud_operation'])
 })
+test('initialize_shared_user forwards adminPassphrase and logout_shared_user clears cached session', async () => {
+  api.invoke.mockImplementation(async (command, args) => {
+    if (command === 'storage_mode') return { shared: true }
+    if (command === 'cloud_operation' && args.command === 'initialize_shared_user') return 'shared-root'
+    if (command === 'cloud_operation' && args.command === 'logout_shared_user') return { loggedOut: true }
+    if (command === 'cloud_operation' && args.command === 'get_cloud_user_profile') return { id: '1', name: '老板', isAdmin: true }
+    throw new Error(`unexpected: ${command}`)
+  })
+  const { invoke } = await import('../src/services/backend')
+  await invoke('initialize_shared_user', { userName: '老板', adminPassphrase: 'Secret#2026' })
+  expect(api.invoke).toHaveBeenCalledWith('cloud_operation', {
+    command: 'initialize_shared_user',
+    args: { userName: '老板', adminPassphrase: 'Secret#2026' },
+  })
+  // Even while localStorage still holds the previous normal user name ('Alice'),
+  // querying get_cloud_user_profile right after admin login must not re-register 'Alice'.
+  await expect(invoke('get_cloud_user_profile', { userName: '老板' })).resolves.toEqual({ id: '1', name: '老板', isAdmin: true })
+  expect(api.invoke).not.toHaveBeenCalledWith('cloud_operation', {
+    command: 'initialize_shared_user',
+    args: { userName: 'Alice' },
+  })
+  await expect(invoke('logout_shared_user')).resolves.toEqual({ loggedOut: true })
+  expect(api.invoke).toHaveBeenLastCalledWith('cloud_operation', { command: 'logout_shared_user', args: {} })
+})
 test('invalid mode cannot silently select local storage', async () => {
   api.invoke.mockResolvedValue(undefined)
   const { invoke } = await import('../src/services/backend')

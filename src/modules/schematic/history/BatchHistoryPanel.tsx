@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Alert, Button, ConfigProvider, DatePicker, Dropdown, Input, Pagination, message } from 'antd'
+import { Alert, Button, ConfigProvider, DatePicker, Dropdown, Input, Pagination, Select, Tag, message } from 'antd'
 import zhCN from 'antd/es/locale/zh_CN'
 import 'dayjs/locale/zh-cn'
 import { Trash2, RefreshCw, Send } from 'lucide-react'
@@ -14,10 +14,10 @@ import './batch-history.css'
 import { currentSharedUser, refreshSharedTransfers, sendBatchTransfer, type SharedTransferProgress } from '../services/sharedTransferService'
 import TransferBatchModal from '../components/TransferBatchModal'
 
-type Props = { active: boolean; openingId: string | null; progress: BatchLoadProgress; onOpen: (record: BatchSummary) => void; userName?: string; onSharedRecordsChanged?: () => void; onTransferringChange?: (busy: boolean) => void }
+type Props = { active: boolean; openingId: string | null; progress: BatchLoadProgress; onOpen: (record: BatchSummary) => void; userName?: string; isAdmin?: boolean; onSharedRecordsChanged?: () => void; onTransferringChange?: (busy: boolean) => void }
 const emptyResult: BatchListResult = { records: [], total: 0, page: 1, pageSize: 12 }
 
-export default function BatchHistoryPanel({ active, openingId, progress, onOpen, userName = currentSharedUser(), onSharedRecordsChanged, onTransferringChange }: Props) {
+export default function BatchHistoryPanel({ active, openingId, progress, onOpen, userName = currentSharedUser(), isAdmin = false, onSharedRecordsChanged, onTransferringChange }: Props) {
   const [notice, noticeContext] = message.useMessage({ top: 72, duration: 3, maxCount: 1 })
   const [result, setResult] = useState(emptyResult)
   const [loading, setLoading] = useState(true)
@@ -49,7 +49,7 @@ export default function BatchHistoryPanel({ active, openingId, progress, onOpen,
     }).catch(failure => { if (!cancelled) setError(`历史记录读取失败：${String(failure)}`) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [active, query, revision, userName])
+  }, [active, query, revision, userName, isAdmin])
 
   useEffect(() => {
     if (!active || !isTauri()) return
@@ -100,7 +100,8 @@ export default function BatchHistoryPanel({ active, openingId, progress, onOpen,
       setRevision(value => value + 1); onSharedRecordsChanged?.()
     }
   }
-  const filtering = Boolean(query.search || query.dateFrom || query.dateTo)
+  const filtering = Boolean(query.search || query.dateFrom || query.dateTo || query.ownerName)
+  const ownerOptions = (result.owners ?? []).map(name => ({ value: name, label: name }))
 
   if (openingId) return <div className="batch-history" hidden={!active}>
     <div className="history-loading"><Loading size="large" text={progress.total ? `正在读取批次信息（${progress.total} 张图片）…` : '正在读取批次信息…'}/></div>
@@ -117,6 +118,7 @@ export default function BatchHistoryPanel({ active, openingId, progress, onOpen,
           event.preventDefault(); filters.searchNow()
         }}/>
       <DatePicker aria-label="保存日期" placeholder="保存日期" value={filters.savedDate} onChange={filters.changeDate} disabled={disabled}/>
+      {isAdmin && <Select className="batch-history-owner-filter" aria-label="按所属用户筛选" placeholder="全部用户" allowClear showSearch value={filters.ownerName} options={ownerOptions} onChange={value => filters.changeOwner(value)} disabled={disabled}/>}
       <Button onClick={filters.clear} disabled={disabled}>重置</Button>
       <Button icon={<RefreshCw size={14}/>} loading={syncing} disabled={disabled || !userName} onClick={() => void refresh()}>刷新</Button>
     </div>
@@ -132,6 +134,7 @@ export default function BatchHistoryPanel({ active, openingId, progress, onOpen,
           <button className="batch-history-open" type="button" aria-label={`打开批次 ${record.customerName}`} disabled={disabled} onClick={() => onOpen(record)}>
             <BatchHistoryPreview batchId={record.id} savedAt={record.savedAt} assetCount={record.assetCount} active={active}/>
             <strong>{record.customerName}</strong>
+            {record.ownerName && <Tag className="batch-owner-tag" color="gold">归属：{record.ownerName}</Tag>}
             <span>{new Date(record.savedAt).toLocaleString()}</span>
             <em>共 {record.assetCount} 张</em>
           </button>
@@ -143,6 +146,6 @@ export default function BatchHistoryPanel({ active, openingId, progress, onOpen,
     </div>
     <div className="batch-history-pagination"><Pagination current={result.page} pageSize={result.pageSize} total={result.total} showSizeChanger pageSizeOptions={[12, 24, 48]} showTotal={total => `共 ${total} 个批次`} disabled={disabled || loading}
       onChange={(page, pageSize) => setQuery(current => ({ ...current, page: pageSize === current.pageSize ? page : 1, pageSize }))}/></div>
-    {transferRecord && <TransferBatchModal open userName={userName} batchId={transferRecord.id} batchName={transferRecord.customerName} assetCount={transferRecord.assetCount} saveBeforeTransfer={false} onCancel={() => { if (!transferLock.current) setTransferRecord(null) }} onTransfer={transfer}/>}
+    {transferRecord && <TransferBatchModal open userName={userName} ownerName={transferRecord.ownerName} batchId={transferRecord.id} batchName={transferRecord.customerName} assetCount={transferRecord.assetCount} saveBeforeTransfer={false} onCancel={() => { if (!transferLock.current) setTransferRecord(null) }} onTransfer={transfer}/>}
   </div></ConfigProvider>
 }

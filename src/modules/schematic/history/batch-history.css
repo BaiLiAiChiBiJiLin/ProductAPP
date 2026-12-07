@@ -3,6 +3,8 @@
 .batch-history-filters{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:0}
 .batch-history-filters>.ant-input-affix-wrapper{flex:1 1 180px;min-width:140px;max-width:300px}
 .batch-history-filters>.ant-picker{flex:1 1 160px;min-width:150px;max-width:190px}
+.batch-history-owner-filter{flex:0 1 150px;min-width:120px}
+.batch-owner-tag{align-self:flex-start;margin-inline-end:0;font-size:11px;line-height:18px;padding-inline:6px}
 .batch-history-results{flex:1;min-height:0;overflow:auto;padding:3px 3px 8px}
 .batch-history-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(185px,1fr));gap:12px;align-items:start}
 .batch-history .recent-batch-card{padding:0;min-width:0;overflow:hidden}

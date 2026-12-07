@@ -91,7 +91,7 @@ pub fn delete_local(env: &Environment, db: &Connection, args: &Value) -> Result<
 pub fn migrate_and_cleanup(
     conn: &mut PooledConn,
     env: &Environment,
-    user: &str,
+    user: &store::SessionUser,
     db: &Connection,
     args: &Value,
 ) -> Result<Value> {
@@ -154,7 +154,7 @@ fn replace(value: &mut Value, map: &HashMap<String, String>) {
 pub fn run(
     conn: &mut PooledConn,
     env: &Environment,
-    user: &str,
+    user: &store::SessionUser,
     db: &Connection,
     args: &Value,
 ) -> Result<Value> {
@@ -255,7 +255,7 @@ pub fn run(
                             &mut tx,
                             "batch",
                             &cloud_id,
-                            Some(user),
+                            Some(&user.id),
                             1,
                             &saved.value,
                             &saved.summary,
@@ -322,7 +322,7 @@ pub fn run(
     // Import this user's local pools only once; merge without overwriting public pools.
     if errors.is_empty() && args["pools"].is_array() {
         let mut tx = conn.start_transaction(TxOpts::default()).map_err(error)?;
-        let done:Option<String>=tx.exec_first("SELECT cloud_key FROM pf_migrations WHERE installation_key=? AND kind='pools' AND local_key=?",(&installation,user)).map_err(error)?;
+        let done:Option<String>=tx.exec_first("SELECT cloud_key FROM pf_migrations WHERE installation_key=? AND kind='pools' AND local_key=?",(&installation,&user.id)).map_err(error)?;
         if done.is_none() {
             let old = store::read(&mut tx, "pools", "shared", true)?;
             let mut pools = old
@@ -357,7 +357,7 @@ pub fn run(
                 &json!({"savedAt":store::now()}),
             )?;
             let number = store::record_id(&mut tx, "pools", "shared")?;
-            tx.exec_drop("INSERT INTO pf_migrations(installation_key,kind,local_key,cloud_id,cloud_key) VALUES(?,'pools',?,?,'shared')",(&installation,user,number)).map_err(error)?;
+            tx.exec_drop("INSERT INTO pf_migrations(installation_key,kind,local_key,cloud_id,cloud_key) VALUES(?,'pools',?,?,'shared')",(&installation,&user.id,number)).map_err(error)?;
         }
         tx.commit().map_err(error)?;
     }

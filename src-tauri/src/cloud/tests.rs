@@ -12,6 +12,18 @@ fn stale_revisions_and_invalid_pool_membership_are_rejected() {
     };
     assert!(store::check_version(Some(&r), 3).is_err());
     assert!(store::owned(&r, "bob").is_err());
+    let bob = store::SessionUser {
+        id: "bob".into(),
+        name: "Bob".into(),
+        is_admin: false,
+    };
+    let root = store::SessionUser {
+        id: "root".into(),
+        name: "Admin".into(),
+        is_admin: true,
+    };
+    assert!(store::owned_or_admin(&r, &bob).is_err());
+    assert!(store::owned_or_admin(&r, &root).is_ok());
     assert!(store::check_version(None, 1).is_err());
     assert!(validate_pools(&json!([{"id":"a","name":"A","imageKeys":["one"]},{"id":"b","name":"B","imageKeys":["one"]}])).is_err());
 }
@@ -19,7 +31,7 @@ fn stale_revisions_and_invalid_pool_membership_are_rejected() {
 fn request(
     conn: &mut mysql::PooledConn,
     env: &config::Environment,
-    user: &str,
+    user: &store::SessionUser,
     command: &str,
     args: Value,
     version: u64,
@@ -101,11 +113,27 @@ fn two_users_shared_business_roundtrip() {
             .unwrap();
         assert!(!cipher.unwrap().1.is_empty());
     }
-    let alice = "1";
-    let bob = "2";
+    let alice_user = store::SessionUser {
+        id: "1".into(),
+        name: "Alice".into(),
+        is_admin: false,
+    };
+    let bob_user = store::SessionUser {
+        id: "2".into(),
+        name: "Bob".into(),
+        is_admin: false,
+    };
+    let root_user = store::SessionUser {
+        id: "3".into(),
+        name: "Admin".into(),
+        is_admin: true,
+    };
+    let alice = &alice_user;
+    let bob = &bob_user;
+    let root_admin = &root_user;
     conn.exec_drop(
-        "INSERT INTO `user`(id,name) VALUES(?, 'Alice'),(?, 'Bob')",
-        (alice, bob),
+        "INSERT INTO `user`(id,name,is_admin) VALUES(?, 'Alice', FALSE),(?, 'Bob', FALSE),(?, 'Admin', TRUE)",
+        (&alice.id, &bob.id, &root_admin.id),
     )
     .unwrap();
     let svg="<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40mm\" height=\"60mm\" viewBox=\"0 0 40 60\"><rect width=\"40\" height=\"60\" fill=\"red\"/></svg>";
@@ -173,6 +201,20 @@ fn two_users_shared_business_roundtrip() {
         )
         .unwrap()["total"],
         0
+    );
+    // Super admin sees Alice's batch with ownerName and can inspect it without taking ownership.
+    let admin_list = store::list(
+        &mut conn,
+        "batch",
+        root_admin,
+        &json!({"query":{"page":1,"pageSize":12}}),
+    )
+    .unwrap();
+    assert_eq!(admin_list["total"], 1);
+    assert_eq!(admin_list["records"][0]["ownerName"], "Alice");
+    assert_eq!(
+        batches::load(&mut conn, &env, root_admin, "batch-1").unwrap()["ownerName"],
+        "Alice"
     );
     let output = root.path().join("导出.svg");
     std::fs::write(&output, svg).unwrap();

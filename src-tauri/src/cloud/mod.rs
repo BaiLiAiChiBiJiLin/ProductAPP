@@ -1,5 +1,6 @@
 //! Shared business storage. SQLite remains local-only; cloud snapshots use
 //! MySQL transactions and immutable SMB resources, never a shared SQLite file.
+mod admin_auth;
 mod batches;
 pub mod config;
 mod local_cleanup;
@@ -134,6 +135,14 @@ pub async fn cloud_resource(
     .map_err(|_| "资源读取任务异常结束")?
 }
 
+pub(crate) fn is_current_user_admin(
+    app: &tauri::AppHandle,
+    env: &config::Environment,
+    conn: &mut impl Queryable,
+) -> bool {
+    current_user(app, env, conn).is_ok_and(|user| user.is_admin)
+}
+
 fn identity_path(app: &tauri::AppHandle, env: &config::Environment) -> Result<PathBuf> {
     let root = app
         .path()
@@ -149,41 +158,109 @@ fn current_user(
     app: &tauri::AppHandle,
     env: &config::Environment,
     conn: &mut impl Queryable,
-) -> Result<String> {
+) -> Result<store::SessionUser> {
     let value: Value = serde_json::from_slice(
         &fs::read(identity_path(app, env)?).map_err(|_| "请先设置用户名并连接云数据库")?,
     )
     .map_err(|_| "用户配置无效，请重新设置用户名")?;
     let id = required(&value, "id")?;
-    conn.exec_first(
-        "SELECT CAST(id AS CHAR) FROM `user` WHERE id=? AND active=TRUE",
-        (id,),
-    )
-    .map_err(error)?
-    .ok_or("当前用户不存在或已停用，请重新设置用户名".into())
+    let admin_token = value["adminToken"].as_str();
+    let row: Option<(String, String, bool, Option<String>)> = conn
+        .exec_first(
+            "SELECT CAST(id AS CHAR),name,is_admin,admin_passphrase_hash FROM `user` WHERE id=? AND active=TRUE",
+            (id,),
+        )
+        .map_err(error)?;
+    let (id, name, is_admin, hash) =
+        row.ok_or_else(|| "当前用户不存在或已停用，请重新设置用户名".to_owned())?;
+    if is_admin {
+        let valid = match (admin_token, hash.as_deref()) {
+            (Some(token), Some(stored)) => admin_auth::verify_session_token(token, stored),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "{}管理员身份已失效或口令已更新，请重新输入管理员口令",
+                admin_auth::PASSPHRASE_REQUIRED_PREFIX
+            ));
+        }
+    }
+    Ok(store::SessionUser { id, name, is_admin })
+}
+fn logout(app: &tauri::AppHandle, env: &config::Environment) -> Result<Value> {
+    let path = identity_path(app, env)?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|_| "无法清除本机用户绑定")?;
+    }
+    Ok(json!({"loggedOut": true}))
 }
 fn register(
     app: &tauri::AppHandle,
     env: &config::Environment,
     conn: &mut impl Queryable,
     name: &str,
+    admin_passphrase: Option<&str>,
 ) -> Result<Value> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 30 || name.chars().any(char::is_control) {
         return Err("请填写 1 至 30 个字符的用户名".into());
     }
     let path = identity_path(app, env)?;
-    let previous = fs::read(&path)
+    let saved_identity = fs::read(&path)
         .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let previous = saved_identity
+        .as_ref()
         .and_then(|v| v["id"].as_str().map(str::to_owned));
-    let existing: Option<String> = conn
+    let previous_token = saved_identity
+        .as_ref()
+        .and_then(|v| v["adminToken"].as_str().map(str::to_owned));
+    let existing: Option<(String, bool, Option<String>)> = conn
         .exec_first(
-            "SELECT CAST(id AS CHAR) FROM `user` WHERE name=? AND active=TRUE",
+            "SELECT CAST(id AS CHAR),is_admin,admin_passphrase_hash FROM `user` WHERE name=? AND active=TRUE",
             (name,),
         )
         .map_err(error)?;
-    let id = match (previous, existing) {
+
+    // Target is a super-admin account: require passphrase or a valid cached token.
+    if let Some((existing_id, true, stored_hash)) = existing {
+        let Some(stored_hash) = stored_hash.filter(|h| admin_auth::is_valid_hash_format(h)) else {
+            return Err("管理员账号尚未配置口令，请先在数据库设置口令哈希".into());
+        };
+        let token = if let Some(passphrase) = admin_passphrase.filter(|p| !p.is_empty()) {
+            admin_auth::verify_passphrase(passphrase, &stored_hash)?
+        } else if previous.as_deref() == Some(existing_id.as_str())
+            && previous_token
+                .as_deref()
+                .is_some_and(|token| admin_auth::verify_session_token(token, &stored_hash))
+        {
+            previous_token.unwrap()
+        } else {
+            return Err(format!(
+                "{}该账号为超级管理员，请输入管理员口令",
+                admin_auth::PASSPHRASE_REQUIRED_PREFIX
+            ));
+        };
+        let value = json!({"id":existing_id,"name":name,"adminToken":token});
+        fs::write(path, value.to_string()).map_err(|_| "无法保存本机用户绑定")?;
+        return Ok(json!(env.storage_root.to_string_lossy()));
+    }
+
+    // Never allow renaming a bound super-admin account into a regular user name.
+    if let Some(prev_id) = previous.as_deref() {
+        let prev_is_admin: Option<bool> = conn
+            .exec_first(
+                "SELECT is_admin FROM `user` WHERE id=? AND active=TRUE",
+                (prev_id,),
+            )
+            .map_err(error)?;
+        if prev_is_admin == Some(true) {
+            return Err("当前已登录超级管理员账号，如需切换为普通用户请先点击「退出管理员」".into());
+        }
+    }
+
+    let existing_id = existing.map(|(id, _, _)| id);
+    let id = match (previous, existing_id) {
         (Some(id), Some(existing)) if id != existing => {
             return Err("该用户名已被其他用户使用，请换一个名称".into())
         }
@@ -226,11 +303,23 @@ pub async fn cloud_operation(
 ) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let env = traced(&command, "configuration", config::load)?.ok_or("当前未启用共享模式")?;
+        if command == "logout_shared_user" {
+            return logout(&app, &env);
+        }
         let mut conn = traced(&command, "connection", || store::connect(&env))?;
         if command == "initialize_shared_user" {
-            return register(&app, &env, &mut conn, required(&args, "userName")?);
+            return register(
+                &app,
+                &env,
+                &mut conn,
+                required(&args, "userName")?,
+                args["adminPassphrase"].as_str(),
+            );
         }
         let user = traced(&command, "identity", || current_user(&app, &env, &mut conn))?;
+        if command == "get_cloud_user_profile" {
+            return Ok(json!({"id":user.id,"name":user.name,"isAdmin":user.is_admin}));
+        }
         if command == "preview_cloud_migration" {
             return migration::preview(&crate::database(&app)?);
         }
@@ -322,7 +411,7 @@ pub fn mutating(command: &str) -> bool {
 pub fn dispatch(
     conn: &mut impl Queryable,
     env: &config::Environment,
-    user: &str,
+    user: &store::SessionUser,
     command: &str,
     args: &Value,
     expected: u64,
@@ -352,7 +441,7 @@ pub fn dispatch(
                 }
                 return Err("历史批次已删除，请刷新列表".into());
             };
-            store::owned(&batch, user)?;
+            store::owned_or_admin(&batch, user)?;
             store::check_version(Some(&batch), expected)?;
             let mut value = batch.value;
             value["assets"]
@@ -367,12 +456,16 @@ pub fn dispatch(
             }
         }
         "list_shared_transfer_users" => {
-            let names: Vec<String> = conn
-                .exec(
+            let names: Vec<String> = if user.is_admin {
+                conn.query("SELECT name FROM `user` WHERE active=TRUE ORDER BY name")
+                    .map_err(error)?
+            } else {
+                conn.exec(
                     "SELECT name FROM `user` WHERE active=TRUE AND id<>? ORDER BY name",
-                    (user,),
+                    (&user.id,),
                 )
-                .map_err(error)?;
+                .map_err(error)?
+            };
             Ok(json!(names))
         }
         "shared_transfer_directory" => Ok(json!(env.storage_root.to_string_lossy())),
@@ -505,7 +598,7 @@ fn validate_pools(value: &Value) -> Result<()> {
 fn execute_request(
     conn: &mut mysql::PooledConn,
     env: &config::Environment,
-    user: &str,
+    user: &store::SessionUser,
     command: &str,
     args: &Value,
     expected: u64,
@@ -522,7 +615,7 @@ fn execute_request(
     // committed result, including after a lost network response.
     tx.exec_drop(
         "INSERT IGNORE INTO pf_requests(request_key,user_id,digest,response) VALUES(?,?,?,'null')",
-        (&request, user, &digest),
+        (&request, &user.id, &digest),
     )
     .map_err(error)?;
     let (owner, known, response): (String, String, String) = tx
@@ -532,7 +625,7 @@ fn execute_request(
         )
         .map_err(error)?
         .ok_or("保存请求不可用")?;
-    if owner != user {
+    if owner != user.id {
         return Err("保存请求内容不一致，请重新打开记录".into());
     }
     let prepared = request::payload(command, args, expected, &known, response != "null", prepare)?;

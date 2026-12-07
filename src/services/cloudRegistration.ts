@@ -11,3 +11,7 @@ export function needsCloudRegistration(mode: StorageMode, name: string): boolean
 export function confirmCloudRegistration(mode: StorageMode, name: string): void {
   if (mode.shared) localStorage.setItem(key(mode), name)
 }
+
+export function clearCloudRegistration(mode: StorageMode): void {
+  if (mode.shared) localStorage.removeItem(key(mode))
+}
