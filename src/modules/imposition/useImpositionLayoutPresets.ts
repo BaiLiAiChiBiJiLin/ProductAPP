@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { DEFAULT_LAYOUT, DEFAULT_IMPOSITION_SPACING, IMPOSITION_SPACING_STORAGE_KEY, LAYOUT_PRESET_STORAGE_KEY, deleteLayoutPreset, listLayoutPresets, saveLayoutPreset, type LayoutPresetInput, type LayoutPresetSnapshot } from './layoutPresetStore'
+import { DEFAULT_LAYOUT, DEFAULT_IMPOSITION_SPACING, IMPOSITION_SPACING_STORAGE_KEY, LAYOUT_PRESET_STORAGE_KEY, deleteLayoutPreset, listLayoutPresets, pickDefaultLayoutPreset, saveLayoutPreset, type LayoutPresetInput, type LayoutPresetSnapshot } from './layoutPresetStore'
 
 function rememberedPreset() {
   try { return localStorage.getItem(LAYOUT_PRESET_STORAGE_KEY) ?? undefined } catch { return undefined }
@@ -38,14 +38,28 @@ export function useImpositionLayoutPresets() {
     return () => { cancelled = true }
   }, [revision])
   const presets = snapshot?.presets ?? []
-  const selected = presets.find(preset => preset.id === selectedId) ?? presets.find(preset => preset.name === '大版') ?? presets[0]
+  const selected = pickDefaultLayoutPreset(presets, selectedId)
   const layoutKey = JSON.stringify({ ...(selected?.config ?? DEFAULT_LAYOUT), spacing })
   // Keep coordinate caches when only a preset's label/version or another preset changes.
   const layout = useMemo(() => JSON.parse(layoutKey) as typeof DEFAULT_LAYOUT, [layoutKey])
+  const persistSelection = (id: string | undefined) => {
+    try {
+      if (id) localStorage.setItem(LAYOUT_PRESET_STORAGE_KEY, id)
+      else localStorage.removeItem(LAYOUT_PRESET_STORAGE_KEY)
+    } catch { /* Preferences must not block packing. */ }
+  }
+  const select = (id: string | undefined, persist = true) => {
+    setSelectedId(id)
+    if (persist) persistSelection(id)
+  }
   useEffect(() => {
-    if (!selected) return
-    try { localStorage.setItem(LAYOUT_PRESET_STORAGE_KEY, selected.id) } catch { /* Preferences must not block packing. */ }
-  }, [selected?.id])
+    if (!snapshot || !selectedId) return
+    // Clear stale remembered IDs (e.g. deleted presets) without persisting an automatic fallback.
+    if (!presets.some(preset => preset.id === selectedId)) {
+      setSelectedId(undefined)
+      persistSelection(undefined)
+    }
+  }, [snapshot, presets, selectedId])
   useEffect(() => {
     try { localStorage.setItem(IMPOSITION_SPACING_STORAGE_KEY, String(spacing)) } catch { /* Preferences must not block packing. */ }
   }, [spacing])
@@ -57,7 +71,7 @@ export function useImpositionLayoutPresets() {
       const next = await saveLayoutPreset(preset)
       if (mounted.current) {
         setSnapshot(next)
-        setSelectedId(preset.id ?? next.presets.find(item => item.name === preset.name.trim())?.id)
+        select(preset.id ?? next.presets.find(item => item.name === preset.name.trim())?.id)
       }
     } finally { saveLock.current = false; if (mounted.current) setSaving(false) }
   }
@@ -75,7 +89,7 @@ export function useImpositionLayoutPresets() {
     ready: !!selected && !loading && !saving && !error,
     canManage: !!snapshot?.canManage,
     preview: !!snapshot?.preview,
-    select: setSelectedId,
+    select,
     retry: () => setRevision(value => value + 1),
     save, remove,
   }

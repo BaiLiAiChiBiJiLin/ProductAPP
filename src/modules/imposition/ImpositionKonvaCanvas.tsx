@@ -10,7 +10,7 @@ import { ImpositionCanvasImages, canvasPreviewEdge } from './impositionCanvasIma
 import { BOARD_HOLE_COLOR, BOARD_HOLE_STROKE_MM, boardHoleLayout, boardHolePath } from './impositionHoles'
 
 type Polygon = Array<[number, number]>
-type Props = { pages: PackedImpositionItem[][]; imageSources?: Record<string, string>; imagePaths?: Record<string, string>; polygons?: Record<string, Polygon>; collapseRepeatedLayouts?: boolean; boardWidth: number; boardHeight: number; boardScale: number; effectiveX: number; effectiveY: number; effectiveWidth: number; effectiveHeight: number; spacing: number; holeCount: number; holeSize: number; holeLeft: number; holeGap: number; zoom: number; panOffset: { x: number; y: number }; panMode: boolean; selectedImageId?: string; onSelectImage: (id: string) => void; onPagesChange?: (pages: PackedImpositionItem[][]) => void; onEdit?: (pages: PackedImpositionItem[][], edit: PackingEdit) => void; onInteractionHint?: (hint: string) => void }
+type Props = { pages: PackedImpositionItem[][]; imageSources?: Record<string, string>; imagePaths?: Record<string, string>; polygons?: Record<string, Polygon>; excludedBlackRefIds?: Record<string, boolean>; collapseRepeatedLayouts?: boolean; boardWidth: number; boardHeight: number; boardScale: number; effectiveX: number; effectiveY: number; effectiveWidth: number; effectiveHeight: number; spacing: number; holeCount: number; holeSize: number; holeLeft: number; holeGap: number; zoom: number; panOffset: { x: number; y: number }; panMode: boolean; selectedImageId?: string; onSelectImage: (id: string) => void; onPagesChange?: (pages: PackedImpositionItem[][]) => void; onEdit?: (pages: PackedImpositionItem[][], edit: PackingEdit) => void; onInteractionHint?: (hint: string) => void }
 
 function useSourceImage(store: ImpositionCanvasImages, path: string | undefined, source: string | undefined, edge: number) {
   const [image, setImage] = useState<HTMLImageElement>()
@@ -38,7 +38,7 @@ function CanvasImage({ item, source, path, imageStore, previewEdge, scale, edita
 }
 
 export default function ImpositionKonvaCanvas(props: Props) {
-  const { pages, imageSources = {}, imagePaths = {}, polygons = {}, collapseRepeatedLayouts = false, boardWidth, boardHeight, boardScale, effectiveX, effectiveY, effectiveWidth, effectiveHeight, spacing, holeCount, holeSize, holeLeft, holeGap, zoom, panOffset, panMode, selectedImageId, onSelectImage } = props
+  const { pages, imageSources = {}, imagePaths = {}, polygons = {}, excludedBlackRefIds = {}, collapseRepeatedLayouts = false, boardWidth, boardHeight, boardScale, effectiveX, effectiveY, effectiveWidth, effectiveHeight, spacing, holeCount, holeSize, holeLeft, holeGap, zoom, panOffset, panMode, selectedImageId, onSelectImage } = props
   const imageStore = useMemo(() => new ImpositionCanvasImages(), [])
   useEffect(() => () => imageStore.dispose(), [imageStore])
   const { startMm: holeStart, pitchMm: holePitch } = boardHoleLayout(boardHeight, holeCount, holeSize, holeGap)
@@ -111,7 +111,7 @@ export default function ImpositionKonvaCanvas(props: Props) {
     if (targetPageIndex === undefined) return fallback
     const targetPageOrigin = { x: targetColumn * (boardWidth + pageGap), y: targetRow * (boardHeight + pageGap) }
     const value = { x: global.x - targetPageOrigin.x - (visual.right - visual.left) / 2, y: global.y - targetPageOrigin.y - (visual.bottom - visual.top) / 2 }
-    const base = { ...original, x: value.x, y: value.y, rotation: node.rotation(), polygon: original.polygon ?? polygons[original.image.id] ?? polygons[original.image.sourceImageId ?? ''] }
+    const base = { ...original, x: value.x, y: value.y, rotation: node.rotation(), polygon: original.polygon ?? polygons[original.image.id] ?? polygons[original.image.sourceImageId ?? ''], excludedBlackRef: original.excludedBlackRef ?? Boolean(excludedBlackRefIds[original.image.sourceImageId ?? original.image.id]) }
     const valid = isValidPlacement(base, targetPageIndex, indices, region, Math.max(0, spacing))
     return { valid, pageIndex: targetPageIndex, item: base, stagePosition: toStagePosition(targetPageIndex, base) }
   }
@@ -153,7 +153,7 @@ export default function ImpositionKonvaCanvas(props: Props) {
     transactionRef.current = undefined
   }
   const beginTransform = (pageIndex: number, item: PackedImpositionItem) => {
-    const original = { ...item, polygon: item.polygon ?? polygons[item.image.id] ?? polygons[item.image.sourceImageId ?? ''] }
+    const original = { ...item, polygon: item.polygon ?? polygons[item.image.id] ?? polygons[item.image.sourceImageId ?? ''], excludedBlackRef: item.excludedBlackRef ?? Boolean(excludedBlackRefIds[item.image.sourceImageId ?? item.image.id]) }
     const initial = { valid: true, pageIndex, item: original, stagePosition: toStagePosition(pageIndex, original) }
     rotationTransactionRef.current = { itemId: item.image.id, sourcePageIndex: pageIndex, original, lastValid: initial, lastStagePosition: initial.stagePosition }
     rotationLimitedRef.current = false

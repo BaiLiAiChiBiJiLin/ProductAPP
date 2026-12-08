@@ -1,7 +1,7 @@
 import type { ImpositionExportTemplate } from './impositionSvgExport'
 import { bounds, polygonBounds, polygonsConflict, SpatialIndex, transformedPolygon, type Polygon, type Region } from './impositionGeometry'
 
-export type ExportGeometryCheck = { polygons: Record<string, Polygon>; region: Region; spacing: number }
+export type ExportGeometryCheck = { polygons: Record<string, Polygon>; excludedBlackRefIds?: Record<string, boolean>; region: Region; spacing: number }
 
 /** Reuse source outlines and the canvas broad phase. Never classify overlapping
  * image rectangles as a collision when their true outlines can interlock. */
@@ -14,13 +14,22 @@ export function checkExportTemplate(board: ImpositionExportTemplate, width: numb
       issues.add(`${name}：位置、尺寸或角度无效`)
       return []
     }
+    const sourceId = item.image.sourceImageId ?? item.image.id.split('#qt-')[0]
+    const polygon = geometry?.polygons[sourceId]
+    const excludedBlackRef = Boolean(geometry?.excludedBlackRefIds?.[sourceId])
+    if (excludedBlackRef && polygon && polygon.length >= 3) {
+      const polyBounds = polygonBounds(transformedPolygon({ ...item, polygon }, item.rotation))
+      if (polyBounds.left < region.left - 1e-7 || polyBounds.top < region.top - 1e-7 || polyBounds.right > region.right + 1e-7 || polyBounds.bottom > region.bottom + 1e-7) {
+        issues.add(`${name}：超出版面有效区域`)
+        return []
+      }
+      return [{ ...item, polygon, excludedBlackRef }]
+    }
     const frame = bounds(item, item.rotation)
     if (frame.left < region.left - 1e-7 || frame.top < region.top - 1e-7 || frame.right > region.right + 1e-7 || frame.bottom > region.bottom + 1e-7) {
       issues.add(`${name}：超出版面有效区域`)
       return []
     }
-    const sourceId = item.image.sourceImageId ?? item.image.id.split('#qt-')[0]
-    const polygon = geometry?.polygons[sourceId]
     return polygon ? [{ ...item, polygon }] : []
   })
   if (!geometry) return [...issues]

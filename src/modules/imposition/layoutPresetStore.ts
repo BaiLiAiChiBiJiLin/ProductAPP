@@ -17,15 +17,26 @@ export type LayoutPresetConfig = Omit<LayoutConfig, 'spacing'>
 export type LayoutPreset = { id: string; name: string; config: LayoutPresetConfig; version: number }
 export type LayoutPresetInput = { id?: string; name: string; config: LayoutPresetConfig; version?: number }
 export type LayoutPresetSnapshot = { presets: LayoutPreset[]; canManage: boolean; preview?: boolean }
-export const LAYOUT_PRESET_STORAGE_KEY = 'printflow.imposition.layout-preset.v1'
+export const LAYOUT_PRESET_STORAGE_KEY = 'printflow.imposition.layout-preset.v3'
 export const IMPOSITION_SPACING_STORAGE_KEY = 'printflow.imposition.spacing.v1'
 export const DEFAULT_IMPOSITION_SPACING = 3
-export const DEFAULT_PRESET_LAYOUT: LayoutPresetConfig = { plateHeight: 464, plateWidth: 300, effectiveHeight: 440, effectiveWidth: 285, effectiveRight: 5, holeSize: 3, holeCount: 2, holeGap: 203.468, holeLeft: 4 }
+export const DEFAULT_PRESET_ID = 'medium'
+export const DEFAULT_PRESET_NAME = '中版'
+export const DEFAULT_PRESET_LAYOUT: LayoutPresetConfig = { plateHeight: 464, plateWidth: 300, effectiveHeight: 440, effectiveWidth: 277, effectiveRight: 5, holeSize: 3, holeCount: 2, holeGap: 203.468, holeLeft: 4 }
 export const DEFAULT_LAYOUT: LayoutConfig = { ...DEFAULT_PRESET_LAYOUT, spacing: DEFAULT_IMPOSITION_SPACING }
 export const DEFAULT_LAYOUT_PRESETS: LayoutPreset[] = [
-  { id: 'large', name: '大版', config: DEFAULT_PRESET_LAYOUT, version: 1 },
+  { id: 'large', name: '大版', config: { ...DEFAULT_PRESET_LAYOUT, effectiveHeight: 440, effectiveWidth: 285 }, version: 1 },
+  { id: 'medium', name: '中版', config: DEFAULT_PRESET_LAYOUT, version: 1 },
   { id: 'small', name: '小版', config: { ...DEFAULT_PRESET_LAYOUT, effectiveHeight: 380, effectiveWidth: 285 }, version: 1 },
 ]
+
+export function pickDefaultLayoutPreset(presets: LayoutPreset[], preferredId?: string): LayoutPreset | undefined {
+  return presets.find(preset => preset.id === preferredId)
+    ?? presets.find(preset => preset.id === DEFAULT_PRESET_ID)
+    ?? presets.find(preset => preset.name === DEFAULT_PRESET_NAME)
+    ?? presets.find(preset => preset.name === '大版')
+    ?? presets[0]
+}
 
 export function validateLayoutConfig(config: LayoutPresetConfig): string | undefined {
   if (Object.values(config).some(value => !Number.isFinite(value))) return '版面参数必须是有效数字。'

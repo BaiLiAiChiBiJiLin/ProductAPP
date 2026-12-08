@@ -46,7 +46,7 @@ def _placement(raw, by_id, origin):
     x, y = _finite(raw['xMm'], '图片位置'), _finite(raw['yMm'], '图片位置')
     # Canvas x/y are the rotated full SVG frame's top-left, not the origin of
     # the rotated polygon. Keep a non-grid manual anchor completely unchanged.
-    min_x, min_y, _, _ = affinity.rotate(source['frame'], angle, origin=(0, 0)).bounds
+    min_x, min_y, _, _ = affinity.rotate(source.get('render_frame', source['frame']), angle, origin=(0, 0)).bounds
     return dict(i=source['i'], angle=angle, tx=x - origin[0] - min_x,
                 ty=y - origin[1] - min_y)
 

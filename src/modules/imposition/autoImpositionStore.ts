@@ -23,6 +23,7 @@ import {
   IMPOSITION_SPACING_STORAGE_KEY,
   LAYOUT_PRESET_STORAGE_KEY,
   listLayoutPresets,
+  pickDefaultLayoutPreset,
   type LayoutConfig,
 } from './layoutPresetStore'
 import { summarizePackingResult, type PackingObjective, type PackingPlan } from './packingAlgorithms'
@@ -100,6 +101,7 @@ export type AutoImpositionTask = {
   choices?: PackingChoice[]
   plansByObjective?: Partial<Record<PackingObjective, PackingPlan>>
   polygons?: Record<string, Array<[number, number]>>
+  excludedBlackRefIds?: string[]
   invalidOutlineIds?: string[]
   progress?: AutoImpositionProgress
   error?: string
@@ -370,9 +372,7 @@ async function resolveDefaultLayout(): Promise<{ layout: LayoutConfig; presetId?
     })()
     const snapshot = await listLayoutPresets()
     const presets = snapshot.presets ?? []
-    const selected = presets.find(preset => preset.id === rememberedId)
-      ?? presets.find(preset => preset.name === '大版')
-      ?? presets[0]
+    const selected = pickDefaultLayoutPreset(presets, rememberedId)
     if (selected) {
       return {
         layout: { ...selected.config, spacing },
@@ -430,6 +430,7 @@ function dtoToTask(dto: ImpositionTaskSummaryDto, existing?: AutoImpositionTask)
     choices: dto.choices ?? cached?.choices ?? existing?.choices,
     plansByObjective: cached?.plansByObjective ?? existing?.plansByObjective,
     polygons: cached?.polygons ?? existing?.polygons,
+    excludedBlackRefIds: cached?.excludedBlackRefIds ?? existing?.excludedBlackRefIds,
     invalidOutlineIds: cached?.invalidOutlineIds ?? existing?.invalidOutlineIds,
     progress: preserveLocalProgress,
     error: dto.errorMessage,
@@ -679,10 +680,12 @@ async function extractGeometries(
 ): Promise<{
   polygons: Record<string, Array<[number, number]>>
   lineOnlyIds: Set<string>
+  excludedBlackRefIds: Set<string>
   invalidIds: Set<string>
 }> {
   const polygons: Record<string, Array<[number, number]>> = {}
   const lineOnlyIds = new Set<string>()
+  const excludedBlackRefIds = new Set<string>()
   const invalidIds = new Set<string>()
   let cursor = 0
   let completed = 0
@@ -693,6 +696,7 @@ async function extractGeometries(
         const geometry = await loadImpositionGeometry(image.filePath, image.widthMm, image.heightMm)
         polygons[image.id] = geometry.polygon
         if (geometry.lineOnly) lineOnlyIds.add(image.id)
+        if (geometry.excludedBlackRef) excludedBlackRefIds.add(image.id)
       } catch {
         invalidIds.add(image.id)
       }
@@ -700,7 +704,7 @@ async function extractGeometries(
       if (!isAborted()) onProgress(completed, candidates.length)
     }
   }))
-  return { polygons, lineOnlyIds, invalidIds }
+  return { polygons, lineOnlyIds, excludedBlackRefIds, invalidIds }
 }
 
 function pumpQueue() {
@@ -949,6 +953,10 @@ async function executeTask(taskId: string) {
         ...(parentTask.invalidOutlineIds ?? []),
         ...extracted.invalidIds,
       ])]
+      const combinedExcludedBlackRefIds = [...new Set<string>([
+        ...(parentTask.excludedBlackRefIds ?? []),
+        ...extracted.excludedBlackRefIds,
+      ])]
 
       const solverItems: NestRequest['items'] = repackCandidates
         .filter(image => !extracted.invalidIds.has(image.id))
@@ -959,6 +967,7 @@ async function executeTask(taskId: string) {
           quantity: repackQuantities.get(image.id) ?? 0,
           polygon: combinedPolygons[image.id],
           lineOnly: extracted.lineOnlyIds.has(image.id),
+          ...(extracted.excludedBlackRefIds.has(image.id) ? { excludedBlackRef: true } : {}),
         }))
         .filter(item => (item.quantity ?? 0) > 0)
 
@@ -1065,6 +1074,7 @@ async function executeTask(taskId: string) {
         choices,
         plansByObjective,
         polygons: combinedPolygons,
+        excludedBlackRefIds: combinedExcludedBlackRefIds,
         invalidOutlineIds: combinedInvalidIds,
       })
 
@@ -1081,6 +1091,7 @@ async function executeTask(taskId: string) {
           choices,
           plansByObjective,
           polygons: combinedPolygons,
+          excludedBlackRefIds: combinedExcludedBlackRefIds,
           invalidOutlineIds: combinedInvalidIds,
         })
         const completedDto = await completePersistedImpositionTask({
@@ -1116,6 +1127,7 @@ async function executeTask(taskId: string) {
         choices,
         plansByObjective,
         polygons: combinedPolygons,
+        excludedBlackRefIds: combinedExcludedBlackRefIds,
         invalidOutlineIds: combinedInvalidIds,
         notice,
         progress: { stage: 'completed', detail: '追加智能拼版完成', percent: 100 },
@@ -1153,7 +1165,7 @@ async function executeTask(taskId: string) {
     }))
 
     const candidates = baseImages.filter(image => getImpositionQuantity(image) > 0)
-    const { polygons, lineOnlyIds, invalidIds } = await extractGeometries(candidates, isStaleOrCancelled, (completed, total) => {
+    const { polygons, lineOnlyIds, excludedBlackRefIds, invalidIds } = await extractGeometries(candidates, isStaleOrCancelled, (completed, total) => {
       updateTask(taskId, task => ({
         ...task,
         progress: {
@@ -1188,6 +1200,7 @@ async function executeTask(taskId: string) {
         quantity: getImpositionQuantity(image),
         polygon: polygons[image.id],
         lineOnly: lineOnlyIds.has(image.id),
+        ...(excludedBlackRefIds.has(image.id) ? { excludedBlackRef: true } : {}),
       })),
     }
 
@@ -1248,6 +1261,7 @@ async function executeTask(taskId: string) {
     const finishedAt = new Date().toISOString()
     const durationMs = Math.max(0, Date.now() - startedAtMs)
     const invalidIdList = [...invalidIds]
+    const excludedBlackRefIdList = [...excludedBlackRefIds]
 
     detailCache.set(taskId, {
       records: loadedRecords,
@@ -1260,6 +1274,7 @@ async function executeTask(taskId: string) {
       choices,
       plansByObjective,
       polygons,
+      excludedBlackRefIds: excludedBlackRefIdList,
       invalidOutlineIds: invalidIdList,
     })
 
@@ -1276,6 +1291,7 @@ async function executeTask(taskId: string) {
         choices,
         plansByObjective,
         polygons,
+        excludedBlackRefIds: excludedBlackRefIdList,
         invalidOutlineIds: invalidIdList,
       })
       const completedDto = await completePersistedImpositionTask({
@@ -1817,6 +1833,7 @@ export async function loadAutoImpositionTaskDetail(taskId: string): Promise<Auto
     choices: loaded.snapshot.choices,
     plansByObjective,
     polygons: loaded.snapshot.polygons,
+    excludedBlackRefIds: loaded.snapshot.excludedBlackRefIds,
     invalidOutlineIds: loaded.snapshot.invalidOutlineIds,
   }
   detailCache.set(id, hydratedFields)
@@ -1885,6 +1902,7 @@ export async function saveCompletedTaskPlan(
     choices: nextChoices,
     plansByObjective: nextPlansByObjective,
     polygons: nextPolygons,
+    excludedBlackRefIds: target.excludedBlackRefIds,
     invalidOutlineIds: nextInvalid,
   })
   updateTask(taskId, task => ({
@@ -1915,6 +1933,7 @@ export async function saveCompletedTaskPlan(
     choices: nextChoices,
     plansByObjective: nextPlansByObjective,
     polygons: nextPolygons,
+    excludedBlackRefIds: target.excludedBlackRefIds,
     invalidOutlineIds: nextInvalid,
   })
 

@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { applySourceAssignmentsToSameName, buildImpositionSvgExports, buildImpositionTemplatePreview, buildSourceLayerPreview, createImpositionExportModel, enumerateImpositionPdfExports, enumerateImpositionSvgExports, impositionPlacementTransform, parseImpositionSvgSource, renderImpositionSvgExport } from '../src/modules/imposition/impositionSvgExport'
+import { isValidPlacement, SpatialIndex } from '../src/modules/imposition/impositionGeometry'
+import { checkExportTemplate } from '../src/modules/imposition/impositionExportDiagnostics'
 import type { PackedItem } from '../src/modules/imposition/packingAlgorithms'
 import type { ProductionImage } from '../src/modules/imposition/impositionRecords'
 
@@ -520,5 +522,53 @@ describe('imposition export physical board identity and positioning', () => {
     const current = model()
     expect(enumerateImpositionSvgExports(current, { date: new Date(2027, 0, 2, 3, 4, 59) })[0].fileName).toBe('轮廓_202701020304_1B-1B_1F-1F.pdf')
     expect(() => enumerateImpositionSvgExports(current, { date: new Date(NaN) })).toThrow('导出日期无效')
+  })
+
+  test('defaults black/CMYK-black reference paths to omit when red/magenta cutline coexists, while keeping pure-black bases intact', () => {
+    for (const blackStroke of ['#000000', '#231815', 'rgb(35, 31, 32)']) {
+      const parsed = parseSource(`<path id="red-cut" d="M2 16H38V88H2Z" fill="none" stroke="#E5007F" stroke-width="0.2"/><path id="black-clip" d="M12 1H28V80H12Z" fill="none" stroke="${blackStroke}" stroke-width="0.2"/>`, 'clip')
+      const redLayer = parsed.layers.find(layer => layer.sourceNodeId === 'red-cut')
+      const blackLayer = parsed.layers.find(layer => layer.sourceNodeId === 'black-clip')
+      expect(redLayer?.defaultGroupId).toBe('paths')
+      expect(redLayer?.referenceOnly).toBeUndefined()
+      expect(blackLayer?.defaultGroupId).toBeNull()
+      expect(blackLayer?.referenceOnly).toBe(true)
+
+      const current = model([[item('clip', { width: 40, height: 90 })]], { clip: parsed })
+      const entries = enumerateImpositionSvgExports(current, { date })
+      expect(entries).toHaveLength(1)
+      expect(entries[0].groupId).toBe('paths')
+      const rendered = renderImpositionSvgExport(current, entries[0])
+      expect(rendered).toContain('red-cut')
+      expect(rendered).not.toContain('black-clip')
+    }
+
+    const base = parseSource('<path id="base-cut" d="M1 1H49V29H1Z" fill="none" stroke="#000000" stroke-width="0.2"/>', 'base')
+    const baseLayer = base.layers.find(layer => layer.sourceNodeId === 'base-cut')
+    expect(baseLayer?.defaultGroupId).toBe('paths')
+    expect(baseLayer?.referenceOnly).toBeUndefined()
+  })
+
+  test('allows protruding black overhang outside effective area while keeping red polygon strictly inside', () => {
+    const redPoly: Array<[number, number]> = [[2, 16], [38, 16], [38, 88], [2, 88]]
+    const region = { left: 18, top: 12, right: 295, bottom: 452 }
+    const clipItem = item('clip', { x: 16, y: -4, width: 40, height: 90, rotation: 0 })
+    const emptyIndex = [new SpatialIndex([])]
+    expect(isValidPlacement({ ...clipItem, polygon: redPoly, excludedBlackRef: true }, 0, emptyIndex, region, 3)).toBe(true)
+    expect(isValidPlacement({ ...clipItem, polygon: redPoly, excludedBlackRef: false }, 0, emptyIndex, region, 3)).toBe(false)
+    expect(isValidPlacement({ ...clipItem, y: -5, polygon: redPoly, excludedBlackRef: true }, 0, emptyIndex, region, 3)).toBe(false)
+
+    expect(checkExportTemplate(
+      { id: 't1', pageIndices: [0], productionCopies: 1, placements: [clipItem], sourceIds: ['clip'] },
+      300,
+      464,
+      { polygons: { clip: redPoly }, excludedBlackRefIds: { clip: true }, region, spacing: 3 },
+    )).toEqual([])
+    expect(checkExportTemplate(
+      { id: 't1', pageIndices: [0], productionCopies: 1, placements: [{ ...clipItem, y: -5 }], sourceIds: ['clip'] },
+      300,
+      464,
+      { polygons: { clip: redPoly }, excludedBlackRefIds: { clip: true }, region, spacing: 3 },
+    )).toContain('clip：超出版面有效区域')
   })
 })

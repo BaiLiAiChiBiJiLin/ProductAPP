@@ -784,7 +784,7 @@ it('starts with collapsed board settings and preserves configuration and packed 
 
   fireEvent.click(expand)
   expect(screen.getByRole('button', { name: '收起版面配置' }).getAttribute('aria-expanded')).toBe('true')
-  expect(screen.getByRole('button', { name: '选择大版' }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('button', { name: '选择中版' }).getAttribute('aria-pressed')).toBe('true')
   fireEvent.click(screen.getByRole('button', { name: '选择小版' }))
   fireEvent.click(screen.getByRole('button', { name: '收起版面配置' }))
   await waitFor(() => expect(screen.queryByText('图片间距')).toBeNull())

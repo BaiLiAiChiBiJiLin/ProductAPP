@@ -39,6 +39,8 @@ it('allows production selection and keyboard-focus details while hiding all mana
   expect(screen.queryByRole('button', { name: '新增版面配置' })).toBeNull()
   expect(screen.queryByRole('button', { name: '编辑版面配置' })).toBeNull()
   expect(screen.queryByRole('button', { name: '删除版面配置' })).toBeNull()
+  expect(screen.getByRole('button', { name: '选择中版' }).getAttribute('aria-pressed')).toBe('true')
+  expect(layout()).toMatchObject({ effectiveHeight: 440, effectiveWidth: 277, spacing: 3, plateHeight: 464, plateWidth: 300, holeGap: 203.468 })
   expect(screen.getAllByRole('spinbutton', { name: '图片间距' })).toHaveLength(1)
   fireEvent.change(screen.getByRole('spinbutton', { name: '图片间距' }), { target: { value: '6' } })
   fireEvent.click(screen.getByRole('button', { name: '选择小版' }))
@@ -88,13 +90,14 @@ it('retains the selected configuration and editing draft on failed save, then ap
   mocks.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
   fireEvent.click(within(dialog).getByRole('button', { name: '保 存' }))
   expect((screen.getByRole('button', { name: '计算测试' }) as HTMLButtonElement).disabled).toBe(true)
-  expect(mocks.invoke).toHaveBeenLastCalledWith('save_imposition_layout_preset', { preset: { ...DEFAULT_LAYOUT_PRESETS[0], config: { ...DEFAULT_LAYOUT_PRESETS[0].config, effectiveHeight: 400 } } })
-  await act(async () => finish({ presets: DEFAULT_LAYOUT_PRESETS.map(preset => preset.id === 'large' ? { ...preset, config: { ...preset.config, effectiveHeight: 400 }, version: 2 } : preset), canManage: true }))
+  const defaultPreset = DEFAULT_LAYOUT_PRESETS.find(preset => preset.id === 'medium')!
+  expect(mocks.invoke).toHaveBeenLastCalledWith('save_imposition_layout_preset', { preset: { ...defaultPreset, config: { ...defaultPreset.config, effectiveHeight: 400 } } })
+  await act(async () => finish({ presets: DEFAULT_LAYOUT_PRESETS.map(preset => preset.id === 'medium' ? { ...preset, config: { ...preset.config, effectiveHeight: 400 }, version: 2 } : preset), canManage: true }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(layout()).toMatchObject({ effectiveHeight: 400, spacing: 3 })
+  expect(layout()).toMatchObject({ effectiveHeight: 400, effectiveWidth: 277, spacing: 3 })
 })
 
-it('creates a preset with a separate draft and falls back to large after deleting the selected preset', async () => {
+it('creates a preset with a separate draft and falls back to medium after deleting the selected preset', async () => {
   let presets = DEFAULT_LAYOUT_PRESETS.map(preset => ({ ...preset }))
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command === 'save_imposition_layout_preset') presets = [...presets, { ...args.preset, id: 'custom', version: 1 } as LayoutPreset]
@@ -116,7 +119,7 @@ it('creates a preset with a separate draft and falls back to large after deletin
   fireEvent.click(await screen.findByRole('button', { name: '确认删除版面配置' }))
   await waitFor(() => expect(screen.queryByRole('button', { name: '选择测试版' })).toBeNull())
   expect(mocks.invoke).toHaveBeenCalledWith('delete_imposition_layout_preset', { id: 'custom', version: 1 })
-  expect(layout().effectiveHeight).toBe(440)
+  expect(layout()).toMatchObject({ effectiveHeight: 440, effectiveWidth: 277 })
 })
 
 it('restores a saved choice and clearly marks non-native mode as a read-only preview', async () => {

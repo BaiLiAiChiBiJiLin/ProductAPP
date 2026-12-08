@@ -18,7 +18,7 @@ export function orderedImageLayers(source: ExportSvgSource, assigned: Record<str
     return layer.category === 'images' && isImageAssignment(assigned[layer.id])
   })
 }
-export type ExportSvgLayer = { id: string; label: string; tagName: string; category: SvgLayerCategory; defaultGroupId: SvgLayerAssignment; nodePath: number[]; sourceNodeId?: string; role?: 'front' | 'window' | 'back' }
+export type ExportSvgLayer = { id: string; label: string; tagName: string; category: SvgLayerCategory; defaultGroupId: SvgLayerAssignment; nodePath: number[]; sourceNodeId?: string; role?: 'front' | 'window' | 'back'; referenceOnly?: boolean }
 export const canAssignSvgLayer = (layer: ExportSvgLayer, value: SvgLayerAssignment) => !isImageAssignment(value) || layer.category === 'images'
 function validateLayerAssignment(source: ExportSvgSource, layer: ExportSvgLayer, value: SvgLayerAssignment) {
   if (!canAssignSvgLayer(layer, value)) throw new Error(`${source.fileName}：图层“${layer.label}”为 ${layer.tagName}，不能作为图片正、图片背或其他图片，请重新选择类型`)
@@ -134,6 +134,70 @@ function specificity(selector: string) {
   const tags = selector.replace(/#[\w-]+|\.[\w-]+|\[[^\]]+\]|:[\w-]+(?:\([^)]*\))?/g, '').match(/[a-zA-Z][\w-]*/g)?.length ?? 0
   return ids * 1_000_000 + classes * 1_000 + tags
 }
+const NAMED_RGB: Record<string, [number, number, number]> = {
+  black: [0, 0, 0],
+  red: [255, 0, 0],
+  crimson: [220, 20, 60],
+  magenta: [255, 0, 255],
+  fuchsia: [255, 0, 255],
+  deeppink: [255, 20, 147],
+  hotpink: [255, 105, 180],
+  mediumvioletred: [199, 21, 133],
+  firebrick: [178, 34, 34],
+  darkred: [139, 0, 0],
+  orangered: [255, 69, 0],
+}
+
+function parseCssRgb(raw: string): [number, number, number] | undefined {
+  const value = raw.trim().toLowerCase()
+  if (!value || value === 'none' || value === 'transparent') return undefined
+  if (value in NAMED_RGB) return NAMED_RGB[value]
+  if (value.startsWith('#')) {
+    const hex = value.slice(1)
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16)
+      const g = parseInt(hex[1] + hex[1], 16)
+      const b = parseInt(hex[2] + hex[2], 16)
+      return [r, g, b].every(Number.isFinite) ? [r, g, b] : undefined
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16)
+      const g = parseInt(hex.slice(2, 4), 16)
+      const b = parseInt(hex.slice(4, 6), 16)
+      return [r, g, b].every(Number.isFinite) ? [r, g, b] : undefined
+    }
+    return undefined
+  }
+  const rgbMatch = value.match(/^rgba?\(([^)]+)\)$/)
+  if (rgbMatch) {
+    const parts = rgbMatch[1].replace(/\//g, ' ').split(/[\s,]+/).filter(Boolean)
+    if (parts.length < 3) return undefined
+    const parseChannel = (token: string) => {
+      if (token.endsWith('%')) {
+        const pct = Number(token.slice(0, -1))
+        return Number.isFinite(pct) ? Math.max(0, Math.min(255, Math.round(pct * 2.55))) : NaN
+      }
+      const num = Number(token)
+      return Number.isFinite(num) ? Math.max(0, Math.min(255, Math.round(num))) : NaN
+    }
+    const [r, g, b] = [parseChannel(parts[0]), parseChannel(parts[1]), parseChannel(parts[2])]
+    return [r, g, b].every(Number.isFinite) ? [r, g, b] : undefined
+  }
+  return undefined
+}
+
+/** Match the native footprint extractor's red/magenta cutting-line color predicate. */
+function isRedOrMagentaCutRgb([r, g, b]: [number, number, number]) {
+  return r >= 140 && g <= 95 && r >= g + 70 && r + 35 >= b
+}
+
+/** Match pure black and CMYK process blacks (e.g. #000000, #231815, #231F20, #333333). */
+function isBlackReferenceRgb([r, g, b]: [number, number, number]) {
+  const maxC = Math.max(r, g, b)
+  const minC = Math.min(r, g, b)
+  return maxC <= 65 && maxC - minC <= 25
+}
+
 function paintProperty(element: Element, property: 'fill' | 'stroke', rules: CssRule[]): string {
   let value = element.getAttribute(property); let weight = -1; let order = -1
   for (const rule of rules) for (const selector of rule.selectors) {
@@ -278,6 +342,28 @@ export function parseImpositionSvgSource(input: { sourceId: string; fileName: st
     layers.push({ id: `layer-${path.join('-')}`, label, tagName: element.localName, category, defaultGroupId: category === 'unknown' ? undefined : category, nodePath: path, sourceNodeId: element.getAttribute('id') ?? undefined })
   }
   walk(root, [])
+  // When red/magenta cutting outlines coexist with black stroke-only paths
+  // (e.g. clip/bookmark positioning lines), omit the black reference paths by
+  // default so they enter neither DXF cutting files nor printed PDF layers.
+  const strokeOnlyPaths = layers
+    .filter(layer => layer.category === 'paths')
+    .map(layer => {
+      const element = resolveNode(root, layer.nodePath)
+      const fill = paintProperty(element, 'fill', rules)
+      const stroke = paintProperty(element, 'stroke', rules)
+      const rgb = fill === 'none' ? parseCssRgb(stroke) : undefined
+      return { layer, rgb }
+    })
+  const hasRedCutPath = strokeOnlyPaths.some(item => item.rgb && isRedOrMagentaCutRgb(item.rgb))
+  const hasBlackRefPath = strokeOnlyPaths.some(item => item.rgb && isBlackReferenceRgb(item.rgb))
+  if (hasRedCutPath && hasBlackRefPath) {
+    for (const item of strokeOnlyPaths) {
+      if (item.rgb && isBlackReferenceRgb(item.rgb)) {
+        item.layer.defaultGroupId = null
+        item.layer.referenceOnly = true
+      }
+    }
+  }
   const images = layers.filter(layer => layer.category === 'images')
   const metadataApplied = applySourceImageRoles(layers, input.sourceImages, input.sourceLayerRole)
   if (!metadataApplied) {

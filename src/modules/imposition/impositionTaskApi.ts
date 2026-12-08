@@ -92,6 +92,7 @@ export type ImpositionTaskDetailSnapshot = {
   choices: PackingChoice[]
   plansByObjective: Partial<Record<PackingObjective, SerializedObjectivePlan>>
   polygons: Record<string, Array<[number, number]>>
+  excludedBlackRefIds?: string[]
   invalidOutlineIds: string[]
 }
 
@@ -137,6 +138,7 @@ export function serializeTaskDetailSnapshot(params: {
   choices: PackingChoice[]
   plansByObjective: Partial<Record<PackingObjective, PackingPlan>>
   polygons: Record<string, Array<[number, number]>>
+  excludedBlackRefIds?: string[]
   invalidOutlineIds: string[]
 }): ImpositionTaskDetailSnapshot {
   const serializedPlans: Partial<Record<PackingObjective, SerializedObjectivePlan>> = {}
@@ -157,6 +159,7 @@ export function serializeTaskDetailSnapshot(params: {
     choices: params.choices,
     plansByObjective: serializedPlans,
     polygons: params.polygons,
+    ...(params.excludedBlackRefIds?.length ? { excludedBlackRefIds: params.excludedBlackRefIds } : {}),
     invalidOutlineIds: params.invalidOutlineIds,
   }
 }

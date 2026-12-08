@@ -58,8 +58,10 @@ fn error(message: impl std::fmt::Display) -> String {
     format!("版面配置：{message}")
 }
 
-fn defaults() -> Vec<LayoutPreset> {
-    let large = LayoutConfig {
+const SEED_MEDIUM_MIGRATION: &str = "seed_medium_v1";
+
+fn large_config() -> LayoutConfig {
+    LayoutConfig {
         plate_height: 464.0,
         plate_width: 300.0,
         effective_height: 440.0,
@@ -70,7 +72,24 @@ fn defaults() -> Vec<LayoutPreset> {
         hole_count: 2,
         hole_gap: 203.468,
         hole_left: 4.0,
-    };
+    }
+}
+
+fn medium_preset() -> LayoutPreset {
+    LayoutPreset {
+        id: "medium".into(),
+        name: "中版".into(),
+        config: LayoutConfig {
+            effective_height: 440.0,
+            effective_width: 277.0,
+            ..large_config()
+        },
+        version: 1,
+    }
+}
+
+fn defaults() -> Vec<LayoutPreset> {
+    let large = large_config();
     let small = LayoutConfig {
         effective_height: 380.0,
         effective_width: 285.0,
@@ -83,6 +102,7 @@ fn defaults() -> Vec<LayoutPreset> {
             config: large,
             version: 1,
         },
+        medium_preset(),
         LayoutPreset {
             id: "small".into(),
             name: "小版".into(),
@@ -90,6 +110,22 @@ fn defaults() -> Vec<LayoutPreset> {
             version: 1,
         },
     ]
+}
+
+fn ensure_medium_preset(presets: &mut Vec<LayoutPreset>) -> bool {
+    if presets
+        .iter()
+        .any(|preset| preset.id == "medium" || preset.name.trim() == "中版")
+    {
+        return false;
+    }
+    let position = presets
+        .iter()
+        .position(|preset| preset.id == "large")
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    presets.insert(position, medium_preset());
+    true
 }
 
 fn validate_config(config: &LayoutConfig) -> Result<()> {
@@ -228,6 +264,9 @@ fn execute_local(
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS imposition_layout_presets (
         id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS imposition_layout_preset_migrations (
+        name TEXT PRIMARY KEY
     )",
     )
     .map_err(error)?;
@@ -258,7 +297,29 @@ fn execute_local(
         None
     };
     let mut presets = decode(&payload)?;
+    let migrated = tx
+        .query_row(
+            "SELECT COUNT(*) FROM imposition_layout_preset_migrations WHERE name=?1",
+            [SEED_MEDIUM_MIGRATION],
+            |row| row.get::<_, u32>(0),
+        )
+        .map_err(error)?
+        > 0;
+    let mut dirty = false;
+    if !migrated {
+        if ensure_medium_preset(&mut presets) {
+            dirty = true;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO imposition_layout_preset_migrations(name) VALUES(?1)",
+            [SEED_MEDIUM_MIGRATION],
+        )
+        .map_err(error)?;
+    }
     if update_catalog(&mut presets, operation, fresh_id)? {
+        dirty = true;
+    }
+    if dirty {
         tx.execute(
             "UPDATE imposition_layout_presets SET payload=?1 WHERE id=1",
             [serde_json::to_string(&presets).map_err(error)?],
@@ -279,7 +340,43 @@ pub(crate) fn initialize_cloud_store(conn: &mut impl Queryable) -> Result<()> {
         id TINYINT UNSIGNED PRIMARY KEY, payload JSON NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
     )
-    .map_err(crate::cloud::store::error)
+    .map_err(crate::cloud::store::error)?;
+    conn.query_drop(
+        "CREATE TABLE IF NOT EXISTS pf_imposition_layout_preset_migrations (
+        name VARCHAR(64) PRIMARY KEY
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+    )
+    .map_err(crate::cloud::store::error)?;
+    let migrated: u64 = conn
+        .exec_first(
+            "SELECT COUNT(*) FROM pf_imposition_layout_preset_migrations WHERE name=?",
+            (SEED_MEDIUM_MIGRATION,),
+        )
+        .map_err(crate::cloud::store::error)?
+        .unwrap_or(0);
+    if migrated == 0 {
+        if let Some(payload) = conn
+            .query_first::<String, _>(
+                "SELECT CAST(payload AS CHAR) FROM pf_imposition_layout_presets WHERE id=1",
+            )
+            .map_err(crate::cloud::store::error)?
+        {
+            let mut presets = decode(&payload)?;
+            if ensure_medium_preset(&mut presets) {
+                conn.exec_drop(
+                    "UPDATE pf_imposition_layout_presets SET payload=? WHERE id=1",
+                    (serde_json::to_string(&presets).map_err(error)?,),
+                )
+                .map_err(crate::cloud::store::error)?;
+            }
+        }
+        conn.exec_drop(
+            "INSERT IGNORE INTO pf_imposition_layout_preset_migrations(name) VALUES(?)",
+            (SEED_MEDIUM_MIGRATION,),
+        )
+        .map_err(crate::cloud::store::error)?;
+    }
+    Ok(())
 }
 
 fn execute_cloud(
@@ -385,13 +482,26 @@ mod tests {
         let first = execute_local(&mut conn, Operation::List, false).unwrap();
         assert!(!first.can_manage);
         assert_eq!(first.presets, defaults());
+        let mut expected_medium = first.presets[0].config.clone();
+        expected_medium.effective_width = 277.0;
+        assert_eq!(first.presets[1].config, expected_medium);
         let mut expected_small = first.presets[0].config.clone();
         expected_small.effective_height = 380.0;
-        assert_eq!(first.presets[1].config, expected_small);
-        let remaining = execute_local(
+        assert_eq!(first.presets[2].config, expected_small);
+        let after_small = execute_local(
             &mut conn,
             Operation::Delete {
                 id: "small".into(),
+                version: 1,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(after_small.presets.len(), 2);
+        let remaining = execute_local(
+            &mut conn,
+            Operation::Delete {
+                id: "medium".into(),
                 version: 1,
             },
             true,
@@ -417,6 +527,47 @@ mod tests {
     }
 
     #[test]
+    fn existing_catalog_without_medium_is_migrated_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE imposition_layout_presets (
+                id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        let legacy: Vec<LayoutPreset> = defaults()
+            .into_iter()
+            .filter(|preset| preset.id != "medium")
+            .collect();
+        conn.execute(
+            "INSERT INTO imposition_layout_presets(id,payload) VALUES(1,?1)",
+            [serde_json::to_string(&legacy).unwrap()],
+        )
+        .unwrap();
+        let migrated = execute_local(&mut conn, Operation::List, true)
+            .unwrap()
+            .presets;
+        assert_eq!(migrated, defaults());
+        let after_delete = execute_local(
+            &mut conn,
+            Operation::Delete {
+                id: "medium".into(),
+                version: 1,
+            },
+            true,
+        )
+        .unwrap()
+        .presets;
+        assert_eq!(after_delete, legacy);
+        assert_eq!(
+            execute_local(&mut conn, Operation::List, true)
+                .unwrap()
+                .presets,
+            legacy
+        );
+    }
+
+    #[test]
     fn editing_is_atomic_versioned_and_preserves_other_presets() {
         let mut conn = Connection::open_in_memory().unwrap();
         let original = execute_local(&mut conn, Operation::List, true)
@@ -431,6 +582,7 @@ mod tests {
         assert_eq!(updated[0].version, 2);
         assert_eq!(updated[0].config.effective_right, 6.0);
         assert_eq!(updated[1], original[1]);
+        assert_eq!(updated[2], original[2]);
         assert!(execute_local(&mut conn, save(&edited), true)
             .unwrap_err()
             .contains("已被修改"));
@@ -467,11 +619,11 @@ mod tests {
         )
         .unwrap()
         .presets;
-        assert_eq!(created.len(), 3);
-        assert_eq!(created[2].name, "三号版");
-        assert_eq!(created[2].version, 1);
-        assert_eq!(created[2].id.len(), 32);
-        assert_eq!(&created[..2], &updated);
+        assert_eq!(created.len(), 4);
+        assert_eq!(created[3].name, "三号版");
+        assert_eq!(created[3].version, 1);
+        assert_eq!(created[3].id.len(), 32);
+        assert_eq!(&created[..3], &updated);
         assert!(execute_local(
             &mut conn,
             Operation::Save(SavePreset {
@@ -515,7 +667,7 @@ mod tests {
                 .unwrap()
                 .presets
                 .len(),
-            2
+            3
         );
     }
 
@@ -525,7 +677,7 @@ mod tests {
         execute_local(&mut conn, Operation::List, true).unwrap();
         let mut legacy = serde_json::to_value(defaults()).unwrap();
         legacy[0]["config"]["spacing"] = serde_json::json!(3.0);
-        legacy[1]["config"]["spacing"] = serde_json::json!(8.0);
+        legacy[2]["config"]["spacing"] = serde_json::json!(8.0);
         conn.execute(
             "UPDATE imposition_layout_presets SET payload=?1 WHERE id=1",
             [serde_json::to_string(&legacy).unwrap()],
@@ -533,7 +685,7 @@ mod tests {
         .unwrap();
 
         let snapshot = execute_local(&mut conn, Operation::List, false).unwrap();
-        assert_eq!(snapshot.presets[1].config.effective_height, 380.0);
+        assert_eq!(snapshot.presets[2].config.effective_height, 380.0);
         let response = serde_json::to_value(&snapshot).unwrap();
         for preset in response["presets"].as_array().unwrap() {
             assert!(preset["config"].get("spacing").is_none());
@@ -588,8 +740,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("presets.sqlite");
         execute_local(&mut Connection::open(&path).unwrap(), Operation::List, true).unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let workers: Vec<_> = ["large", "small"]
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = ["large", "medium", "small"]
             .into_iter()
             .map(|id| {
                 let path = path.clone();
@@ -614,7 +766,7 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 2);
         assert!(results
             .iter()
             .filter_map(|result| result.as_ref().err())

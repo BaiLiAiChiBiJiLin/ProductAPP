@@ -253,6 +253,10 @@ pub struct NestItem {
     /// Pure stroke SVGs must use separate boards from printed/fill artwork.
     #[serde(default)]
     pub line_only: bool,
+    /// True when black stroke-only reference lines coexisted with red/magenta
+    /// cutting contours and were excluded from the nesting polygon.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded_black_ref: bool,
     #[serde(default)]
     pub polygon: Option<Vec<[f64; 2]>>,
 }
@@ -1049,9 +1053,11 @@ fn polygon_area(polygon: &[[f64; 2]]) -> f64 {
 pub struct ImpositionGeometry {
     polygon: Vec<[f64; 2]>,
     line_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excluded_black_ref: bool,
 }
 
-const OUTLINE_DISK_CACHE_VERSION: &str = "v1";
+const OUTLINE_DISK_CACHE_VERSION: &str = "v2";
 const OUTLINE_DISK_CACHE_MAX_FILES: usize = 2_048;
 
 fn outline_disk_cache_dir() -> PathBuf {
@@ -1487,11 +1493,16 @@ fn extract_svg_geometry_profiled(
     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let (polygon, verify_ms) = svg_footprint::extract_profiled(&tree, width_mm, height_mm)?;
+    let (polygon, verify_ms, excluded_black_ref) =
+        svg_footprint::extract_profiled(&tree, width_mm, height_mm)?;
     let line_only = svg_content::is_line_only(&tree);
     let footprint_ms = t2.elapsed().as_secs_f64() * 1000.0;
     Ok((
-        ImpositionGeometry { polygon, line_only },
+        ImpositionGeometry {
+            polygon,
+            line_only,
+            excluded_black_ref,
+        },
         ExtractSubTimings {
             open_ms,
             read_ms,
@@ -1905,6 +1916,7 @@ mod tests {
                 quantity: 3,
                 polygon: Some(geometry.polygon),
                 line_only: geometry.line_only,
+                excluded_black_ref: geometry.excluded_black_ref,
             });
         }
         fs::remove_file(path).unwrap();
@@ -2106,6 +2118,7 @@ mod tests {
                         height_mm: 8.0,
                         quantity: 4,
                         line_only: false,
+                        excluded_black_ref: false,
                         polygon: Some(vec![[1.0, 1.0], [9.0, 1.0], [5.0, 7.0]]),
                     }],
                 },
@@ -2222,6 +2235,7 @@ mod tests {
                     height_mm: 8.0,
                     quantity: 5,
                     line_only: false,
+                    excluded_black_ref: false,
                     polygon: Some(vec![[1.0, 1.0], [9.0, 1.0], [5.0, 7.0]]),
                 }],
             },
@@ -2269,6 +2283,7 @@ mod tests {
                     height_mm: 20.0,
                     quantity: 1,
                     line_only: false,
+                    excluded_black_ref: false,
                     polygon: Some(vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]),
                 },
                 NestItem {
@@ -2277,6 +2292,7 @@ mod tests {
                     height_mm: 20.0,
                     quantity: 2,
                     line_only: false,
+                    excluded_black_ref: false,
                     polygon: Some(vec![[0.0, 0.0], [20.0, 20.0], [20.0, 0.0], [0.0, 20.0]]),
                 },
             ],
@@ -2315,6 +2331,7 @@ mod tests {
                     height_mm: 20.0,
                     quantity: 1,
                     line_only: false,
+                    excluded_black_ref: false,
                     polygon: Some(vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]),
                 },
                 NestItem {
@@ -2323,6 +2340,7 @@ mod tests {
                     height_mm: 20.0,
                     quantity: u32::MAX,
                     line_only: false,
+                    excluded_black_ref: false,
                     polygon: Some(vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]]),
                 },
             ],
@@ -2354,6 +2372,7 @@ mod tests {
                 height_mm: 20.0,
                 quantity: 1,
                 line_only: false,
+                excluded_black_ref: false,
                 polygon: Some(vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]),
             }],
         })
@@ -2402,6 +2421,7 @@ mod tests {
                 height_mm: 40.0,
                 quantity: 1,
                 line_only: false,
+                excluded_black_ref: false,
                 polygon: Some(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]),
             }],
         })

@@ -275,6 +275,7 @@ fn real_job_artwork_does_not_overlap() {
             height_mm: asset.height_mm,
             quantity: quantity(asset),
             line_only: geometry.line_only,
+            excluded_black_ref: geometry.excluded_black_ref,
             polygon: Some(geometry.polygon),
         });
         sources.insert(asset.id.clone(), rasterize_source(asset));

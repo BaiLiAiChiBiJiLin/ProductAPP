@@ -5,7 +5,7 @@ export type Polygon = Array<[number, number]>
 export type Region = { left: number; top: number; right: number; bottom: number }
 export type Bounds = Region
 
-export type PackedImpositionItem = { image: ProductionImage; x: number; y: number; width: number; height: number; rotation?: number; polygon?: Polygon }
+export type PackedImpositionItem = { image: ProductionImage; x: number; y: number; width: number; height: number; rotation?: number; polygon?: Polygon; excludedBlackRef?: boolean }
 export function bounds(item: PackedImpositionItem, rotation: number, x = item.x, y = item.y): Bounds {
   const angle = rotation * Math.PI / 180
   const width = Math.abs(Math.cos(angle)) * item.width + Math.abs(Math.sin(angle)) * item.height
@@ -115,8 +115,10 @@ export class SpatialIndex {
 }
 
 export function isValidPlacement(item: PackedImpositionItem, pageIndex: number, indices: SpatialIndex[], region: Region, spacing: number) {
-  const frame = bounds(item, item.rotation ?? 0)
-  if (frame.left < region.left - 1e-7 || frame.top < region.top - 1e-7 || frame.right > region.right + 1e-7 || frame.bottom > region.bottom + 1e-7) return false
+  if (!item.excludedBlackRef) {
+    const frame = bounds(item, item.rotation ?? 0)
+    if (frame.left < region.left - 1e-7 || frame.top < region.top - 1e-7 || frame.right > region.right + 1e-7 || frame.bottom > region.bottom + 1e-7) return false
+  }
   const polygon = transformedPolygon(item, item.rotation ?? 0)
   const itemBounds = polygonBounds(polygon)
   if (itemBounds.left < region.left - 1e-7 || itemBounds.top < region.top - 1e-7 || itemBounds.right > region.right + 1e-7 || itemBounds.bottom > region.bottom + 1e-7) return false

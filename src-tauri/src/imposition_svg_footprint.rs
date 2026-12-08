@@ -3,9 +3,119 @@
 
 use super::{cross, has_self_intersection, on_segment, polygon_area, svg_outline::sample_path};
 use tiny_skia::Transform;
-use usvg::{ClipPath, Group, Node};
+use usvg::{ClipPath, Color, Group, Node, Paint};
 
 type Ring = Vec<[f64; 2]>;
+
+fn stroke_only_color(path: &usvg::Path) -> Option<Color> {
+    if !path.is_visible() {
+        return None;
+    }
+    if path
+        .fill()
+        .is_some_and(|fill| fill.opacity().get() > 0.0)
+    {
+        return None;
+    }
+    let stroke = path.stroke()?;
+    if stroke.opacity().get() <= 0.0 {
+        return None;
+    }
+    match stroke.paint() {
+        Paint::Color(color) => Some(*color),
+        _ => None,
+    }
+}
+
+/// Red / crimson / magenta / rose cutting-line stroke colors exported by CorelDRAW / AI.
+fn is_red_or_magenta_cut_color(color: Color) -> bool {
+    let (r, g, b) = (color.red as i32, color.green as i32, color.blue as i32);
+    r >= 140 && g <= 95 && r >= g + 70 && r + 35 >= b
+}
+
+/// Pure black or CMYK-converted process black (e.g. #000000, #231815, #231F20, #333333).
+fn is_black_reference_color(color: Color) -> bool {
+    let max_c = color.red.max(color.green).max(color.blue);
+    let min_c = color.red.min(color.green).min(color.blue);
+    max_c <= 65 && max_c - min_c <= 25
+}
+
+fn is_black_reference_path(path: &usvg::Path) -> bool {
+    stroke_only_color(path).is_some_and(is_black_reference_color)
+}
+
+fn scan_stroke_palette(group: &Group, has_red: &mut bool, has_black: &mut bool) {
+    if group.opacity().get() == 0.0 || (*has_red && *has_black) {
+        return;
+    }
+    for child in group.children() {
+        match child {
+            Node::Group(child_group) => scan_stroke_palette(child_group, has_red, has_black),
+            Node::Path(path) => {
+                if let Some(color) = stroke_only_color(path) {
+                    if is_red_or_magenta_cut_color(color) {
+                        *has_red = true;
+                    } else if is_black_reference_color(color) {
+                        *has_black = true;
+                    }
+                }
+            }
+            Node::Text(text) => scan_stroke_palette(text.flattened(), has_red, has_black),
+            _ => {}
+        }
+        if *has_red && *has_black {
+            return;
+        }
+    }
+}
+
+/// Exclude black stroke-only reference lines only when red/magenta cutting outlines
+/// coexist in the same SVG, so pure-black bases without red outlines stay intact.
+fn has_coexisting_black_reference_lines(tree: &usvg::Tree) -> bool {
+    let (mut has_red, mut has_black) = (false, false);
+    scan_stroke_palette(tree.root(), &mut has_red, &mut has_black);
+    has_red && has_black
+}
+
+fn stroke_black_reference_paths(
+    group: &Group,
+    transform: Transform,
+    coverage: &mut tiny_skia::Pixmap,
+) {
+    if group.opacity().get() == 0.0 {
+        return;
+    }
+    let paint = tiny_skia::Paint::default();
+    for child in group.children() {
+        match child {
+            Node::Group(child_group) => stroke_black_reference_paths(child_group, transform, coverage),
+            Node::Path(path) if is_black_reference_path(path) => {
+                let Some(stroke) = path.stroke() else {
+                    continue;
+                };
+                let pt = transform.pre_concat(path.abs_transform());
+                let scale = pt.sx.hypot(pt.ky).max(pt.kx.hypot(pt.sy)).max(1.0);
+                let width = (stroke.width().get() * scale)
+                    .max((VERIFY_EDGE_TOLERANCE_MM * 2.0 * VERIFY_PIXELS_PER_MM) as f32)
+                    + 2.0;
+                coverage.stroke_path(
+                    path.data(),
+                    &paint,
+                    &tiny_skia::Stroke {
+                        width,
+                        line_join: tiny_skia::LineJoin::Round,
+                        line_cap: tiny_skia::LineCap::Round,
+                        ..Default::default()
+                    },
+                    pt,
+                    None,
+                );
+            }
+            Node::Text(text) => stroke_black_reference_paths(text.flattened(), transform, coverage),
+            _ => {}
+        }
+    }
+}
 
 fn append_unique(rings: &mut Vec<Ring>, candidates: &[Ring]) -> Result<(), String> {
     let mut points: usize = rings.iter().map(Vec::len).sum();
@@ -56,6 +166,7 @@ fn collect(
     group: &Group,
     mm: Transform,
     ancestor_clip: Option<&[Ring]>,
+    exclude_black_ref: bool,
     rings: &mut Vec<Ring>,
     vectors: &mut Vec<Ring>,
 ) -> Result<(), String> {
@@ -89,7 +200,7 @@ fn collect(
     };
     for child in group.children() {
         match child {
-            Node::Group(group) => collect(group, mm, active_clip, rings, vectors)?,
+            Node::Group(group) => collect(group, mm, active_clip, exclude_black_ref, rings, vectors)?,
             Node::Path(path)
                 if path.is_visible()
                     && (path.fill().is_some_and(|fill| fill.opacity().get() > 0.0)
@@ -97,6 +208,9 @@ fn collect(
                             .stroke()
                             .is_some_and(|stroke| stroke.opacity().get() > 0.0)) =>
             {
+                if exclude_black_ref && is_black_reference_path(path) {
+                    continue;
+                }
                 let paths = sample_path(path, mm.pre_concat(path.abs_transform()))?;
                 // Candidates come from actual visible artwork, never a clip
                 // definition or an element name such as a product-specific ID.
@@ -135,7 +249,14 @@ fn collect(
                     )?;
                 }
             }
-            Node::Text(text) => collect(text.flattened(), mm, active_clip, rings, vectors)?,
+            Node::Text(text) => collect(
+                text.flattened(),
+                mm,
+                active_clip,
+                exclude_black_ref,
+                rings,
+                vectors,
+            )?,
             _ => {}
         }
     }
@@ -413,6 +534,7 @@ fn can_verify_render<'a>(
     group: &'a Group,
     transform: Transform,
     active_clip: Option<(&'a ClipPath, Transform)>,
+    exclude_black_ref: bool,
     budget: &mut RenderBudget,
     decoded_images: &mut Vec<DecodedVerifyImage<'a>>,
 ) -> bool {
@@ -467,7 +589,14 @@ fn can_verify_render<'a>(
         }
         match node {
             Node::Group(child) => {
-                if !can_verify_render(child, transform, next_clip, budget, decoded_images) {
+                if !can_verify_render(
+                    child,
+                    transform,
+                    next_clip,
+                    exclude_black_ref,
+                    budget,
+                    decoded_images,
+                ) {
                     return false;
                 }
             }
@@ -477,6 +606,7 @@ fn can_verify_render<'a>(
                     text.flattened(),
                     transform,
                     next_clip,
+                    exclude_black_ref,
                     budget,
                     decoded_images,
                 ) {
@@ -484,6 +614,9 @@ fn can_verify_render<'a>(
                 }
             }
             Node::Path(path) if path.is_visible() => {
+                if exclude_black_ref && is_black_reference_path(path) {
+                    continue;
+                }
                 budget.has_visible_path = true;
                 if path
                     .fill()
@@ -537,7 +670,13 @@ fn can_verify_render<'a>(
     true
 }
 
-fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, height_mm: f64) -> bool {
+fn rendered_artwork_fits(
+    tree: &usvg::Tree,
+    outline: &Ring,
+    width_mm: f64,
+    height_mm: f64,
+    exclude_black_ref: bool,
+) -> bool {
     let width = (width_mm * VERIFY_PIXELS_PER_MM).ceil();
     let height = (height_mm * VERIFY_PIXELS_PER_MM).ceil();
     if !width.is_finite()
@@ -563,6 +702,7 @@ fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, heigh
         tree.root(),
         transform,
         None,
+        exclude_black_ref,
         &mut budget,
         &mut decoded_images,
     ) || budget.images == 0
@@ -650,6 +790,9 @@ fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, heigh
         Transform::identity(),
         None,
     );
+    if !direct_ok && exclude_black_ref {
+        stroke_black_reference_paths(tree.root(), transform, &mut coverage);
+    }
     if raster_coverage_fits(&artwork, &coverage) {
         return true;
     }
@@ -661,6 +804,9 @@ fn rendered_artwork_fits(tree: &usvg::Tree, outline: &Ring, width_mm: f64, heigh
     {
         artwork.fill(tiny_skia::Color::TRANSPARENT);
         resvg::render(tree, transform, &mut artwork.as_mut());
+        if exclude_black_ref {
+            stroke_black_reference_paths(tree.root(), transform, &mut coverage);
+        }
         return raster_coverage_fits(&artwork, &coverage);
     }
     false
@@ -692,6 +838,7 @@ fn verified_vector_outline(
     fallback: &Ring,
     width_mm: f64,
     height_mm: f64,
+    exclude_black_ref: bool,
 ) -> (Option<Ring>, f64) {
     let fallback_area = polygon_area(fallback);
     // An enclosing vector must contain every other visible vector. Start at
@@ -719,28 +866,29 @@ fn verified_vector_outline(
         return (None, 0.0);
     }
     let t_verify = std::time::Instant::now();
-    let ok = rendered_artwork_fits(tree, candidate, width_mm, height_mm);
+    let ok = rendered_artwork_fits(tree, candidate, width_mm, height_mm, exclude_black_ref);
     let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
     (ok.then(|| candidate.clone()), verify_ms)
 }
 
 #[cfg(test)]
 pub fn extract(tree: &usvg::Tree, width_mm: f64, height_mm: f64) -> Result<Ring, String> {
-    extract_profiled(tree, width_mm, height_mm).map(|(ring, _)| ring)
+    extract_profiled(tree, width_mm, height_mm).map(|(ring, _, _)| ring)
 }
 
 pub fn extract_profiled(
     tree: &usvg::Tree,
     width_mm: f64,
     height_mm: f64,
-) -> Result<(Ring, f64), String> {
+) -> Result<(Ring, f64, bool), String> {
     let mm = Transform::from_scale(
         width_mm as f32 / tree.size().width(),
         height_mm as f32 / tree.size().height(),
     );
+    let exclude_black_ref = has_coexisting_black_reference_lines(tree);
     let mut rings = Vec::new();
     let mut vectors = Vec::new();
-    collect(tree.root(), mm, None, &mut rings, &mut vectors)?;
+    collect(tree.root(), mm, None, exclude_black_ref, &mut rings, &mut vectors)?;
     let mut rings: Vec<_> = rings
         .into_iter()
         .map(|ring| clip_to_frame(ring, width_mm, height_mm))
@@ -775,9 +923,15 @@ pub fn extract_profiled(
     // separate hanging-hole ring. One contour cannot represent disconnected
     // pieces: enclose all components instead of keeping only the little hole.
     // Complete enclosing cut paths keep their original concavities above.
-    let (verified, verify_ms) =
-        verified_vector_outline(tree, &vectors, &fallback, width_mm, height_mm);
-    Ok((verified.unwrap_or(fallback), verify_ms))
+    let (verified, verify_ms) = verified_vector_outline(
+        tree,
+        &vectors,
+        &fallback,
+        width_mm,
+        height_mm,
+        exclude_black_ref,
+    );
+    Ok((verified.unwrap_or(fallback), verify_ms, exclude_black_ref))
 }
 
 #[cfg(test)]
@@ -1026,5 +1180,32 @@ mod tests {
             .iter()
             .all(|p| p[0] >= 0. && p[1] >= 0. && p[0] <= 30. && p[1] <= 30.));
         assert!(!has_self_intersection(&ring));
+    }
+
+    #[test]
+    fn protruding_black_reference_line_is_excluded_when_red_cutline_exists() {
+        for black_stroke in ["#000000", "#231815", "#231F20"] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path id="red-cut" d="M5 10H25V38H5Z" fill="none" stroke="#E5007F" stroke-width="0.2"/><path id="black-clip" d="M11 1H19V34H11Z" fill="none" stroke="{black_stroke}" stroke-width="0.2"/></svg>"##
+            );
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let (ring, _, excluded) = extract_profiled(&tree, 30.0, 40.0).unwrap();
+            assert!(excluded, "expected black reference stroke {black_stroke} to be excluded");
+            let min_y = ring.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            assert!(
+                (min_y - 10.0).abs() < 1e-5,
+                "protruding black clip should not pull min_y up to 1.0, got {min_y}"
+            );
+            assert!((polygon_area(&ring) - 560.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn pure_black_base_without_red_cutline_is_never_excluded() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><path d="M2 2H28V20H2Z" fill="none" stroke="#000000" stroke-width="0.2"/></svg>"##;
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let (ring, _, excluded) = extract_profiled(&tree, 30.0, 30.0).unwrap();
+        assert!(!excluded);
+        assert!((polygon_area(&ring) - 468.0).abs() < 1e-4);
     }
 }

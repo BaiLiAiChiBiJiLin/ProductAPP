@@ -614,6 +614,7 @@ fn run_fixture(dir: &Path, quantities: bool) {
                 1
             },
             line_only: a.line_only,
+            excluded_black_ref: false,
             polygon: Some(a.polygon.clone()),
         })
         .collect::<Vec<_>>();
@@ -756,6 +757,7 @@ fn real_result_validation_rejects_an_empty_success() {
         height_mm: 20.0,
         quantity: 1,
         line_only: false,
+        excluded_black_ref: false,
         polygon: None,
     }];
     assert_real_result(&result, &items, (0, 0, 0, 0, 0));
@@ -787,6 +789,7 @@ fn real_result_validation_rejects_missing_qt_copies() {
         height_mm: 20.0,
         quantity: 2,
         line_only: false,
+        excluded_black_ref: false,
         polygon: None,
     }];
     assert_real_result(&result, &items, (0, 0, 0, 0, 0));
@@ -864,7 +867,7 @@ fn export_real_source_nesting_request() {
             "widthMm": width_mm, "heightMm": height_mm, "vertices": geometry.polygon.len(),
             "lineOnly": geometry.line_only}));
         items.push(NestItem { id: asset.id.clone(), width_mm, height_mm, quantity,
-            line_only: geometry.line_only, polygon: Some(geometry.polygon) });
+            line_only: geometry.line_only, excluded_black_ref: geometry.excluded_black_ref, polygon: Some(geometry.polygon) });
     }
     let mut payload = request(items, "local-tools");
     payload.spacing_mm = gap;
@@ -893,6 +896,7 @@ fn contour_metrics_do_not_flag_rotated_bbox_only_overlap() {
             height_mm: 20.0,
             quantity: 1,
             line_only: false,
+            excluded_black_ref: false,
             polygon: Some(polygon.clone()),
         },
         NestItem {
@@ -901,6 +905,7 @@ fn contour_metrics_do_not_flag_rotated_bbox_only_overlap() {
             height_mm: 20.0,
             quantity: 1,
             line_only: false,
+            excluded_black_ref: false,
             polygon: Some(polygon),
         },
     ];

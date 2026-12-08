@@ -118,7 +118,8 @@ def _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only):
         round(float(args.gap), 6), round(float(args.margin), 6),
         round(float(args.resolution), 6), int(args.seed), int(args.runs), int(args.lookahead),
         bool(allow_base_mixing), bool(line_only),
-        [[s["digest"], int(q), bool(s.get("line_only", False))] for s, q in zip(srcs, group_quantities)],
+        [[s["digest"], int(q), bool(s.get("line_only", False)), bool(s.get("excluded_black_ref", False))]
+         for s, q in zip(srcs, group_quantities)],
     ]
     raw = json.dumps(payload, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()[:24]
@@ -181,18 +182,25 @@ def _source(item, index, cache):
         raise ValueError("真实轮廓自交或退化，未参与拼版")
     # A frame is used only at board edges. Transparent corners do not become
     # obstacles between products, so opposite rotations can still interlock.
-    frame = box(0, 0, width, height)
-    if not frame.buffer(1e-7).covers(poly):
+    # When black reference lines protruding past the red cutting contour were
+    # excluded, clamp effective-area edge checks to the red contour's tight
+    # bounds while keeping render_frame for exact canvas/PDF placement coords.
+    render_frame = box(0, 0, width, height)
+    if not render_frame.buffer(1e-7).covers(poly):
         raise ValueError("真实轮廓超出图片毫米尺寸，未参与拼版")
-    encoded = json.dumps([points, width, height], separators=(",", ":")).encode()
+    excluded_black_ref = item.get("excludedBlackRef") is True
+    frame = box(*poly.bounds) if excluded_black_ref else render_frame
+    encoded_payload = [points, width, height, True] if excluded_black_ref else [points, width, height]
+    encoded = json.dumps(encoded_payload, separators=(",", ":")).encode()
     digest = hashlib.sha256(encoded).hexdigest()
     filename = cache / (digest + ".json")
     if not filename.exists():
         filename.write_bytes(encoded)
     return dict(i=index, id=ident, name=ident, file=filename, poly=poly, polygon=points,
-                frame=frame, width=width, height=height, area=poly.area,
+                frame=frame, render_frame=render_frame, width=width, height=height, area=poly.area,
                 quantity=int(item.get("quantity", 1)), digest=digest,
-                line_only=item.get("lineOnly") is True)
+                line_only=item.get("lineOnly") is True,
+                excluded_black_ref=excluded_black_ref)
 
 
 def _validate_boards(srcs, boards, width, height, gap, allow_base_mixing=False, validated_cache=None):
@@ -478,7 +486,7 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
             ident = source["id"]
             frame_key = (source["digest"], p["angle"])
             if frame_key not in frame_origins:
-                frame = affinity.rotate(source["frame"], p["angle"], origin=(0, 0))
+                frame = affinity.rotate(source.get("render_frame", source["frame"]), p["angle"], origin=(0, 0))
                 frame_origins[frame_key] = frame.bounds[:2]
             min_x, min_y = frame_origins[frame_key]
             placements.append(dict(id=_qt_id(ident, counts[ident]), sheetIndex=sheet_index,
