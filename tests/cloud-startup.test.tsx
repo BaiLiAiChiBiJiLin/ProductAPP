@@ -8,7 +8,8 @@ vi.mock('../src/modules/schematic/services/sharedTransferService', () => ({ init
 vi.mock('../src/modules', () => ({
   orderModule: { id: 'order' }, imageEditModule: { id: 'edit' }, schematicModule: { id: 'schematic' },
   schematicReviewModule: { id: 'schematic-review' }, impositionModule: { id: 'imposition' }, progressModule: { id: 'progress' },
-  SchematicReviewPage: () => null, ImpositionPage: () => null,
+  acrylicCamModule: { id: 'acrylic-cam' },
+  SchematicReviewPage: () => null, ImpositionPage: () => null, AcrylicCamPage: () => null,
 }))
 vi.mock('../src/modules/schematic/SchematicPage', () => ({ default: () => <div>业务页面已加载</div> }))
 vi.mock('../src/modules/settings/SettingsModal', () => ({ default: () => null }))

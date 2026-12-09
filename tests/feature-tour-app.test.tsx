@@ -10,7 +10,8 @@ vi.mock('../src/modules/schematic/services/sharedTransferService', () => ({ init
 vi.mock('../src/modules', () => ({
   orderModule: { id: 'order', label: '订单' }, imageEditModule: { id: 'edit', label: '图片编辑' }, schematicModule: { id: 'schematic', label: '示意图' },
   schematicReviewModule: { id: 'schematic-review', label: '审核' }, impositionModule: { id: 'imposition', label: '拼版' }, progressModule: { id: 'progress', label: '进度' },
-  SchematicReviewPage: () => null, ImpositionPage: () => null,
+  acrylicCamModule: { id: 'acrylic-cam', label: '切割在线编程' },
+  SchematicReviewPage: () => null, ImpositionPage: () => null, AcrylicCamPage: () => null,
 }))
 vi.mock('../src/modules/schematic/SchematicPage', () => ({ default: () => <div>编辑器已准备好</div> }))
 vi.mock('../src/modules/settings/SettingsModal', () => ({ default: () => null }))

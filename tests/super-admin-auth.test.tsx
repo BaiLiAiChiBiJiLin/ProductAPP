@@ -37,9 +37,11 @@ vi.mock('../src/modules', () => ({
   schematicModule: { id: 'schematic', label: '生成示意图' },
   schematicReviewModule: { id: 'schematic-review', label: '示意图审核' },
   impositionModule: { id: 'imposition', label: '生产拼版' },
+  acrylicCamModule: { id: 'acrylic-cam', label: '切割在线编程' },
   progressModule: { id: 'progress', label: '进度' },
   SchematicReviewPage: () => null,
   ImpositionPage: () => null,
+  AcrylicCamPage: () => null,
 }))
 vi.mock('../src/modules/schematic/SchematicPage', () => ({
   default: ({ isAdmin }: { isAdmin?: boolean }) => <div>{isAdmin ? '业务页面已加载(超管)' : '业务页面已加载(普通)'}</div>,
