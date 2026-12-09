@@ -16,11 +16,13 @@ const visibleFinishLines = (value: string | undefined) => {
     for (const part of parts) {
       const trimmed = part.trim()
       if (!trimmed) continue
-      const words = trimmed.split(/\s+/)
+      // Saved sticker snapshots can contain the label prejoined with material.
+      const label = trimmed.replace(/\bMatte Fine Glitter Film$/i, 'Star Illusion Film')
+      const words = label.split(/\s+/)
       if (isHiddenAttributeValue(words.slice(-3).join(' '))) {
         const visible = words.slice(0, -3).join(' ').trim()
         if (visible) lines.push(visible)
-      } else lines.push(trimmed)
+      } else lines.push(label)
     }
   }
   return lines

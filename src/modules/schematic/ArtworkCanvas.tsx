@@ -101,9 +101,12 @@ const Artwork = memo(function Artwork({ item, asset, batchId, visualScale = 1, s
     if (selected && nodeRef.current) transformerRef.current?.nodes([nodeRef.current])
   }, [selected, image, interactive])
   if (!image) return <Text x={displayItem.x - displayItem.w / 2} y={displayItem.y} width={displayItem.w} text={failed ? '图片加载失败' : '加载图片…'} fontSize={12} fill="#64748b" />
+  const paintScale = Math.min(displayItem.w / image.naturalWidth, displayItem.h / image.naturalHeight)
+  const paintWidth = image.naturalWidth * paintScale
+  const paintHeight = image.naturalHeight * paintScale
   return <>{displayItem.caption && !displayItem.captionHidden && <Text listening={interactive} onClick={event => { event.cancelBubble = true; onSelectCaption?.({ kind: 'caption', id: item.id }) }} onTap={event => { event.cancelBubble = true; onSelectCaption?.({ kind: 'caption', id: item.id }) }} stroke={editorSelection?.kind === 'caption' && editorSelection.id === item.id ? '#2563eb' : undefined} strokeWidth={0.3} x={displayItem.captionAlign === 'left' ? displayItem.x - displayItem.w / 2 : displayItem.x - displayItem.w / 2 - 8} y={displayItem.y - displayItem.h / 2 - 20} width={displayItem.captionAlign === 'left' ? displayItem.w : displayItem.w + 16} text={displayItem.caption} align={displayItem.captionAlign ?? 'center'} fontSize={displayItem.captionFontSize ?? 10} fill={item.captionColor ?? '#e11d48'}/>}
-    <KonvaImage ref={nodeRef} name="schematic-artwork" id={item.id} image={image} x={displayItem.x} y={displayItem.y} width={displayItem.w} height={displayItem.h}
-      scaleX={displayItem.mirrorX ? -1 : 1} offsetX={displayItem.w / 2} offsetY={displayItem.h / 2} rotation={displayItem.rotation} draggable={interactive}
+    <KonvaImage ref={nodeRef} name="schematic-artwork" id={item.id} image={image} x={displayItem.x} y={displayItem.y} width={paintWidth} height={paintHeight}
+      scaleX={displayItem.mirrorX ? -1 : 1} scaleY={displayItem.mirrorY ? -1 : 1} offsetX={paintWidth / 2} offsetY={paintHeight / 2} rotation={displayItem.rotation} draggable={interactive}
       onClick={event => { if (!interactive) return; event.cancelBubble = true; onSelect(item.id) }} onTap={event => { if (!interactive) return; event.cancelBubble = true; onSelect(item.id) }} onDragStart={() => interactive && onSelect(item.id)}
       onContextMenu={event => { if (!interactive || !onContextMenu) return; event.evt.preventDefault(); event.cancelBubble = true; onSelect(item.id); onContextMenu(item.id, { x: event.evt.clientX, y: event.evt.clientY }) }}
       onDragMove={event => { const next = constrainInsideGroup(constrain({ ...item, ...event.target.position() }, bounds), groupBounds); event.target.position(next); onPreviewChange(next) }}

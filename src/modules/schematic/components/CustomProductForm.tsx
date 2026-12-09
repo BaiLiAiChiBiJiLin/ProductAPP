@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { Fragment, useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { AutoComplete, Button, InputNumber } from 'antd'
 import Loading from '../../../components/Loading'
 import { customAttributes, customImages, emptyCustomProduct, listCustomProducts, loadCustomProductConfig, addCustomProductName, type CustomProductName, type CustomProduct } from '../services/customProductService'
@@ -6,8 +6,8 @@ import type { ProductConfig } from '../services/productConfigService'
 import ProductOptionField from './ProductOptionField'
 import { applyAttributeImages, applyAttributeValues, availableOptionValues, dependentOptionNames } from '../services/productOptionRules'
 
-type Props = { draft: CustomProduct; onDraftChange: Dispatch<SetStateAction<CustomProduct>>; productLocked?: boolean }
-export default function CustomProductForm({ draft, onDraftChange: setDraft, productLocked = false }: Props) {
+type Props = { draft: CustomProduct; onDraftChange: Dispatch<SetStateAction<CustomProduct>>; productLocked?: boolean; renderBackMirror?: (attributes: Record<string, string>, catalog: ProductConfig) => ReactNode }
+export default function CustomProductForm({ draft, onDraftChange: setDraft, productLocked = false, renderBackMirror }: Props) {
   const [presets, setPresets] = useState<CustomProductName[]>([])
   const [catalog, setCatalog] = useState<ProductConfig>()
   const [loading, setLoading] = useState(true)
@@ -69,7 +69,7 @@ export default function CustomProductForm({ draft, onDraftChange: setDraft, prod
           return <Fragment key={option.name}>{index === accessoryIndex && quantityField}{values.length ? <ProductOptionField option={option} values={values} value={attributes[option.name]} imageOverride={images[option.name]} disabled={saving}
             onChange={(value, image) => changeOption(option.name, value, image)}/> : null}</Fragment>
         })}
-
+        {catalog && renderBackMirror?.(attributes, catalog)}
       </div>
     </>}
     {error && <div className="product-config-error" role="alert">{error}<Button type="link" disabled={saving || loading} onClick={() => setReload(value => value + 1)}>重新读取</Button></div>}

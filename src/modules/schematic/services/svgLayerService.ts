@@ -3,7 +3,7 @@ export type SourceLayerRole = 'front' | 'window' | 'back' | ''
 export type SourceLayerRoleImage = { nodeId?: string; layerRole?: string }
 export type SvgLayerPlan = { remove: number[]; reveal: number[] }
 
-type SvgNode = {
+export type SvgNode = {
   start: number
   openEnd: number
   end: number
@@ -28,7 +28,7 @@ function decodeXml(value: string): string {
   })
 }
 
-function parseNodes(svg: string): SvgNode[] {
+export function parseNodes(svg: string): SvgNode[] {
   // Preserve original XML instead of serializing a DOM: transforms, namespace
   // prefixes, authored coordinates and embedded resource bytes stay untouched.
   const tokens = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<\/?[A-Za-z_][\w:.-]*(?:[^<>"']|"[^"]*"|'[^']*')*>/g
@@ -216,7 +216,7 @@ function containsCutline(node: SvgNode): boolean {
   return isCutline(node) || node.children.some(containsCutline)
 }
 
-function revealTag(tag: string): string {
+export function revealTag(tag: string): string {
   const style = /\bstyle\s*=\s*(?:"[^"]*"|'[^']*')/i
   const visibility = 'display:inline!important;visibility:visible!important'
   const existing = tag.match(style)?.[0]

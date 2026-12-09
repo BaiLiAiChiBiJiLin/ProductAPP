@@ -19,6 +19,19 @@ const attr = (asset: Asset, keys: string[]) => {
   return key ? String(values[key] ?? '').trim() : ''
 }
 
+export function isPaperProduct(asset: Asset) {
+  const names = [asset.productName, asset.productId, attr(asset, ['Material', '材质']), attr(asset, ['Finish', '工艺', '表面'])]
+  return names.some(value => /\bpaper\b|\bcup[\s_-]*sleeves?\b|纸质|纸制|纸卡|贺卡|纸杯套/i.test(value ?? ''))
+}
+
+export function isKeychainProduct(asset: Asset) {
+  return /key[\s_-]*chains?|钥匙扣/i.test(`${asset.productName ?? ''} ${asset.productId ?? ''}`)
+}
+
+export function stickerFinishName(value: string) {
+  return /^(?:matte fine glitter film|star illusion film|细闪贴纸)$/i.test(value.trim()) ? 'Star Illusion Film' : value
+}
+
 let finishLookup: FinishLookup = new Map()
 
 /** Install the compact local-cache index before a batch is paginated. */
@@ -91,7 +104,9 @@ export function detailsForAsset(asset: Asset, configs: ProductConfig[] = []): Im
   const finishValues = [material, ...productionValues, finish]
     .flatMap(value => value.split('/').map(part => part.trim()).filter(Boolean))
     .filter(value => !isHiddenAttributeValue(value))
-  const uniqueFinishValues = [...new Map(finishValues.map(value => [normalize(value), value])).values()]
+  const displayValues = /stickers?|贴纸/i.test(`${asset.productName ?? ''} ${asset.productId}`)
+    ? finishValues.map(stickerFinishName) : finishValues
+  const uniqueFinishValues = [...new Map(displayValues.map(value => [normalize(value), value])).values()]
   // Keep the long-standing sticker footer (material + process on one line)
   // when it has only those two legacy values. New public product values are
   // kept on separate lines so the red footer stays readable and bottom-aligned.

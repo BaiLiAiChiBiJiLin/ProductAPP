@@ -1,52 +1,54 @@
-/**
- * Back artwork is normally the first image element in document order,
- * regardless of layer names. For assets marked with a shared color window,
- * keep the back and window image elements together. Preserve original XML,
- * ancestor transforms, defs and cutlines. Mirroring belongs to Item.mirrorX
- * in the canvas/export, not this SVG.
- */
+import { parseNodes, revealTag, type SvgNode } from './svgLayerService.ts'
+
+/** Select back artwork while retaining definitions, cutlines and source transforms. */
 export function backLayerSvg(svg: string, fitFirstImage = false, sourceImages?: readonly { layerRole?: string }[]): string {
-  // Tokenize XML tags without interpreting quoted attribute contents as markup.
-  // Comments/CDATA/processing instructions are consumed whole and never counted.
-  const tokens = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<\/?[A-Za-z_][\w:.-]*(?:[^<>"']|"[^"]*"|'[^']*')*>/g
-  const images: Array<{ start: number; end: number }> = []
-  let openImage: number | undefined
-  for (const match of svg.matchAll(tokens)) {
-    const tag = match[0]
-    if (/^<(?:[\w.-]+:)?image(?=[\s/>])/.test(tag)) {
-      if (/\/\s*>$/.test(tag)) images.push({ start: match.index, end: match.index + tag.length })
-      else openImage = match.index
-    } else if (/^<\/(?:[\w.-]+:)?image\s*>$/.test(tag) && openImage !== undefined) {
-      images.push({ start: openImage, end: match.index + tag.length })
-      openImage = undefined
+  const nodes = parseNodes(svg)
+  const images = nodes.filter(node => node.tag === 'image' && !node.resource)
+  if (!images.length) return svg
+
+  const roles = sourceImages?.length === images.length ? sourceImages.map(image => image.layerRole) : []
+  const explicitBack = roles.indexOf('back')
+  const backIndex = explicitBack >= 0 ? explicitBack : 0
+  const first = images[backIndex]
+  const kept = images.filter((_image, index) => index === backIndex || roles[index] === 'window'
+    || (!roles[index] && roles.length === 3 && index === 1 && explicitBack < 0))
+  const patches = images.filter(image => !kept.includes(image)).map(image => ({ start: image.start, end: image.end, text: '' }))
+  const visible = new Set<SvgNode>()
+  for (const image of kept) {
+    for (let node: SvgNode | undefined = image; node; node = node.parent) {
+      const style = node.attributes.get('style') ?? ''
+      if (node.attributes.get('display') === 'none' || /^(?:hidden|collapse)$/.test(node.attributes.get('visibility') ?? '')
+        || /(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))/i.test(style)) visible.add(node)
     }
   }
-  const roleAt = (index: number) => sourceImages?.[index]?.layerRole || (sourceImages?.length === 3
-    ? index === 0 ? 'back' : index === 1 ? 'window' : index === 2 ? 'front' : ''
-    : sourceImages?.length === 2 ? index === 0 ? 'back' : index === 1 ? 'front' : '' : '')
-  const roleAware = sourceImages?.length === images.length && sourceImages.some((_image, index) => roleAt(index) === 'window')
-  const kept = new Set(images.flatMap((_, index) => (roleAware
-    ? roleAt(index) === 'back' || roleAt(index) === 'window'
-    : index === 0) ? [index] : []))
-  let result = svg
-  for (let index = images.length - 1; index >= 0; index--) {
-    if (kept.has(index)) continue
-    const { start, end } = images[index]
-    result = result.slice(0, start) + result.slice(end)
+  const root = nodes[0]
+  const crop = fitFirstImage && kept.length === 1 ? standeeBackViewport(first, root) : undefined
+  const rootHidden = crop ? visible.delete(root) : false
+  for (const node of visible) {
+    patches.push({ start: node.start, end: node.openEnd, text: revealTag(svg.slice(node.start, node.openEnd)) })
   }
-  if (!fitFirstImage || !images.length) return result
-  // A standee back keeps the first image but removes the other image layers.
-  // Crop the child viewBox to that image's authored rectangle so its visible
-  // artwork does not occupy only a small portion of the original full-sheet
-  // viewport. The caller still controls the final item box and mirror.
-  const firstKeptIndex = images.findIndex((_image, index) => kept.has(index))
-  const firstTag = svg.slice(images[firstKeptIndex < 0 ? 0 : firstKeptIndex].start, images[firstKeptIndex < 0 ? 0 : firstKeptIndex].end)
-  const number = (name: string) => {
-    const value = firstTag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i'))?.[1]
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : undefined
+  if (crop) {
+    const [x, y, width, height] = crop
+    let opening = svg.slice(root.start, root.openEnd)
+    if (root.attributes.get('viewbox')) opening = opening.replace(/\sviewBox\s*=\s*(?:"[^"]*"|'[^']*')/i, '')
+    opening = opening.replace(/\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
+    opening = opening.replace(/>$/, ` width="${width}" height="${height}" viewBox="${x} ${y} ${width} ${height}">`)
+    patches.push({ start: root.start, end: root.openEnd, text: rootHidden ? revealTag(opening) : opening })
   }
-  const x = number('x'), y = number('y'), width = number('width'), height = number('height')
-  if ([x, y, width, height].some(value => value === undefined || value <= 0)) return result
-  return result.replace(/(<svg\b[^>]*\bviewBox\s*=\s*["'])[^"']+(["'])/i, `$1${x} ${y} ${width} ${height}$2`)
+  let output = svg
+  for (const { start, end, text } of patches.sort((a, b) => b.start - a.start)) output = output.slice(0, start) + text + output.slice(end)
+  return output
+}
+
+function standeeBackViewport(image: SvgNode, root: SvgNode) {
+  // These coordinates share root user space only when there is no intervening
+  // viewport or transform. Preserve the authored viewport on layered designs.
+  for (let node: SvgNode | undefined = image; node; node = node.parent) {
+    if (node.attributes.has('transform') || (node.tag === 'svg' && node !== root)) return
+  }
+  const x = Number(image.attributes.get('x') ?? 0)
+  const y = Number(image.attributes.get('y') ?? 0)
+  const width = Number(image.attributes.get('width'))
+  const height = Number(image.attributes.get('height'))
+  if ([x, y, width, height].every(Number.isFinite) && width > 0 && height > 0) return [x, y, width, height]
 }

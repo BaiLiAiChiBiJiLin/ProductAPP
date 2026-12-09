@@ -32,6 +32,17 @@ function assertLayout(pages) {
 }
 const allIds = pages => pages.flatMap(page => page.items.map(item => item.id)).sort()
 
+test('widening a standee block grows the main artwork in proportion', () => {
+  const page = fixture(1, 1, 160, { productKey: 'acrylic standees' })
+  const group = page.imageGroups[0]
+  const resized = resizeImageGroup(page, group.id, { ...group, width: column * 2, height: 250 }, defaultLayoutBounds)
+  const [before] = page.items
+  const [after] = resized.items
+  assert.ok(after.w > before.w)
+  close(after.w / after.h, before.w / before.h)
+  assert.deepEqual(after.rulerHeightRange, before.rulerHeightRange)
+})
+
 test('horizontal handles snap to one, two and three columns while vertical sizing stays continuous', () => {
   const group = fixture().imageGroups[0]
   for (const [width, expected] of [[column * 1.1, column], [column * 1.7, column * 2 + GROUP_GAP], [fullWidth - 10, fullWidth]]) {

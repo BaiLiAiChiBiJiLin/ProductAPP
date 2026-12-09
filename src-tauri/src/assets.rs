@@ -112,6 +112,8 @@ pub struct Asset {
     pub attributes: BTreeMap<String, String>,
     #[serde(default)]
     pub attribute_images: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_mirror_x: Option<bool>,
     #[serde(default)]
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1233,6 +1235,7 @@ pub fn import_with_stage_workers(
                 note_image: String::new(),
                 note_images: Some(Vec::new()),
                 attributes_confirmed: false,
+                back_mirror_x: None,
                 finish_match_disabled: false,
                 product_group_id: String::new(),
                 product_group_color: String::new(),

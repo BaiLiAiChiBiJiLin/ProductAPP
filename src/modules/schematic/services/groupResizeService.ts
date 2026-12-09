@@ -79,17 +79,26 @@ function resizeContent(page: Page, group: ImageGroup, rect: GroupRect, scales?: 
     return Math.min(cell.width < oldCell.width - EPS ? Math.max(1, cell.width - GROUP_GAP * 2) / Math.max(1, footprints[index].width) : 1,
       cell.height < oldCell.height - EPS ? Math.max(1, cell.height - top - bottom) / Math.max(1, footprints[index].height) : 1)
   }))
+  const growStandee = /standees?|立牌/i.test(group.productKey ?? '') && Math.max(sx, sy) > 1 + EPS && shrink === 1
+  const factor = growStandee ? Math.max(1, Math.min(Math.max(sx, sy), ...members.flatMap((item, index) => {
+    if (item.caption?.toLowerCase() === 'base') return []
+    const cell = byCell.get(item.id)?.after ?? rect
+    const top = item.caption && !item.captionHidden ? 23 : 14
+    const bottom = group.details?.finish ? 16 : item.note ? 14 : GROUP_GAP
+    return [(cell.width - 2 * GROUP_GAP) / footprints[index].width, (cell.height - top - bottom) / footprints[index].height]
+  }))) : shrink
   const resized = new Map(members.map((item, index) => {
     const pair = byCell.get(item.id)
     const oldCell = pair?.before ?? group, cell = pair?.after ?? rect
-    const halfW = footprints[index].width * shrink / 2, halfH = footprints[index].height * shrink / 2
+    const scale = growStandee && item.caption?.toLowerCase() === 'base' ? shrink : factor
+    const halfW = footprints[index].width * scale / 2, halfH = footprints[index].height * scale / 2
     const top = item.caption && !item.captionHidden ? 22 : GROUP_GAP
     const bottom = item.note ? 14 : GROUP_GAP
     const horizontalGutter = Math.min(GROUP_GAP, Math.max(0, cell.width / 2 - halfW))
     const verticalGutterScale = Math.min(1, Math.max(0, cell.height - halfH * 2) / (top + bottom))
     const x = cell.x + (item.x - oldCell.x) / Math.max(1, oldCell.width) * cell.width
     const y = cell.y + (item.y - oldCell.y) / Math.max(1, oldCell.height) * cell.height
-    return [item.id, { ...item, w: item.w * shrink, h: item.h * shrink,
+    return [item.id, { ...item, w: item.w * scale, h: item.h * scale,
       x: halfW * 2 > cell.width ? cell.x + cell.width / 2 : clamp(x, cell.x + halfW + horizontalGutter, cell.x + cell.width - halfW - horizontalGutter),
       y: halfH * 2 > cell.height ? cell.y + cell.height / 2 : clamp(y, cell.y + halfH + top * verticalGutterScale, cell.y + cell.height - halfH - bottom * verticalGutterScale) }] as const
   }))

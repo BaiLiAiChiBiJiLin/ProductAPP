@@ -12,7 +12,12 @@ vi.mock('../src/modules/schematic/hooks/useProductConfigs', () => ({
 vi.mock('../src/modules/schematic/hooks/usePublicProductConfigs', () => ({
   default: () => ({ products: publicProducts, loading: false, error: '', refreshing: false, refresh: vi.fn() }),
 }))
-vi.mock('../src/modules/schematic/components/CustomProductForm', () => ({ default: () => null }))
+vi.mock('../src/modules/schematic/services/customProductService', async original => ({
+  ...await original<typeof import('../src/modules/schematic/services/customProductService')>(),
+  listCustomProducts: async () => [{ id: 1, name: '测试自定义产品' }],
+  loadCustomProductConfig: async () => publicProducts[0],
+  saveCustomProduct: async (product: { id: number | null }) => ({ ...product, id: 1 }),
+}))
 vi.mock('../src/modules/schematic/components/AssetNotesEditor', () => ({ default: () => null }))
 
 // The public endpoint nests colors under each style instead of providing a
@@ -21,7 +26,10 @@ const publicProducts = normalizePublicProductOptions({
   success: true,
   categories: [{ name: 'keychains', titleZh: '钥匙扣', products: [{
     productId: 'P31', title: 'Clear Acrylic Keychains', titleZh: '透明亚克力钥匙扣',
-    options: [{ name: 'Accessories Style', labelZh: '配件样式', values: [
+    options: [{ name: 'Print Option', labelZh: '印刷选项', values: [
+      { valueId: 'Y1', labelZh: '双面同图' },
+      { valueId: 'Y2', labelZh: '双面不同图' },
+    ] }, { name: 'Accessories Style', labelZh: '配件样式', values: [
       { valueId: 'P8', name: 'U style', labelZh: 'U形扣', image: 'u-style.jpg', colors: [
         { valueId: 'P-C1', name: 'U style-24', labelZh: 'U形扣-24', image: 'u-24.png' },
         { valueId: 'P-C2', name: 'U style-25', labelZh: 'U形扣-25', image: 'u-25.png' },
@@ -44,10 +52,10 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-function mount(source = asset) {
+function mount(source = asset, arrangement = false) {
   const confirm = vi.fn(async (_patch: ProductAttributePatch) => {})
   const rendered = render(<ConfigProvider theme={{ token: { motion: false } }}><ProductAttributesPanel
-    allowGrouping={false} assets={[source]} selectedAssetIds={new Set([source.id])} onConfirmAttributes={confirm}/></ConfigProvider>)
+    arrangement={arrangement} allowGrouping={false} assets={[source]} selectedAssetIds={new Set([source.id])} onConfirmAttributes={confirm}/></ConfigProvider>)
   return { ...rendered, confirm }
 }
 
@@ -72,6 +80,40 @@ async function confirmSelection(confirm: ReturnType<typeof mount>['confirm'], co
   await waitFor(() => expect(screen.queryByRole('button', { name: '正在保存…' })).toBeNull())
   return confirm.mock.calls[count - 1][0]
 }
+
+test('arrangement drops the existing catalog tab and saves the public print option with its back orientation', async () => {
+  const source = { ...asset, productId: 'old-catalog', attributes: { 'Print Option': 'Double Sided Different Design', QT: '3' } }
+  const { confirm, unmount } = mount(source, true)
+  expect(screen.queryByRole('tab', { name: '已有产品' })).toBeNull()
+  expect(screen.getByRole('tab', { name: '公共产品' }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.queryByRole('switch', { name: '背面水平翻转' })).toBeNull()
+
+  await choose('具体产品', '透明亚克力钥匙扣')
+  await choose('印刷选项', '双面不同图')
+  const backMirror = screen.getByRole('switch', { name: '背面水平翻转' })
+  expect(backMirror.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(backMirror)
+  const patch = await confirmSelection(confirm, 1)
+  expect(patch).toMatchObject({ attributes: { 'Print Option': 'Y2', QT: '3' }, backMirrorX: false })
+  unmount()
+
+  const reopened = mount(applyProductAttributePatch(source, patch), true)
+  expect(screen.getByRole('switch', { name: '背面水平翻转' }).getAttribute('aria-checked')).toBe('false')
+  await choose('印刷选项', '双面同图')
+  expect(screen.queryByRole('switch', { name: '背面水平翻转' })).toBeNull()
+  expect((await confirmSelection(reopened.confirm, 1)).backMirrorX).toBeNull()
+})
+
+test('arrangement custom products offer and persist the same back mirror switch', async () => {
+  const { confirm } = mount({ ...asset, productId: 'custom:1', productName: '测试自定义产品', attributes: { 'Print Option': 'Y1' } }, true)
+  await screen.findByRole('combobox', { name: '印刷选项' })
+  expect(screen.queryByRole('switch', { name: '背面水平翻转' })).toBeNull()
+  await choose('印刷选项', '双面不同图')
+  const backMirror = screen.getByRole('switch', { name: '背面水平翻转' })
+  expect(backMirror.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(backMirror)
+  expect(await confirmSelection(confirm, 1)).toMatchObject({ productId: 'custom:1', attributes: { 'Print Option': 'Y2' }, backMirrorX: false })
+})
 
 test('public product categories default to all and filter specific products including uncategorized artwork', async () => {
   const { confirm } = mount()

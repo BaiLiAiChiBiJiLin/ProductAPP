@@ -3,7 +3,7 @@ import { useMemo, useRef, useState } from 'react'
 import { pageForCanvasDisplay } from '../services/canvasDisplayScaleService'
 import type { Node as KonvaNode } from 'konva/lib/Node'
 import type { Asset, Item, Page, RulerRange } from '../../../model'
-import { imageDimensionMarkerLayout, dimensionGroups, RULER_MIN_RANGE, RULER_COLOR, RULER_STROKE_WIDTH, type DimensionDisplayOverride, type DimensionDisplayPrecision, type ImageDimensionMarkerLayout } from '../services/imageDimensionService'
+import { imageDimensionMarkerLayout, dimensionGroups, rulerLabelGap, RULER_MIN_RANGE, RULER_COLOR, RULER_STROKE_WIDTH, type DimensionDisplayOverride, type DimensionDisplayPrecision, type ImageDimensionMarkerLayout } from '../services/imageDimensionService'
 
 export type RulerChange = (itemId: string, patch: Pick<Item, 'rulerWidthRange' | 'rulerHeightRange'>) => void
 export type EditRulerValue = (itemId: string, axis: 'width' | 'height') => void
@@ -44,14 +44,15 @@ function markerWithRange(marker: ImageDimensionMarkerLayout, range: RulerRange):
   const length = marker.imageEnd - marker.imageStart
   const start = marker.imageStart + length * range[0]
   const end = marker.imageStart + length * range[1]
+  const gap = rulerLabelGap(marker.textWidth, end - start)
   if (marker.horizontal) {
     const firstTarget = marker.extension[0]?.[3] ?? marker.y1
     const secondTarget = marker.extension[1]?.[3] ?? marker.y1
-    return { ...marker, range, x1: start, x2: end, textX: (start + end) / 2, extension: [[start, marker.y1, start, firstTarget], [end, marker.y1, end, secondTarget]] }
+    return { ...marker, range, gap, x1: start, x2: end, textX: (start + end) / 2, extension: [[start, marker.y1, start, firstTarget], [end, marker.y1, end, secondTarget]] }
   }
   const firstTarget = marker.extension[0]?.[2] ?? marker.x1
   const secondTarget = marker.extension[1]?.[2] ?? marker.x1
-  return { ...marker, range, y1: start, y2: end, textY: (start + end) / 2, extension: [[marker.x1, start, firstTarget, start], [marker.x1, end, secondTarget, end]] }
+  return { ...marker, range, gap, y1: start, y2: end, textY: (start + end) / 2, extension: [[marker.x1, start, firstTarget, start], [marker.x1, end, secondTarget, end]] }
 }
 
 function applyRange(marker: ImageDimensionMarkerLayout, range: RulerRange, onChangeRuler: RulerChange) {
@@ -148,7 +149,7 @@ function Marker({ marker, onChangeRuler, onEditRuler }: { marker: ImageDimension
   const displayMarker = previewRange ? markerWithRange(marker, previewRange) : marker
   const preview = (range: RulerRange) => setPreviewRange(range)
   const commit = (range: RulerRange) => {
-    setPreviewRange(range)
+    setPreviewRange(undefined)
     if (onChangeRuler) applyRange(marker, range, onChangeRuler)
   }
   const horizontal = displayMarker.axis === 'width'

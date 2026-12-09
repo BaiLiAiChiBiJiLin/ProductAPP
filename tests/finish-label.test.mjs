@@ -27,6 +27,15 @@ test('sticker material keeps the legacy footer spacing and other materials remai
   assert.equal(detailsForAsset(stickerAsset('Stickers', {})).finish, '')
 })
 
+test('the legacy fine-glitter sticker name renders as Star Illusion Film in new and saved layouts', () => {
+  const asset = stickerAsset('Stickers', { Material: 'Vinyl', Finish: 'Matte Fine Glitter Film' })
+  const [page] = paginateAssets([asset])
+  assert.equal(page.imageGroups[0].details.finish, 'Vinyl Star Illusion Film')
+  page.imageGroups[0].details.finish = 'Vinyl Matte Fine Glitter Film'
+  const svg = pageRasterSvg(page, new Map([[asset.id, asset]]))
+  assert.match(svg, />Vinyl Star Illusion Film<\/text>/)
+})
+
 test('process, film and material attributes share the red lower-right label', () => {
   const asset = stickerAsset('Keychains', {
     Technique: 'Front side epoxy',

@@ -331,31 +331,42 @@ pub fn back_svg(svg: &str, variant: &Variant) -> Result<String, String> {
         },
     )
     .map_err(|_| "背面图层解析失败")?;
+    let root = document.root_element();
     let images: Vec<_> = document
         .descendants()
-        .filter(|node| node.has_tag_name("image"))
+        .filter(|node| {
+            node.has_tag_name("image")
+                && !node.ancestors().skip(1).any(|parent| {
+                    parent.is_element()
+                        && matches!(
+                            parent.tag_name().name(),
+                            "defs"
+                                | "clipPath"
+                                | "mask"
+                                | "pattern"
+                                | "marker"
+                                | "symbol"
+                                | "filter"
+                        )
+                })
+        })
         .collect();
-    let role = |index: usize| {
-        variant
-            .roles
-            .get(index)
-            .filter(|role| !role.is_empty())
-            .map(String::as_str)
-            .unwrap_or_else(|| match (variant.roles.len(), index) {
-                (3, 0) | (2, 0) => "back",
-                (3, 1) => "window",
-                (3, 2) | (2, 1) => "front",
-                _ => "",
-            })
+    let roles = if variant.roles.len() == images.len() {
+        variant.roles.as_slice()
+    } else {
+        &[]
     };
-    let overlay =
-        images.len() == variant.roles.len() && (0..images.len()).any(|i| role(i) == "window");
-    let keep = |i: usize| {
-        if overlay {
-            role(i) == "back" || role(i) == "window"
-        } else {
-            i == 0
-        }
+    let explicit_back = roles.iter().position(|role| role == "back");
+    let back_index = explicit_back.unwrap_or(0);
+    let keep = |index: usize| {
+        index == back_index
+            || roles.get(index).is_some_and(|role| {
+                role == "window"
+                    || (roles.len() == 3
+                        && index == 1
+                        && explicit_back.is_none()
+                        && role.is_empty())
+            })
     };
     let mut replacements: Vec<(std::ops::Range<usize>, String)> = images
         .iter()
@@ -363,33 +374,72 @@ pub fn back_svg(svg: &str, variant: &Variant) -> Result<String, String> {
         .filter(|(i, _)| !keep(*i))
         .map(|(_, node)| (node.range(), String::new()))
         .collect();
-    if variant.fit_first_image {
-        if let Some((_, first)) = images.iter().enumerate().find(|(i, _)| keep(*i)) {
-            let values: Option<Vec<f64>> = ["x", "y", "width", "height"]
-                .iter()
-                .map(|key| {
-                    first
-                        .attribute(*key)?
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                })
-                .collect();
-            if let (Some(values), Some(attribute)) = (
-                values,
-                document
-                    .root_element()
-                    .attributes()
-                    .find(|attr| attr.name() == "viewBox"),
+    let kept: Vec<_> = images
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(index, image)| keep(index).then_some(image))
+        .collect();
+    let mut revealed = std::collections::HashSet::new();
+    for image in &kept {
+        for node in image.ancestors().filter(|node| node.is_element()) {
+            let style = node
+                .attribute("style")
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .replace(char::is_whitespace, "");
+            let hidden = node.attribute("display") == Some("none")
+                || matches!(node.attribute("visibility"), Some("hidden" | "collapse"))
+                || ["display:none", "visibility:hidden", "visibility:collapse"]
+                    .iter()
+                    .any(|value| style.contains(*value));
+            if hidden && revealed.insert(node.id()) {
+                replacements.push(reveal_layer_patch(svg, node));
+            }
+        }
+    }
+    if let [first] = kept.as_slice() {
+        if variant.fit_first_image
+            && !first.ancestors().any(|node| {
+                node.attribute("transform").is_some() || (node != root && node.has_tag_name("svg"))
+            })
+        {
+            let number = |key: &str, fallback: &str| {
+                first
+                    .attribute(key)
+                    .unwrap_or(fallback)
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+            };
+            if let (Some(x), Some(y), Some(width), Some(height)) = (
+                number("x", "0"),
+                number("y", "0"),
+                number("width", ""),
+                number("height", ""),
             ) {
-                replacements.push((
-                    attribute.range_value(),
-                    values
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ));
+                if width > 0.0 && height > 0.0 {
+                    // Use a root viewport with the same ratio as the cropped artwork.
+                    let view_box = format!("{x} {y} {width} {height}");
+                    let mut missing = String::new();
+                    for (name, value) in [
+                        ("width", width.to_string()),
+                        ("height", height.to_string()),
+                        ("viewBox", view_box),
+                    ] {
+                        if let Some(attribute) = root.attributes().find(|attr| attr.name() == name)
+                        {
+                            replacements.push((attribute.range_value(), value));
+                        } else {
+                            missing.push_str(&format!(" {name}=\"{value}\""));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let at = opening_tag_end(svg, root.range());
+                        replacements.push((at..at, missing));
+                    }
+                }
             }
         }
     }
@@ -471,39 +521,7 @@ fn select_layer_nodes(svg: &str, plan: &LayerPlan) -> Result<String, String> {
         {
             return Err("图层选择范围冲突".into());
         }
-        let visibility = "display:inline!important;visibility:visible!important";
-        if let Some(style) = node
-            .attributes()
-            .find(|attribute| attribute.name() == "style")
-        {
-            let range = style.range_value();
-            patches.push((range.clone(), format!("{};{visibility}", &svg[range])));
-        } else {
-            let mut quote = 0;
-            let mut end = node.range().start;
-            for (offset, byte) in svg.as_bytes()[node.range()].iter().enumerate() {
-                if quote != 0 {
-                    if *byte == quote {
-                        quote = 0;
-                    }
-                } else if *byte == b'\'' || *byte == b'"' {
-                    quote = *byte;
-                } else if *byte == b'>' {
-                    end = node.range().start + offset;
-                    break;
-                }
-            }
-            let mut at = end;
-            while at > node.range().start && svg.as_bytes()[at - 1].is_ascii_whitespace() {
-                at -= 1;
-            }
-            if svg.as_bytes()[at - 1] == b'/' {
-                at -= 1;
-            } else {
-                at = end;
-            }
-            patches.push((at..at, format!(" style=\"{visibility}\"")));
-        }
+        patches.push(reveal_layer_patch(svg, node));
     }
     patches.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut result = svg.to_owned();
@@ -512,6 +530,44 @@ fn select_layer_nodes(svg: &str, plan: &LayerPlan) -> Result<String, String> {
     }
     Ok(result)
 }
+fn opening_tag_end(svg: &str, range: std::ops::Range<usize>) -> usize {
+    let mut quote = 0;
+    let start = range.start;
+    for (offset, byte) in svg.as_bytes()[range].iter().copied().enumerate() {
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if matches!(byte, b'\'' | b'"') {
+            quote = byte;
+        } else if byte == b'>' {
+            return start + offset;
+        }
+    }
+    start
+}
+
+fn reveal_layer_patch(
+    svg: &str,
+    node: roxmltree::Node<'_, '_>,
+) -> (std::ops::Range<usize>, String) {
+    let visibility = "display:inline!important;visibility:visible!important";
+    if let Some(style) = node
+        .attributes()
+        .find(|attribute| attribute.name() == "style")
+    {
+        let range = style.range_value();
+        return (range.clone(), format!("{};{visibility}", &svg[range]));
+    }
+    let end = opening_tag_end(svg, node.range());
+    let at = if svg.as_bytes()[end - 1] == b'/' {
+        end - 1
+    } else {
+        end
+    };
+    (at..at, format!(" style=\"{visibility}\""))
+}
+
 fn geometry(svg: &str) -> Result<String, String> {
     filtered_geometry(svg, false)
 }
@@ -942,7 +998,7 @@ mod tests {
                 && !output.contains("id=\"front\"")
         );
         assert!(
-            output.contains("viewBox=\"5 6 30 40\"")
+            output.contains("viewBox=\"0 0 100 100\"")
                 && output.contains("clipPath")
                 && output.contains("translate(2 3)")
         );

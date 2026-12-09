@@ -26,7 +26,7 @@ import { constrainHeaderBlock, normalizeLayoutBounds, type Asset, type HeaderBlo
 import { loadLayoutBounds, saveLayoutBounds } from './services/layoutBoundsPreferences'
 import { importAssets, type ImportProgress } from './services/uploadService'
 import { importReplacementAsset, replaceAssetArtwork, replaceSelectedAssetId } from './services/assetReplacementService'
-import { replaceCanvasItemArtwork, replaceCanvasItemWithAsset } from './services/canvasArtworkService'
+import { replaceCanvasItemArtwork, replaceCanvasItemFromPool } from './services/canvasArtworkService'
 import UploadPanel, { type UploadPanelTab } from './components/UploadPanel'
 import UploadImageList from './components/UploadImageList'
 import { ProductGroupingContext, useProductGrouping } from './grouping/useProductGrouping'
@@ -359,6 +359,15 @@ export default function SchematicPage({ active = true, initialRecord, onRecordSa
     await saveBatch(next, { background: true })
     if (!after) return
     const nextPages = autoArrangePages(pages, activePage, assetsForArrangement(pages, arrangementSort, next), layoutBounds, productConfigs, [], displayState.visualScales)
+    if (after.backMirrorX !== undefined) {
+      for (const page of nextPages) {
+        for (const item of page.items) {
+          if (item.derivedFrom && (item.arrangementSourceAssetId ?? item.assetId) === assetId) {
+            item.mirrorX = after.backMirrorX
+          }
+        }
+      }
+    }
     setPages(nextPages)
     setActivePage(current => nextPages.some(page => page.id === current) ? current : nextPages[0]?.id ?? 1)
     setSelectedItem(null)
@@ -768,7 +777,15 @@ export default function SchematicPage({ active = true, initialRecord, onRecordSa
       const target = currentPage && x !== undefined && y !== undefined ? itemAtDropPoint(currentPage, x, y) : undefined
       if (target) {
         const replacement = asset
-        setPages(current => replaceCanvasItemWithAsset(current, target.id, replacement, displayState.dimensionDisplayOverrides))
+        const next = replaceCanvasItemFromPool(assetsRef.current, pages, target.id, replacement, displayState.dimensionDisplayOverrides)
+        assetsRef.current = next.assets
+        setAssets(next.assets)
+        setPages(next.pages)
+        setDefaultArrangementIds(current => current.map(id => id === target.assetId ? replacement.id : id))
+        setSelectedAssetIds(current => replaceSelectedAssetId(current, target.assetId, replacement.id))
+        setReviewSelectedIds(current => replaceSelectedAssetId(current, target.assetId, replacement.id))
+        setClassifiedAssets(null)
+        grouping.clearDrafts([target.assetId, replacement.id])
         setSelectedItem(target.id)
         setSelectedGroupIds([])
         toast.success('图片已替换，原图片已回到图片池')

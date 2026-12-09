@@ -137,3 +137,15 @@ export function replaceCanvasItemWithAsset(pages: Page[], itemId: string, artwor
     imageGroups: candidate.imageGroups?.map(updateGroup),
   })
 }
+
+/** A pool replacement takes over the old slot and its business/group identity. */
+export function replaceCanvasItemFromPool(assets: Asset[], pages: Page[], itemId: string, artwork: Asset, displayOverrides?: ReadonlyMap<string, DimensionDisplayOverride>) {
+  const item = pages.flatMap(page => page.items).find(value => value.id === itemId)
+  const original = assets.find(asset => asset.id === item?.assetId)
+  if (!original) throw new Error('需要更换的图片资源已不存在')
+  if (original.id === artwork.id) return { assets, pages }
+  const result = replaceCanvasItemArtwork(assets.filter(asset => asset.id !== artwork.id), pages, itemId, artwork, displayOverrides)
+  // Keep the displaced artwork in the pool without a second active group slot.
+  result.assets.push({ ...original, productGroupId: '', productGroupLeaderId: '', productGroupPosition: 0, productGroupColor: '', productGroupMode: undefined })
+  return result
+}

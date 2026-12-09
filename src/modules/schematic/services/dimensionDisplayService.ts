@@ -1,5 +1,6 @@
 import type { Asset, Page } from '../../../model.ts'
 import type { ImageGroup } from '../layoutTypes.ts'
+import { pictureRulerBottomRatio } from './pictureRulerBoundsService.ts'
 import { refreshStandeeDefaultSize, rulerDimensionAxis, rulerDimensionLabel, rulerSizeAxis, type DimensionDisplayOverride, type DimensionDisplayPrecision } from './imageDimensionService.ts'
 
 function detailsForDisplay(details: NonNullable<ImageGroup['details']>, page: Page, assets: Map<string, Asset>, itemIds: string[], selected: Set<string>, precision: DimensionDisplayPrecision, decimalPlaces: number, displayOverrides?: ReadonlyMap<string, DimensionDisplayOverride>) {
@@ -20,8 +21,10 @@ function detailsForDisplay(details: NonNullable<ImageGroup['details']>, page: Pa
       const currentLabel = details.sizes?.length ? details.sizes.find(value => value.itemId === item.id)?.label
         : item.id === firstItem ? details.size : undefined
       const explicitDisplay = selected.has(item.id) || Boolean(override) || (currentLabel !== undefined && sizeOverrideMm !== undefined && Number.isFinite(sizeOverrideMm) && sizeOverrideMm > 0)
-      const label = explicitDisplay
-        ? rulerDimensionLabel(asset, item, override?.precision ?? (selected.has(item.id) ? precision : 'default'), override?.decimalPlaces ?? (selected.has(item.id) ? decimalPlaces : 1))
+      const pictureRatio = sizeAxis === 'height' ? pictureRulerBottomRatio(item, page, assets) : 1
+      const refreshChainSize = pictureRatio < 1 && currentLabel !== undefined && currentLabel === rulerDimensionLabel(asset, item)
+      const label = explicitDisplay || refreshChainSize
+        ? rulerDimensionLabel(asset, item, override?.precision ?? (selected.has(item.id) ? precision : 'default'), override?.decimalPlaces ?? (selected.has(item.id) ? decimalPlaces : 1), pictureRatio)
         : currentLabel !== undefined ? refreshStandeeDefaultSize(asset, item, currentLabel) : undefined
       if (label && (explicitDisplay || label !== currentLabel)) labels.set(item.id, label)
     }

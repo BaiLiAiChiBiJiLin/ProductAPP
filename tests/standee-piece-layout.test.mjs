@@ -1,5 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+
+test('multi-insert standees show rulers on every authored piece except the example and use a horizontal row', () => {
+  const assets = ['example', 'front', 'back', 'piece', 'base'].map((id, i) => ({ id, name: id, productId: 'custom:multi', productName: '多插立牌',
+    width: 80, height: id === 'base' ? 20 : 120, svg: '<svg/>', previewUrl: '', thumbnailUrl: '',
+    productGroupId: 'multi', productGroupPosition: i + 1, attributes: {} }))
+  const items = paginateAssets(assets).flatMap(page => page.items)
+  assert.equal(items.find(item => item.assetId === 'example').suppressRuler, true)
+  for (const item of items.filter(item => item.assetId !== 'example')) assert.notEqual(item.suppressRuler, true)
+  assert.equal(new Set(paginateAssets(assets)[0].imageGroups[0].imageCells.map(cell => cell.y)).size, 1)
+})
+
+test('a portrait standee uses most of its image width while its short base stays below it', () => {
+  const assets = [{ id: 'main', width: 95, height: 156 }, { id: 'base', width: 85, height: 20 }].map((entry, i) => ({ ...entry,
+    name: entry.id, productId: 'standee', productName: 'Acrylic Standees', productGroupId: 'portrait', productGroupPosition: i + 1,
+    sourceGroupWidthMm: entry.width, sourceGroupHeightMm: entry.height, attributes: {}, svg: '<svg/>', previewUrl: '', thumbnailUrl: '' }))
+  const [page] = paginateAssets(assets)
+  const group = page.imageGroups[0], main = page.items.find(item => item.assetId === 'main')
+  assert.ok(main.w >= (group.detailsX - group.x) * .65, `main width ${main.w} underuses image area`)
+})
 import { artworkBounds, defaultLayoutBounds, GROUP_GAP, headerColumnBounds, PAPER_WIDTH } from '../src/model.ts'
 import { autoArrangePages, paginateAssets } from '../src/modules/schematic/services/paginationService.ts'
 import { headerFor } from '../src/modules/schematic/arrangement/pageSections.ts'

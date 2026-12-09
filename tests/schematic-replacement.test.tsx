@@ -12,6 +12,8 @@ vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ onDragDr
 vi.mock('../src/modules/schematic/services/uploadService', () => ({ importAssets: mocks.importAssets }))
 vi.mock('../src/modules/schematic/services/batchHistoryService', () => ({ discardTemporaryAssets: mocks.discard, loadHistoryBatch: vi.fn() }))
 vi.mock('../src/modules/schematic/services/productConfigService', async original => ({ ...await original<typeof import('../src/modules/schematic/services/productConfigService')>(), loadProductConfigs: async () => [] }))
+vi.mock('../src/modules/schematic/services/publicProductOptionService', async original => ({ ...await original<typeof import('../src/modules/schematic/services/publicProductOptionService')>(), loadPublicProductConfigs: async () => [] }))
+vi.mock('../src/services/cloudSyncQueue', async original => ({ ...await original<typeof import('../src/services/cloudSyncQueue')>(), flushCloudSyncQueue: async () => {}, clearCloudBatchSave: async () => {} }))
 vi.mock('../src/modules/schematic/services/finishService', () => ({ loadFinishNames: async () => new Map() }))
 vi.mock('../src/modules/schematic/hooks/useProductConfigs', () => ({ default: () => ({ products: [], loading: false, refreshing: false, refresh: vi.fn() }) }))
 vi.mock('../src/modules/schematic/components/CustomProductForm', () => ({ default: () => null }))
@@ -24,6 +26,7 @@ vi.mock('../src/modules/schematic/ArrangePage', () => ({ default: (props: React.
   <button disabled={props.replacingArtwork} onClick={() => props.onReplaceArtwork?.('back')}>更换 Back</button>
   <button onClick={props.onBack}>返回图片列表</button>
   <button disabled={props.replacingArtwork || props.exporting} onClick={props.onRefresh}>刷新</button>
+  <button onClick={() => void props.onConfirmAssetAttributes('old', { productId: 'public:P31', productName: 'Keychains', clearAttributes: true, attributes: { 'Print Option': 'Y2' }, backMirrorX: false })}>关闭背面翻转并确认</button>
 </> }))
 vi.mock('../src/modules/schematic/components/LazySvgImage', () => ({ default: ({ alt }: { alt: string }) => <img alt={alt}/> }))
 import SchematicPage from '../src/modules/schematic/SchematicPage'
@@ -84,10 +87,10 @@ test('cancel or an SVG containing multiple imported pictures never replaces the 
   expect(mocks.discard).toHaveBeenCalledWith([replacement, expect.objectContaining({ id: 'extra' })])
 })
 
-function mountArrangement(groupTop = 110) {
+function mountArrangement(groupTop = 110, frontMirrorX?: boolean, manualBack = false) {
   const source: Asset = { ...original, productId: 'keychains', productName: 'Keychains', attributes: { ...original.attributes, 'Print Option': 'Double Sided Different Design' } }
-  const front: Page['items'][number] = { id: 'front', assetId: source.id, x: 60, y: groupTop + 60, w: 50, h: 100, rotation: 7, caption: 'Front', rulerWidth: true, rulerHeight: true, sizeAxis: 'height', rulerUnit: 'mm', rulerWidthRange: [0.15, 0.85], rulerHeightRange: [0.1, 0.9] }
-  const page: Page = { id: 1, name: '页面 1', items: [front, { ...front, id: 'back', derivedFrom: front.id, caption: 'Back', x: 180, mirrorX: true, rulerWidth: false, backSvg: '<svg>old-back</svg>' }], imageGroups: [{ id: 'group', itemIds: ['front', 'back'], x: 10, y: groupTop, width: 250, height: 150, details: { size: '20.0 mm', qt: '0', finish: '' } }] }
+  const front: Page['items'][number] = { id: 'front', assetId: source.id, x: 60, y: groupTop + 60, w: 50, h: 100, rotation: 7, caption: 'Front', mirrorX: frontMirrorX, rulerWidth: true, rulerHeight: true, sizeAxis: 'height', rulerUnit: 'mm', rulerWidthRange: [0.15, 0.85], rulerHeightRange: [0.1, 0.9] }
+  const page: Page = { id: 1, name: '页面 1', items: [front, { ...front, id: 'back', derivedFrom: front.id, caption: 'Back', x: 180, mirrorX: true, ...(manualBack ? { manualBack } : {}), rulerWidth: false, backSvg: '<svg>old-back</svg>' }], imageGroups: [{ id: 'group', itemIds: ['front', 'back'], x: 10, y: groupTop, width: 250, height: 150, details: { size: '20.0 mm', qt: '0', finish: '' } }] }
   const display = emptyArrangementDisplayState()
   display.dimensionDisplayOverrides.set('front', { decimalPlaces: 2, precision: 'round' })
   display.dimensionDisplayOverrides.set('back', { decimalPlaces: 3, precision: 'truncate' })
@@ -97,6 +100,15 @@ function mountArrangement(groupTop = 110) {
   render(<SchematicPage initialRecord={record}/> )
   return { state: () => JSON.parse(screen.getByTestId('canvas-state').textContent!) as { assets: Asset[]; pages: Page[]; selectedItem: string | null; dimensionDisplayOverrides: typeof record.display.dimensionDisplayOverrides; visualScales: typeof record.display.visualScales; accessoryVisuals: typeof record.display.accessoryVisuals }, page, source }
 }
+
+test.each([false, true])('confirming the back orientation updates an already mirrored back (manual: %s)', async manualBack => {
+  const current = mountArrangement(110, true, manualBack)
+  fireEvent.click(screen.getByRole('button', { name: '关闭背面翻转并确认' }))
+  await waitFor(() => expect(current.state().pages.flatMap(page => page.items).find(item => item.id === 'back')?.mirrorX).toBe(false))
+  expect(current.state().assets[0]).toMatchObject({ backMirrorX: false })
+  expect(mocks.invoke).toHaveBeenCalledWith('save_batch', expect.objectContaining({ assets: [expect.objectContaining({ backMirrorX: false })] }))
+  expect(current.state().pages.flatMap(page => page.items).find(item => item.id === 'front')?.mirrorX).toBe(true)
+})
 
 test.each(['front', 'back'])('canvas %s replacement updates the one batch asset and both faces while preserving placement, rulers and precision', async id => {
   mocks.importAssets.mockReset().mockResolvedValueOnce([replacement])

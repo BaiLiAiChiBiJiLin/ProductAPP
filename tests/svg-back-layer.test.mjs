@@ -1,5 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+
+test('standee backs crop zero, negative and omitted coordinates instead of retaining a full-sheet viewport', () => {
+  for (const [position, x, y] of [['x="0" y="0"', 0, 0], ['x="-20" y="-10"', -20, -10], ['', 0, 0]]) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000"><image ${position} width="60" height="120" href="back.png"/><image width="60" height="120" href="front.png"/></svg>`
+    const result = backLayerSvg(svg, true)
+    assert.ok(result.includes(`viewBox="${x} ${y} 60 120"`))
+    assert.ok(result.includes('width="60" height="120"'), 'intrinsic viewport follows the cropped aspect ratio')
+  }
+})
 import { JSDOM } from 'jsdom'
 import { backLayerSvg } from '../src/modules/schematic/services/svgBackLayerService.ts'
 import { paginateAssets } from '../src/modules/schematic/services/paginationService.ts'
@@ -41,4 +50,13 @@ test('a generated Back keeps the shared color-window image with the back face',(
  const result=backLayerSvg(source,false,[{layerRole:'back'},{layerRole:'window'},{layerRole:'front'}])
  const doc=new JSDOM(result,{contentType:'image/svg+xml'}).window.document
  assert.deepEqual([...doc.querySelectorAll('image')].map(image=>image.id),['back','window'])
+})
+
+test('an explicit hidden white back is selected and revealed without dropping resource images', () => {
+  const source = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><pattern id="paint"><image id="texture"/></pattern></defs><image id="front"/><g style="display:none"><image id="white-back" width="45" height="90"/></g></svg>'
+  const result = backLayerSvg(source, true, [{ layerRole: 'front' }, { layerRole: 'back' }])
+  const doc = new JSDOM(result, { contentType: 'image/svg+xml' }).window.document
+  assert.equal(doc.documentElement.getAttribute('viewBox'), '0 0 45 90')
+  assert.deepEqual([...doc.querySelectorAll('image')].map(image => image.id), ['texture', 'white-back'])
+  assert.match(doc.querySelector('#white-back').parentElement.getAttribute('style'), /display:inline!important/)
 })

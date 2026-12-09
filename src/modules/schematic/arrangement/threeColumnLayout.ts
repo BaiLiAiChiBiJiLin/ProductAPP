@@ -1,5 +1,5 @@
 import { defaultLayoutBounds, DETAIL_AREA_RATIO, HOLDER_DETAIL_AREA_RATIO, GROUP_GAP, HEADER_BLOCK_HEIGHT, artworkBounds, PAPER_HEIGHT, PAPER_WIDTH, type Asset, type Item, type LayoutBounds, type Page } from '../../../model.ts'
-import { cleanFinishLabel, detailsForAsset } from '../services/assetDetailsService.ts'
+import { cleanFinishLabel, detailsForAsset, isKeychainProduct, isPaperProduct } from '../services/assetDetailsService.ts'
 import { dimensionForItem, physicalSourceSize } from '../services/imageDimensionService.ts'
 import { backLayerSvg } from '../services/svgBackLayerService.ts'
 import { hasInlineArtwork } from '../services/artworkSourceService.ts'
@@ -12,7 +12,7 @@ import { finishLabelValueReserve } from '../services/finishLabelService.ts'
 import { centerHolderContents } from './holderContentAlignment.ts'
 import type { ProductConfig } from '../services/productConfigService.ts'
 import type { ImageGroup } from '../layoutTypes.ts'
-import { availableOptionValues } from '../services/productOptionRules.ts'
+import { availableOptionValues, hasDifferentPrintDesign } from '../services/productOptionRules.ts'
 
 type Kind = 'ordinary' | 'holder' | 'standee' | 'chain'
 type Cell = { asset: Asset; x: number; y: number; width: number; height: number; caption?: string; note?: string; back?: boolean; ruler?: boolean; base?: boolean }
@@ -64,7 +64,7 @@ export function productLayoutKind(asset: Asset): Kind {
   return 'ordinary'
 }
 export function isDifferentDesign(asset: Asset) {
-  return Object.values(asset.attributes ?? {}).some(value => /double\s*sided\s*different\s*design|双面不同图/i.test(value))
+  return typeof asset.backMirrorX === 'boolean' || hasDifferentPrintDesign(asset.attributes ?? {})
 }
 function unitsFor(assets: Asset[]): Unit[] {
   const result: Unit[] = [], groups = new Map<string, Unit>()
@@ -143,10 +143,6 @@ export function isStickerProduct(asset: Asset) {
   return /stickers?|贴纸/i.test(`${asset.productName ?? ''} ${asset.productId ?? ''}`)
 }
 
-export function isProtectedProductKey(key?: string) {
-  return Boolean(key && /stickers?|贴纸/i.test(key))
-}
-
 /** Ordinary/same-design chain groups use three columns; different-design chains two; holders one. */
 export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = defaultLayoutBounds, configs: ProductConfig[] = []): Page[] {
   const area = artworkBounds(bounds)
@@ -158,6 +154,7 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
   const pages: Page[] = []
   let page: Page, y = bottom, column = 0, rowHeight = 0
   let rowProductKey: string | undefined
+  let pageFamily: 'paper' | 'sticker' | 'keychain' | 'other' | undefined
   let headerKey = ''
   const newPage = (spans: number[], sectionWidth: number, imageMode: 'photo' | 'front-back', key: string, detailWidth?: number) => {
     page = { id: pages.length + 1, name: `页面 ${pages.length + 1}`, items: [], imageGroups: [], headerBlocks: [{ id: `header-${pages.length + 1}`, x: area.left, y: headerTop, width: sectionWidth, detailWidth, auto: true, columns: spans.map((span, i) => ({ id: `column-${i}`, span, imageMode, detailLabel: 'Size/QT/Accessory' })) }] }
@@ -168,7 +165,7 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
   for (const unit of units) {
     const leader = unit.assets[0]
     const shaker = unit.assets.some(asset => /shaker|摇摇乐/i.test(`${asset.productName ?? ''} ${asset.productId}`))
-    const stickerUnit = unit.assets.some(isStickerProduct)
+    const family = unit.assets.some(isStickerProduct) ? 'sticker' : isPaperProduct(leader) ? 'paper' : isKeychainProduct(leader) ? 'keychain' : 'other'
     const standeeRow = standeeRows.get(unit)
     const spans = standeeRow?.spans ?? Array<number>(unit.kind === 'holder' ? 1 : unit.kind === 'chain' && unit.assets.some(isDifferentDesign) ? 2 : 3).fill(1)
     const columns = spans.length
@@ -179,15 +176,10 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
     const imageMode = unit.kind === 'standee' ? 'front-back' : 'photo'
     const sectionKey = `${spans.join(',')}:${sectionWidth}:${imageMode}`
     const currentProductKey = productKey(leader)
-    // A sticker page intentionally keeps its unused cells open.  The old
-    // protection only ran during backfill, so the first pass could append the
-    // next product into the remaining rows of that same page.  Start a new
-    // page whenever the sticker/non-sticker boundary changes in either
-    // direction; sticker units can still share their own page.
-    const currentPage = pages.at(-1)
-    const pageHasSticker = Boolean(currentPage?.imageGroups?.some(group => group.protectPageFill))
-    const pageHasNonSticker = Boolean(currentPage?.imageGroups?.some(group => !group.protectPageFill))
-    if (pages.length && ((stickerUnit && pageHasNonSticker) || (!stickerUnit && pageHasSticker))) {
+    const paperBoundary = (pageFamily === 'paper') !== (family === 'paper')
+    const stickerPair = (pageFamily === 'sticker' && family === 'keychain') || (pageFamily === 'keychain' && family === 'sticker')
+    const stickerBoundary = (pageFamily === 'sticker' || family === 'sticker') && pageFamily !== family && !stickerPair
+    if (pageFamily && (paperBoundary || stickerBoundary)) {
       y = bottom
       column = 0
       rowHeight = 0
@@ -214,6 +206,8 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
     const headerDetailWidth = unit.kind === 'holder' ? detailWidth : undefined
     if (groupWidth - detailWidth < 36) throw new Error('排列区域过窄，无法同时容纳图片和完整 Size，请增大排列区域宽度。')
     const imageWidth = groupWidth - detailWidth
+    const groupDetails = detailsForAsset(leader, configs)
+    groupDetails.finish = [...new Set(unit.assets.map(asset => cleanFinishLabel(detailsForAsset(asset, configs).finish)).filter(value => value && !/^\d+(?:\.\d+)?$/.test(value)))].join('\n')
     const cells: Cell[] = []
     let height = 120
     let chainTargetLongest: number | undefined
@@ -317,12 +311,22 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
         // The base is artwork, not a property-panel section. Put every main
         // face and the base in one proportional image row so a small base can
         // never be enlarged simply because the old details cell was wide.
-        const faces = pictures.flatMap(asset => isDifferentDesign(asset)
+        const multiInsert = unit.assets.some(asset => /多插|multi[\s-]*(?:insert|piece).*standee/i.test(`${asset.productName ?? ''} ${asset.productId}`))
+        const example = multiInsert ? pictures.find(asset => /example|示例/i.test(`${asset.name} ${asset.sourceLayerRole ?? ''}`)) ?? pictures[0] : undefined
+        const faces = pictures.flatMap(asset => isDifferentDesign(asset) && asset !== example
           ? [{ asset, back: false }, { asset, back: true }]
           : [{ asset, back: false }])
-        const cellWidth = imageWidth / Math.max(1, faces.length + (base ? 1 : 0))
-        faces.forEach(({ asset, back }, index) => cells.push({ asset, x: index * cellWidth, y: 0, width: cellWidth, height, back, ruler: back ? false : undefined }))
-        if (base) cells.push({ asset: base, x: faces.length * cellWidth, y: 0, width: cellWidth, height, caption: 'base', base: true })
+        const baseBelow = !multiInsert && pictures.length === 1 && base && base.width > base.height
+        const baseHeight = baseBelow
+          ? Math.min(height * .42, Math.max(height * .24,
+            23 + Math.max(5, finishLabelValueReserve(groupDetails.finish)) + Math.max(0, imageWidth - 8) * base.height / base.width))
+          : 0
+        const mainHeight = height - baseHeight
+        const cellWidth = imageWidth / Math.max(1, faces.length + (base && !baseBelow ? 1 : 0))
+        faces.forEach(({ asset, back }, index) => cells.push({ asset, x: index * cellWidth, y: 0, width: cellWidth, height: mainHeight, back,
+          ...(asset === example ? { caption: 'Example', ruler: false } : { ruler: back ? false : undefined }) }))
+        if (base) cells.push({ asset: base, x: baseBelow ? 0 : faces.length * cellWidth, y: baseBelow ? mainHeight : 0,
+          width: baseBelow ? imageWidth : cellWidth, height: baseBelow ? height - mainHeight : height, caption: 'base', base: true })
       } else pictures.forEach((asset, index) => {
         const x = index % perRow * imageWidth / perRow, yy = Math.floor(index / perRow) * rowH
         const w = imageWidth / perRow
@@ -383,8 +387,6 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
       const noteHeight = layout.noteLines.length * layout.noteLine + (layout.noteLines.length ? 2 : 0)
       height = Math.min(available, Math.max(nextY, textHeight + mediaHeight + noteHeight))
     }
-    const groupDetails = detailsForAsset(leader, configs)
-    groupDetails.finish = [...new Set(unit.assets.map(asset => cleanFinishLabel(detailsForAsset(asset, configs).finish)).filter(value => value && !/^\d+(?:\.\d+)?$/.test(value)))].join('\n')
     if (unit.kind === 'holder') {
       height = compactHolderHeight({ id: 'measure', itemIds: [], x: 0, y: 0, width: groupWidth, height,
         detailsX: imageWidth, detailWidth, details: groupDetails, detailsHeight: holderDetailsHeight }, cells)
@@ -400,13 +402,15 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
     }
     if (!pages.length || y + requiredHeight > bottom + 1e-7) {
       newPage(spans, sectionWidth, imageMode, sectionKey, headerDetailWidth)
+      pageFamily = family
       rowProductKey = undefined
     }
+    if (family === 'sticker') pageFamily = family
+    else if (pageFamily === 'keychain' && family === 'other') pageFamily = family
     if (height > available + 1e-7) throw new Error('排列区域太小，无法容纳产品组，请增大排列区域。')
     const x = area.left + spans.slice(0, column).reduce((sum, span) => sum + span, 0) * (slotWidth + GAP)
-    const protectPageFill = unit.assets.some(isStickerProduct)
-    const group: ImageGroup = { id: `group-${leader.id}`, productGroupId: leader.productGroupId, productKey: currentProductKey, itemIds: [], x, y, width: groupWidth, height, detailsX: x + imageWidth, detailWidth, details: detailsForAsset(leader, configs), imageCells: [], emptyExample: emptyExampleMerged, emptyExampleMerged, preventRowFill: protectPageFill, protectPageFill }
-    group.details = groupDetails
+    const protectPageFill = family === 'sticker' || family === 'paper'
+    const group: ImageGroup = { id: `group-${leader.id}`, productGroupId: leader.productGroupId, productKey: currentProductKey, itemIds: [], x, y, width: groupWidth, height, detailsX: x + imageWidth, detailWidth, details: groupDetails, imageCells: [], emptyExample: emptyExampleMerged, emptyExampleMerged, preventRowFill: protectPageFill, protectPageFill }
     // The full-width role row starts below Example. Keep all property content
     // in the upper-right panel so accessories/notes cannot cover Back.
     if (unit.kind === 'holder') group.detailsHeight = holderDetailsHeight
@@ -468,7 +472,7 @@ export function paginateThreeColumns(assets: Asset[], bounds: LayoutBounds = def
       const centerY = verticallyCenterSingleImage
         ? y + cell.y + (cell.height + top - bottomPadding) / 2
         : y + cell.y + top + h / 2
-      const item: Item = { id: cell.back ? `${sourceId}-back` : sourceId, assetId: cell.asset.id, x: x + cell.x + left + (cell.width - left - right) / 2, y: centerY, w, h, rotation: 0, caption: cell.caption, captionAlign: cell.base ? 'left' : undefined, captionFontSize: cell.base ? 7 : undefined, note: cell.note, mirrorX: cell.back, backSvg: cell.back && hasInlineArtwork(cell.asset.svg) ? backLayerSvg(cell.asset.svg, unit.kind === 'standee', cell.asset.sourceImages) : undefined, artworkVariant: cell.back && !hasInlineArtwork(cell.asset.svg) ? { back: true, fitFirstImage: unit.kind === 'standee', roles: cell.asset.sourceImages?.map(image => image.layerRole ?? '') ?? [] } : undefined, derivedFrom: cell.back ? sourceId : undefined, suppressRuler: cell.ruler === false }
+      const item: Item = { id: cell.back ? `${sourceId}-back` : sourceId, assetId: cell.asset.id, x: x + cell.x + left + (cell.width - left - right) / 2, y: centerY, w, h, rotation: 0, caption: cell.caption, captionAlign: cell.base ? 'left' : undefined, captionFontSize: cell.base ? 7 : undefined, note: cell.note, mirrorX: cell.back && (cell.asset.backMirrorX ?? !isPaperProduct(cell.asset)), backSvg: cell.back && hasInlineArtwork(cell.asset.svg) ? backLayerSvg(cell.asset.svg, unit.kind === 'standee', cell.asset.sourceImages) : undefined, artworkVariant: cell.back && !hasInlineArtwork(cell.asset.svg) ? { back: true, fitFirstImage: unit.kind === 'standee', roles: cell.asset.sourceImages?.map(image => image.layerRole ?? '') ?? [] } : undefined, derivedFrom: cell.back ? sourceId : undefined, suppressRuler: cell.ruler === false }
       page!.items.push(item); group.itemIds.push(item.id)
       if (unit.kind === 'holder' && cell.caption && (holderPortraitRoles || cell.caption !== 'Example')) item.x = x + cell.x + cell.width / 2
       group.imageCells!.push({ itemId: item.id, x: x + cell.x, y: y + cell.y, width: cell.width, height: cell.height })

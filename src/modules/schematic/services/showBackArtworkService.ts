@@ -5,6 +5,7 @@ import { itemForCanvasDisplay } from './canvasDisplayScaleService.ts'
 import { imageGroupsForPage } from './groupBackgroundService.ts'
 import { selectSvgLayers, svgLayerPlan, svgLayers, withWindowLayerOverlay } from './svgLayerService.ts'
 import { artworkGeometrySvg } from './artworkSourceService.ts'
+import { isPaperProduct } from './assetDetailsService.ts'
 
 /** Add an editable back placement without regenerating the source or its group. */
 export function showBackArtwork(page: Page, itemId: string, asset: Asset, display: ArrangementDisplayState, bounds: LayoutBounds = defaultLayoutBounds, version?: string) {
@@ -39,7 +40,7 @@ export function showBackArtwork(page: Page, itemId: string, asset: Asset, displa
   const backSvg = selectSvgLayers(asset.svg, ids)
   const back: Item = { ...source, id, derivedFrom: sourceId, manualBack: true, x: source.x + dx,
     backSvg: version ? undefined : backSvg, artworkVariant: version ? { layers: { version, ...svgLayerPlan(asset.svg, ids) } } : undefined, geometrySvg: artworkGeometrySvg(backSvg), svgLayerIds: ids, svgLayerId: ids.length === 1 ? ids[0] : undefined,
-    mirrorX: true, caption: 'Back', captionHidden: false, note: undefined,
+    mirrorX: asset.backMirrorX ?? !isPaperProduct(asset), mirrorY: undefined, caption: 'Back', captionHidden: false, note: undefined,
     suppressRuler: true, rulerWidth: false, rulerHeight: false }
   const groups = imageGroupsForPage(page)
   let requiresReflow = false

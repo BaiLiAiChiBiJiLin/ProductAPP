@@ -98,7 +98,7 @@ export function autoArrangePages(pages: Page[], _activePage: number, assets: Ass
       // Replacing a source resource must not invalidate display settings keyed
       // by canvas item ID. Remap generated group references after all pages.
       restoredIds.set(item.id, previous.id)
-      const restored = { ...item, id: previous.id, rulerUnit: previous.rulerUnit, rulerWidth: previous.rulerWidth, rulerHeight: previous.rulerHeight, sizeAxis: previous.sizeAxis, rulerWidthRange: previous.rulerWidthRange, rulerHeightRange: previous.rulerHeightRange, rulerWidthMm: previous.rulerWidthMm, rulerHeightMm: previous.rulerHeightMm,
+      const restored = { ...item, id: previous.id, mirrorX: previous.mirrorX ?? item.mirrorX, mirrorY: previous.mirrorY, rulerUnit: previous.rulerUnit, rulerWidth: previous.rulerWidth, rulerHeight: previous.rulerHeight, sizeAxis: previous.sizeAxis, rulerWidthRange: previous.rulerWidthRange, rulerHeightRange: previous.rulerHeightRange, rulerWidthMm: previous.rulerWidthMm, rulerHeightMm: previous.rulerHeightMm,
         ...(Object.hasOwn(previous, 'caption') ? { caption: previous.caption } : {}), captionHidden: previous.captionHidden, captionColor: previous.captionColor }
       // Front and Back are independent canvas instances. Restore only explicit
       // artwork edits; unedited backs retain the newly generated default layer.
@@ -108,7 +108,7 @@ export function autoArrangePages(pages: Page[], _activePage: number, assets: Ass
       const scale = Math.min(item.w / artwork.width, item.h / artwork.height)
       return {
         ...restored, assetId: previous.assetId, arrangementSourceAssetId: previous.arrangementSourceAssetId,
-        backSvg: previous.backSvg, geometrySvg: previous.geometrySvg, artworkVariant: previous.artworkVariant, svgLayerId: previous.svgLayerId, svgLayerIds: previous.svgLayerIds, mirrorX: previous.mirrorX,
+        backSvg: previous.backSvg, geometrySvg: previous.geometrySvg, artworkVariant: previous.artworkVariant, svgLayerId: previous.svgLayerId, svgLayerIds: previous.svgLayerIds,
         ...(previous.arrangementSourceAssetId ? { w: artwork.width * scale, h: artwork.height * scale } : {}),
       }
     })

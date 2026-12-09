@@ -24,13 +24,13 @@ function markers(asset = source, patch = {}, withLastMember = true) {
   return { page, assets, markers: dimensionGroups(page).map(group => imageDimensionMarkerLayout(group, page, assets)) }
 }
 
-test('nonlast chain height rulers retain the top and measured value but end at the embedded picture bottom', () => {
+test('nonlast chain height rulers measure one hole through the embedded picture bottom', () => {
   for (const productName of ['串串挂件', 'Chained Charms']) {
     const { markers: [marker] } = markers({ ...source, productName })
     assert.equal(marker.y1, 50)
     assert.equal(marker.y2, 190)
     assert.equal(marker.imageEnd, 190)
-    assert.equal(marker.label, '40.0 mm')
+    assert.equal(marker.label, '35.0 mm')
     assert.equal(marker.textY, 120)
     assert.equal(marker.extension[1][1], 190)
   }
@@ -69,7 +69,7 @@ test('picture endpoint follows movement, display scale and custom ranges without
   assert.equal(marker.imageEnd, 270)
   assert.equal(marker.y1, 81)
   assert.equal(marker.y2, 249)
-  assert.equal(marker.label, '40.0 mm')
+  assert.equal(marker.label, '35.0 mm')
   assert.equal(JSON.stringify(source), before)
 })
 
@@ -78,17 +78,28 @@ test('an extended picture-bottom ruler survives saved state, movement, scaling a
   const { page, assets, markers: [marker] } = markers(source, { ...saved, y: 180, w: 150, h: 240 })
   assert.equal(marker.y1, 60)
   assert.equal(marker.y2, 300)
-  assert.equal(marker.label, '40.0 mm')
+  assert.equal(marker.label, '35.0 mm')
   const document = new dom.window.DOMParser().parseFromString(pageRasterSvg(page, assets), 'image/svg+xml')
   assert.equal(document.querySelector('[data-printflow-dimension]').querySelectorAll('line')[1].getAttribute('y1'), '300')
 })
 
-test('export uses the same picture-bottom ruler geometry and unchanged size text', () => {
+test('export uses the same picture-bottom ruler geometry and one-hole measurement', () => {
   const { page, assets } = markers()
   const document = new dom.window.DOMParser().parseFromString(pageRasterSvg(page, assets), 'image/svg+xml')
   const marker = document.querySelector('[data-printflow-dimension]')
   assert.equal(marker.querySelectorAll('line')[1].getAttribute('y1'), '190')
-  assert.equal(marker.querySelector('text').textContent, '40.0 mm')
+  assert.equal(marker.querySelector('text').textContent, '35.0 mm')
+})
+
+test('a shortened ruler keeps both line segments within the saved endpoints in print output', () => {
+  const { page, assets, markers: [marker] } = markers(source, { rulerHeightRange: [.45, .55] })
+  const document = new dom.window.DOMParser().parseFromString(pageRasterSvg(page, assets), 'image/svg+xml')
+  const lines = [...document.querySelectorAll('[data-printflow-dimension] line')].slice(2)
+  assert.equal(marker.gap, (marker.y2 - marker.y1) / 2)
+  for (const line of lines) for (const attribute of ['y1', 'y2']) {
+    const coordinate = Number(line.getAttribute(attribute))
+    assert.ok(coordinate >= marker.y1 && coordinate <= marker.y2)
+  }
 })
 
 test('source position includes nonzero viewBox, ancestor transforms and fitted raster size', () => {

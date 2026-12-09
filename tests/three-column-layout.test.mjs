@@ -1,5 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+
+test('a small combined sticker and keychain batch fits on one page without mixing their rows', () => {
+  const assets = ['Stickers', 'Keychains', 'Keychains'].map((productName, i) => ({ id: `mixed-${i}`, name: `mixed-${i}`, productId: productName,
+    productName, width: 70, height: 90, attributes: {}, svg: '<svg/>', previewUrl: '', thumbnailUrl: '' }))
+  const pages = paginateAssets(assets)
+  assert.equal(pages.length, 1)
+  assert.equal(pages[0].imageGroups.length, 3)
+  assert.notEqual(pages[0].imageGroups[0].y, pages[0].imageGroups[1].y)
+})
 import { paginateAssets, autoArrangePages } from '../src/modules/schematic/services/paginationService.ts'
 import { dimensionGroups, imageDimensionMarkerLayout, dimensionForItem, rulerDimensionLabel, physicalSourceSize, formatDimensionNumber } from '../src/modules/schematic/services/imageDimensionService.ts'
 
@@ -33,16 +42,18 @@ test('Stickers pages keep their blank slots and do not backfill other products',
  assert.equal(stickerPage.imageGroups[0].productKey, 'stickers')
 })
 
-test('a sticker product page never receives another product during blank-space packing', () => {
+test('keychain rows use remaining sticker page space and paper has its own page', () => {
  const sources = [
   ...Array.from({ length: 8 }, (_, index) => asset(`sticker-${index}`, 'Clear Stickers')),
   ...Array.from({ length: 12 }, (_, index) => asset(`keychain-${index}`, 'Keychains')),
+  asset('banner', 'Glossy Paper Banner', { 'Print Option': 'Double Sided Different Design' }),
  ]
  const pages = paginateAssets(sources)
- for (const page of pages) {
-  if (!page.imageGroups.some(group => group.protectPageFill)) continue
-  assert.ok(page.imageGroups.every(group => group.protectPageFill), 'sticker page contains a non-sticker group')
- }
+ const stickerPage = pages.find(page => page.imageGroups.some(group => group.productKey === 'clear stickers'))
+ assert.ok(stickerPage.imageGroups.some(group => group.productKey === 'keychains'))
+ const paper = pages.find(page => page.items.some(item => item.assetId === 'banner'))
+ assert.equal(paper.items.length, 2)
+ assert.equal(paper.items.find(item => item.derivedFrom).mirrorX, false)
 })
 
 test('photo holder roles retain compressed size differences and their original aspect ratios', () => {

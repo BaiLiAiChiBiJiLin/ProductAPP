@@ -112,9 +112,13 @@ export default function ArtworkContextMenu({ target, item, asset, batchId, onClo
         ] },
         ...(layers.some(layer => layer.role === 'back') ? [{ key: 'show-back', label: '展示背面', icon: <FlipHorizontal2 size={14}/>, disabled: !onShowBack }] : []),
         { key: 'horizontal', label: '横排', disabled: !onHorizontal },
+        { key: 'flip-horizontal', label: '水平翻转' },
+        { key: 'flip-vertical', label: '垂直翻转' },
         { key: 'replace', label: '更换图片', icon: <ImageUp size={14}/>, disabled: !onReplace },
       ],
       onClick: ({ key }) => {
+        if (key === 'flip-horizontal') { onChange({ ...item, mirrorX: !item.mirrorX }); onClose(); return }
+        if (key === 'flip-vertical') { onChange({ ...item, mirrorY: !item.mirrorY }); onClose(); return }
         if (key === 'show-back') { onClose(); if (version) onShowBack?.(item.id, originalSvg, version); else onShowBack?.(item.id); return }
         if (key === 'layer-retry') { setRetry(value => value + 1); return }
         if (key === 'horizontal') { onClose(); onHorizontal?.(item.id); return }

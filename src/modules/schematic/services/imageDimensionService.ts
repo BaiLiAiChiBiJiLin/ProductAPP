@@ -182,17 +182,18 @@ export function imageDimensionMarkerLayout(group: ImageGroup, page: Page, assets
   if (!dimension || !item || item.suppressRuler) return undefined
   const asset = assets.get(item.assetId)!
   const axis = group.id.endsWith('-width') ? 'width' : group.id.endsWith('-height') ? 'height' : undefined
-  dimension = dimensionForItem(asset, item, axis, precision, decimalPlaces)
   const imageLeft = item.x - Math.abs(item.w) / 2
   const imageRight = item.x + Math.abs(item.w) / 2
   const imageTop = item.y - Math.abs(item.h) / 2
   const imageBottom = item.y + Math.abs(item.h) / 2
   const markerAxis = axis ?? (dimension.horizontal ? 'width' : 'height')
+  const pictureRatio = markerAxis === 'height' ? pictureRulerBottomRatio(item, page, assets) : 1
+  dimension = dimensionForItem(asset, item, axis, precision, decimalPlaces, pictureRatio)
   const measurement = dimensionMeasurement(asset, item, markerAxis)
   const heightRatio = measurement.sourceMm > 0 ? measurement.displayMm / measurement.sourceMm : 1
   const imageStart = markerAxis === 'width' ? imageLeft : imageTop
   const imageEnd = markerAxis === 'width' ? imageRight
-    : imageTop + (imageBottom - imageTop) * heightRatio * pictureRulerBottomRatio(item, page, assets)
+    : imageTop + (imageBottom - imageTop) * heightRatio * pictureRatio
   // Keep saved ranges relative to the same default anchor, while allowing the
   // shortened ruler to extend all the way to the original source bottom.
   const rangeMax = imageEnd > imageStart ? Math.max(1, ((markerAxis === 'width' ? imageRight : imageBottom) - imageStart) / (imageEnd - imageStart)) : 1
@@ -200,7 +201,7 @@ export function imageDimensionMarkerLayout(group: ImageGroup, page: Page, assets
   const rulerStart = imageStart + (imageEnd - imageStart) * range[0]
   const rulerEnd = imageStart + (imageEnd - imageStart) * range[1]
   const labelWidth = Math.max(16, dimension.label.length * 4 + 4)
-  const gap = labelWidth / 2 + 3
+  const gap = rulerLabelGap(labelWidth, rulerEnd - rulerStart)
   // An image can be dragged across its original cell inside the product block.
   // Only the outer block may constrain label placement; endpoints measure the image.
   const block = page.imageGroups?.find(candidate => candidate.itemIds.includes(item.id)) ?? group
@@ -217,6 +218,10 @@ export function imageDimensionMarkerLayout(group: ImageGroup, page: Page, assets
   // Shift every left ruler, including its label and arrows, without moving artwork.
   const x = Math.max(block.x + VERTICAL_MARKER_INSET, imageLeft - VERTICAL_MARKER_GAP) - VERTICAL_MARKER_LEFT_OFFSET
   return { ...dimension, itemId: item.id, axis: markerAxis, imageStart, imageEnd, rangeMax, range, x1: x, y1, x2: x, y2, extension: [[x, y1, item.x, y1], [x, y2, item.x, y2]], textX: x, textY: (y1 + y2) / 2, textWidth: labelWidth, textRotation: -90, gap }
+}
+
+export function rulerLabelGap(labelWidth: number, span: number) {
+  return Math.min(labelWidth / 2 + 3, span / 2)
 }
 
 function escape(value: string) {
@@ -249,17 +254,18 @@ function dimensionMeasurement(asset: Asset, item: DimensionItem, axis?: 'width' 
 }
 
 /** Source size determines the physical scale; an optional axis selects width or height. */
-export function dimensionForItem(asset: Asset, item: DimensionItem, axis?: 'width' | 'height', precision: DimensionDisplayPrecision = 'default', decimalPlaces = 1): ImageDimension {
+export function dimensionForItem(asset: Asset, item: DimensionItem, axis?: 'width' | 'height', precision: DimensionDisplayPrecision = 'default', decimalPlaces = 1, pictureRatio = 1): ImageDimension {
   const { horizontal } = dimensionMeasurement(asset, item, axis)
   const unit = item.rulerUnit ?? 'mm'
-  return { horizontal, label: `${formatDimensionNumber(rulerDimensionValue(asset, item, axis), precision, decimalPlaces)} ${unit}` }
+  return { horizontal, label: `${formatDimensionNumber(rulerDimensionValue(asset, item, axis, pictureRatio), precision, decimalPlaces)} ${unit}` }
 }
 
 /** The editable value is stored in millimetres, so changing units remains lossless. */
-export function rulerDimensionValue(asset: Asset, item: DimensionItem, axis?: 'width' | 'height') {
+export function rulerDimensionValue(asset: Asset, item: DimensionItem, axis?: 'width' | 'height', pictureRatio = 1) {
   const { horizontal, displayMm } = dimensionMeasurement(asset, item, axis)
   const overrideMm = horizontal ? item.rulerWidthMm : item.rulerHeightMm
-  const valueMm = overrideMm !== undefined && Number.isFinite(overrideMm) && overrideMm > 0 ? overrideMm : displayMm
+  const valueMm = overrideMm !== undefined && Number.isFinite(overrideMm) && overrideMm > 0
+    ? overrideMm : displayMm * (horizontal ? 1 : pictureRatio)
   return valueMm / (item.rulerUnit === 'cm' ? 10 : item.rulerUnit === 'in' ? 25.4 : 1)
 }
 
@@ -275,9 +281,9 @@ export function rulerDimensionAxis(asset: Asset, item: Pick<Page['items'][number
 }
 
 /** Return the Size text for the selected ruler axis without changing source dimensions. */
-export function rulerDimensionLabel(asset: Asset, item: DimensionItem, precision: DimensionDisplayPrecision = 'default', decimalPlaces = 1) {
+export function rulerDimensionLabel(asset: Asset, item: DimensionItem, precision: DimensionDisplayPrecision = 'default', decimalPlaces = 1, pictureRatio = 1) {
   const axis = rulerSizeAxis(asset, item)
-  return axis ? dimensionForItem(asset, item, axis, precision, decimalPlaces).label : undefined
+  return axis ? dimensionForItem(asset, item, axis, precision, decimalPlaces, pictureRatio).label : undefined
 }
 
 /** Only the selected Size axis changes its details when both rulers are visible. */

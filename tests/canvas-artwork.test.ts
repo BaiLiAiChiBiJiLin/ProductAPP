@@ -1,7 +1,21 @@
 import { expect, test } from 'vitest'
+
+test('dropping a pool replacement on either face updates the pair with inherited attributes and stable group identities', () => {
+  const source = asset('old', { productId: 'custom:1', productName: 'Keychains', attributes: { QT: '20', Finish: 'epoxy' }, attributesConfirmed: true })
+  const replacement = asset('new', { productId: 'a', width: 80, height: 120 })
+  const front = item('front', { assetId: 'old' }), back = item('back', { assetId: 'old', derivedFrom: 'front', mirrorX: true })
+  const pages: Page[] = [{ id: 1, name: 'page', items: [front, back], imageGroups: [{ id: 'g', itemIds: ['front', 'back'], x: 0, y: 0, width: 200, height: 300 }] }]
+  for (const target of ['front', 'back']) {
+    const output = replaceCanvasItemFromPool([source, replacement], pages, target, replacement)
+    expect(output.pages[0].items.map(value => value.assetId)).toEqual(['new', 'new'])
+    expect(output.assets.find(value => value.id === 'new')).toMatchObject({ productId: source.productId, attributes: source.attributes, attributesConfirmed: true })
+    expect(output.pages[0].imageGroups?.[0].itemIds).toEqual(['front', 'back'])
+  }
+  expect(source.attributesConfirmed).toBe(true)
+})
 import type { Asset, Item, Page } from '../src/model'
 import { defaultLayoutBounds, pageRasterSvg, pageSvg } from '../src/model'
-import { replaceCanvasItemArtwork, replaceCanvasItemWithAsset } from '../src/modules/schematic/services/canvasArtworkService'
+import { replaceCanvasItemArtwork, replaceCanvasItemWithAsset, replaceCanvasItemFromPool } from '../src/modules/schematic/services/canvasArtworkService'
 import { autoArrangePages, paginateAssets } from '../src/modules/schematic/services/paginationService'
 import { groupForDimensionDisplay } from '../src/modules/schematic/services/dimensionDisplayService'
 import type { DimensionDisplayOverride } from '../src/modules/schematic/services/imageDimensionService'

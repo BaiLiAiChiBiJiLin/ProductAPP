@@ -4,6 +4,15 @@ import { classifyAssetsByProductAndPrint } from '../src/modules/schematic/servic
 
 const asset = (id, productId, print) => ({ id, name: id, productId, width: 1, height: 1, svg: '', previewUrl: '', thumbnailUrl: '', attributes: { 'Print Option': print } })
 
+test('custom entries with the same product name group matching finish and size despite different saved IDs', () => {
+  const entry = (id, finish, size, print = 'Single Sided') => ({
+    ...asset(id, `custom:${id}`, print), productName: '圆形徽章',
+    attributes: { Finish: finish, Size: size, 'Print Option': print },
+  })
+  const input = [entry('a', 'glitter', '40 mm'), entry('b', 'matte', '40 mm'), entry('c', 'glitter', '50 mm'), entry('d', 'glitter', '4 cm', 'Double Sided')]
+  assert.deepEqual(classifyAssetsByProductAndPrint(input).map(value => value.id), ['a', 'd', 'c', 'b'])
+})
+
 test('classification sorts products and then print options by descending count', () => {
   const input = [
     asset('a-y-1', 'A', 'Y'), asset('b-z-1', 'B', 'Z'), asset('a-x-1', 'A', 'X'),
