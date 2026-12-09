@@ -520,6 +520,7 @@ mod tests {
                 front_id: String::new(),
                 back_id: None,
                 window_id: None,
+                omit_back: false,
                 back_offset: Offset::default(),
                 window_offset: Offset::default(),
             }],
@@ -552,6 +553,95 @@ mod tests {
             assert_eq!(plane[25 * 100 + 40], 0, "unrotated frame must stay empty");
             assert_eq!(plane[80 * 100 + 80], if c == 3 || c == 8 { 255 } else { 0 });
             assert_eq!(plane[0], if c == 3 || c == 8 { 255 } else { 0 });
+        }
+    }
+    #[test]
+    fn mixed_board_photoshop_planes_omit_back_channels_only_for_flagged_sources() {
+        use crate::imposition_cmyk::{Offset, Placement, Source as Specification};
+        let job = Job {
+            width_mm: 10.,
+            height_mm: 10.,
+            dpi: 300,
+            different_back: false,
+            auto_align: false,
+            sources: vec![
+                Specification {
+                    key: "normal".into(),
+                    label: "normal".into(),
+                    width_mm: 2.,
+                    height_mm: 2.,
+                    front_id: String::new(),
+                    back_id: None,
+                    window_id: None,
+                    omit_back: false,
+                    back_offset: Offset::default(),
+                    window_offset: Offset::default(),
+                },
+                Specification {
+                    key: "pin".into(),
+                    label: "pin".into(),
+                    width_mm: 2.,
+                    height_mm: 2.,
+                    front_id: String::new(),
+                    back_id: None,
+                    window_id: None,
+                    omit_back: true,
+                    back_offset: Offset::default(),
+                    window_offset: Offset::default(),
+                },
+            ],
+            placements: vec![
+                Placement {
+                    source_key: "normal".into(),
+                    x: 1.,
+                    y: 1.,
+                    width: 2.,
+                    height: 2.,
+                    rotation: 0.,
+                },
+                Placement {
+                    source_key: "pin".into(),
+                    x: 6.,
+                    y: 1.,
+                    width: 2.,
+                    height: 2.,
+                    rotation: 0.,
+                },
+            ],
+            holes: vec![],
+        };
+        let normal_data = Converted {
+            width: 1,
+            height: 1,
+            inks: compressed(&[120, 120, 120, 120, 255, 120, 120, 120, 120], false).unwrap(),
+            mask: compressed(&[255], false).unwrap(),
+            layers: None,
+            window_skipped: false,
+        };
+        let pin_data = Converted {
+            width: 1,
+            height: 1,
+            inks: compressed(&[120, 120, 120, 120, 255, 0, 0, 0, 0], false).unwrap(),
+            mask: compressed(&[255], false).unwrap(),
+            layers: None,
+            window_skipped: false,
+        };
+        let sources = HashMap::from([
+            ("normal".into(), Source::new(&normal_data).unwrap()),
+            ("pin".into(), Source::new(&pin_data).unwrap()),
+        ]);
+        for c in 0..9 {
+            let plane = board_plane(&job, &sources, c, 100, 100, None).unwrap();
+            let expected_normal = if c == 4 { 255 } else { 120 };
+            let expected_pin = if c < 4 {
+                120
+            } else if c == 4 {
+                255
+            } else {
+                0
+            };
+            assert_eq!(plane[20 * 100 + 20], expected_normal, "normal channel {c}");
+            assert_eq!(plane[20 * 100 + 70], expected_pin, "pin channel {c}");
         }
     }
 }

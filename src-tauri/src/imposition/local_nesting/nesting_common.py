@@ -635,41 +635,81 @@ def compact_and_refill(srcs, bank, placed, remaining, board_w, board_h, gap, mar
                        order_mode='large', lookahead=1, progress=None):
     """Compact a board at continuous spacing and pack extra demand into freed space.
 
-    Only commits when at least one extra piece is added and passes exact
-    Shapely validation; otherwise leaves ``placed`` and ``remaining`` untouched.
+    Repeats up to 3 rounds while extra pieces fit, then compacts the newly
+    added pieces so the bottom remains tight. Only commits when at least one
+    extra piece is added and passes exact Shapely validation; otherwise leaves
+    ``placed`` and ``remaining`` untouched.
     """
     if len(placed) < 2 or not any(remaining) or any('poly' not in srcs[p['i']] for p in placed):
         return placed
     board_area = (board_w - 2 * margin) * (board_h - 2 * margin)
-    placed_area = sum(srcs[p['i']]['area'] for p in placed)
-    min_rem_area = min((srcs[i]['area'] for i, q in enumerate(remaining) if q > 0), default=float('inf'))
-    if board_area > 0 and placed_area + min_rem_area > board_area + 1e-6:
-        return placed
-    profile_inc("compact_refill_calls")
-    compacted, moved = compact_board(srcs, placed, board_w, board_h, gap, margin, passes=2)
-    if moved < 0.4:
-        return placed
+    current = placed
+    rem_cur = list(remaining)
+    added_any = False
     try:
-        occ = rasterize_placements(srcs, compacted, board_w, board_h, gap, margin, res)
-        rem_trial = list(remaining)
-        with profile_stage("compact_refill"):
-            extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
-                             seed, 'low', order_mode, max(1, lookahead), progress,
-                             initial_occupancy=occ)
-            if not extra and order_mode != 'small':
-                rem_trial = list(remaining)
-                extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
-                                 seed + 17, 'top', 'small', 1, progress,
-                                 initial_occupancy=occ)
-        if not extra:
+        for round_idx in range(3):
+            if not any(rem_cur):
+                break
+            placed_area = sum(srcs[p['i']]['area'] for p in current)
+            min_rem_area = min((srcs[i]['area'] for i, q in enumerate(rem_cur) if q > 0), default=float('inf'))
+            if board_area > 0 and placed_area + min_rem_area > board_area + 1e-6:
+                break
+            profile_inc("compact_refill_calls")
+            compacted, moved = compact_board(srcs, current, board_w, board_h, gap, margin, passes=4)
+            if moved < 0.4:
+                break
+            occ = rasterize_placements(srcs, compacted, board_w, board_h, gap, margin, res)
+            round_seed = seed + round_idx * 31
+            with profile_stage("compact_refill"):
+                extra, rem_trial = [], list(rem_cur)
+                extra_ortho, rem_ortho = [], list(rem_cur)
+                if _has_angle_variants(srcs, bank, rem_cur):
+                    extra_ortho = pack_one(
+                        srcs, bank, rem_ortho, board_w, board_h, gap, margin, res,
+                        round_seed, 'low', order_mode, max(1, lookahead), progress,
+                        initial_occupancy=occ, allowed_angles=ORTHO_ALL)
+                    if not extra_ortho:
+                        rem_ortho = list(rem_cur)
+                        extra_ortho = pack_one(
+                            srcs, bank, rem_ortho, board_w, board_h, gap, margin, res,
+                            round_seed + 17, 'top', 'small', 1, progress,
+                            initial_occupancy=occ, allowed_angles=ORTHO_ALL)
+                if extra_ortho and not any(rem_ortho):
+                    extra, rem_trial = extra_ortho, rem_ortho
+                else:
+                    extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
+                                     round_seed, 'low', order_mode, max(1, lookahead), progress,
+                                     initial_occupancy=occ)
+                    if not extra:
+                        rem_trial = list(rem_cur)
+                        extra = pack_one(srcs, bank, rem_trial, board_w, board_h, gap, margin, res,
+                                         round_seed + 17, 'top', 'small', 1, progress,
+                                         initial_occupancy=occ)
+                    if extra_ortho:
+                        ortho_area = sum(srcs[p['i']]['area'] for p in extra_ortho)
+                        all_area = sum(srcs[p['i']]['area'] for p in extra)
+                        if ortho_area >= all_area - 1e-6 and len(extra_ortho) >= len(extra):
+                            extra, rem_trial = extra_ortho, rem_ortho
+            if not extra:
+                break
+            merged = compacted + extra
+            if not _board_geometry_valid(srcs, merged, board_w, board_h, gap, margin):
+                break
+            current = merged
+            rem_cur = rem_trial
+            added_any = True
+            profile_inc("compact_refill_added")
+        if not added_any:
             return placed
-        merged = compacted + extra
-        if not _board_geometry_valid(srcs, merged, board_w, board_h, gap, margin):
-            return placed
-        remaining[:] = rem_trial
-        profile_inc("compact_refill_added")
-        return merged
+        final_compacted, _ = compact_board(srcs, current, board_w, board_h, gap, margin, passes=4)
+        if _board_geometry_valid(srcs, final_compacted, board_w, board_h, gap, margin):
+            current = final_compacted
+        remaining[:] = rem_cur
+        return current
     except MemoryError:
+        if added_any:
+            remaining[:] = rem_cur
+            return current
         return placed
 
 
@@ -774,6 +814,12 @@ def _pack_material_boards_impl(srcs, bank, quantities, args, seed_offset=0, prog
     active_first = sum(q > 0 for q in remaining)
     use_lookahead_first = 1 < active_first <= MAX_LOOKAHEAD_TYPES
     first_trials = []
+    if active_first == 1:
+        lat_rem = remaining.copy()
+        lat_placed = pack_single_source_lattice(
+            srcs, bank, lat_rem, args.board_width, args.board_height, args.gap, args.margin)
+        if lat_placed:
+            first_trials.append((lat_placed, lat_rem))
     if _has_angle_variants(srcs, bank, remaining):
         rem = remaining.copy()
         placed = pack_one(srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
@@ -857,7 +903,13 @@ def _pack_material_boards_impl(srcs, bank, quantities, args, seed_offset=0, prog
         trials = []
         active_now = sum(q > 0 for q in remaining)
         use_lookahead_now = 1 < active_now <= MAX_LOOKAHEAD_TYPES
-        if _has_angle_variants(srcs, bank, remaining):
+        if active_now == 1:
+            lat_rem = remaining.copy()
+            lat_placed = pack_single_source_lattice(
+                srcs, bank, lat_rem, args.board_width, args.board_height, args.gap, args.margin)
+            if lat_placed:
+                trials.append((lat_placed, lat_rem))
+        if not (trials and not any(trials[0][1])) and _has_angle_variants(srcs, bank, remaining):
             rem = remaining.copy()
             ortho_placed = pack_one(
                 srcs, bank, rem, args.board_width, args.board_height, args.gap, args.margin,
@@ -933,4 +985,392 @@ def _pack_material_boards_impl(srcs, bank, quantities, args, seed_offset=0, prog
             raise SystemExit('No remaining item fits; try a smaller gap or finer resolution')
         if not commit_board(placed, next_remaining):
             return None
-    return result
+    return orthogonalize_boards(
+        srcs, bank, result, args.board_width, args.board_height, args.gap, args.margin,
+        args.resolution, args.seed + seed_offset + 900)
+
+
+def orthogonalize_boards(srcs, bank, boards, board_w, board_h, gap, margin, res, seed, validate=None):
+    """Replace any board template containing oblique angles with an orthogonal layout
+    when the exact same piece counts fit orthogonally without changing sheet or layout counts."""
+    if not boards:
+        return boards
+    groups = {}
+    for index, board in enumerate(boards):
+        key = tuple(sorted(
+            (p['i'], round(float(p['angle']) % 360.0, 4), round(float(p['tx']), 7), round(float(p['ty']), 7))
+            for p in board
+        ))
+        groups.setdefault(key, []).append(index)
+    updated = list(boards)
+    changed = False
+    for group_idx, indices in enumerate(groups.values()):
+        sample = updated[indices[0]]
+        target_counts = [0] * len(srcs)
+        for p in sample:
+            target_counts[p['i']] += 1
+        active_srcs = [s for s in srcs if target_counts[s['i']] > 0]
+        order = 'large' if len(active_srcs) > 1 else 'small'
+        la = 2 if 1 < len(active_srcs) <= MAX_LOOKAHEAD_TYPES else 1
+        if len(active_srcs) == 1:
+            lat_rem = list(target_counts)
+            lat_cand = pack_single_source_lattice(
+                srcs, bank, lat_rem, board_w, board_h, gap, margin)
+            if lat_cand and not any(lat_rem):
+                sample_non_o = non_orthogonal_count(sample)
+                sample_angles = {round(float(p['angle']) % 360.0, 2) for p in sample}
+                lat_angles = {round(float(p['angle']) % 360.0, 2) for p in lat_cand}
+                sample_max_y = max((float(p['ty']) for p in sample), default=0.0)
+                lat_max_y = max((float(p['ty']) for p in lat_cand), default=0.0)
+                if (sample_non_o > 0
+                        or len(lat_angles) < len(sample_angles)
+                        or (len(lat_angles) == len(sample_angles) and lat_max_y + 1.0 < sample_max_y)):
+                    valid_lat = True
+                    if validate is not None:
+                        try:
+                            validate([lat_cand])
+                        except (Exception, SystemExit):
+                            valid_lat = False
+                    if valid_lat:
+                        for idx in indices:
+                            updated[idx] = lat_cand
+                        changed = True
+                        continue
+        if non_orthogonal_count(sample) == 0:
+            distinct_angles = {round(float(p['angle']) % 360.0, 2) for p in sample}
+            replaced_single_axis = False
+            if len(distinct_angles) > 2 and _has_angle_variants(srcs, bank, target_counts):
+                for t_idx, angles_filter in enumerate((ORTHO_HORIZONTAL, ORTHO_VERTICAL)):
+                    rem = list(target_counts)
+                    t_seed = seed + group_idx * 31 + t_idx
+                    try:
+                        cand = pack_one(
+                            active_srcs, bank, rem, board_w, board_h, gap, margin, res,
+                            t_seed, 'top', order, la, allowed_angles=angles_filter)
+                    except (Exception, SystemExit):
+                        continue
+                    if not cand or any(rem):
+                        continue
+                    compacted, moved = compact_board(srcs, cand, board_w, board_h, gap, margin, passes=4)
+                    if moved >= 0.4 and _board_geometry_valid(srcs, compacted, board_w, board_h, gap, margin):
+                        cand = compacted
+                    if not _board_geometry_valid(srcs, cand, board_w, board_h, gap, margin):
+                        continue
+                    if validate is not None:
+                        try:
+                            validate([cand])
+                        except (Exception, SystemExit):
+                            continue
+                    for idx in indices:
+                        updated[idx] = cand
+                    changed = True
+                    replaced_single_axis = True
+                    break
+            if not replaced_single_axis:
+                compacted, moved = compact_board(srcs, sample, board_w, board_h, gap, margin, passes=4)
+                if moved >= 0.4 and _board_geometry_valid(srcs, compacted, board_w, board_h, gap, margin):
+                    if validate is not None:
+                        try:
+                            validate([compacted])
+                        except (Exception, SystemExit):
+                            compacted = None
+                    if compacted is not None:
+                        for idx in indices:
+                            updated[idx] = compacted
+                        changed = True
+            continue
+        if not _has_angle_variants(srcs, bank, target_counts):
+            continue
+        trials = [
+            ('top', order, False, ORTHO_HORIZONTAL),
+            ('top', order, False, ORTHO_VERTICAL),
+            ('top', order, False, ORTHO_ALL),
+            ('low', order, False, ORTHO_ALL),
+            ('top', order, True, ORTHO_ALL),
+            ('bl', 'mixed', False, ORTHO_ALL),
+        ]
+        for t_idx, (mode, t_order, use_cols, angles_filter) in enumerate(trials):
+            rem = list(target_counts)
+            t_seed = seed + group_idx * 31 + t_idx
+            try:
+                if use_cols:
+                    cand = pack_one_columns(
+                        active_srcs, bank, rem, board_w, board_h, gap, margin, res,
+                        t_seed, mode, t_order, la, allowed_angles=angles_filter)
+                else:
+                    cand = pack_one(
+                        active_srcs, bank, rem, board_w, board_h, gap, margin, res,
+                        t_seed, mode, t_order, la, allowed_angles=angles_filter)
+            except (Exception, SystemExit):
+                continue
+            if not cand or any(rem):
+                continue
+            compacted, moved = compact_board(srcs, cand, board_w, board_h, gap, margin, passes=4)
+            if moved >= 0.4 and _board_geometry_valid(srcs, compacted, board_w, board_h, gap, margin):
+                cand = compacted
+            if not _board_geometry_valid(srcs, cand, board_w, board_h, gap, margin):
+                continue
+            if validate is not None:
+                try:
+                    validate([cand])
+                except (Exception, SystemExit):
+                    continue
+            for idx in indices:
+                updated[idx] = cand
+            changed = True
+            break
+    return updated if changed else boards
+
+
+def _lattice_min_shift(p_fixed, p_move, ux, uy, target_gap, lo, hi, iters):
+    if p_fixed.distance(affinity.translate(p_move, ux * hi, uy * hi)) < target_gap:
+        return None
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        if p_fixed.distance(affinity.translate(p_move, ux * mid, uy * mid)) >= target_gap:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _lattice_min_shift_group(fixed_list, move_list, ux, uy, target_gap, lo, hi, iters):
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        ok = True
+        for pm in move_list:
+            pmt = affinity.translate(pm, ux * mid, uy * mid)
+            for pf in fixed_list:
+                if pf.distance(pmt) < target_gap:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if ok:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _eval_lattice_candidate(src_idx, poly, frame, eff_w, eff_h, margin, target_gap, a1, a2, mode, frac, iters):
+    p1 = affinity.rotate(poly, a1, origin=(0, 0))
+    f1b = affinity.rotate(frame, a1, origin=(0, 0)).bounds
+    p1_n = affinity.translate(p1, -f1b[0], -f1b[1])
+    w1, h1 = f1b[2] - f1b[0], f1b[3] - f1b[1]
+    if w1 > eff_w - 1e-4 or h1 > eff_h - 1e-4:
+        return None
+
+    p2 = affinity.rotate(poly, a2, origin=(0, 0))
+    f2b = affinity.rotate(frame, a2, origin=(0, 0)).bounds
+    p2_n = affinity.translate(p2, -f2b[0], -f2b[1])
+    w2, h2 = f2b[2] - f2b[0], f2b[3] - f2b[1]
+    if w2 > eff_w - 1e-4 or h2 > eff_h - 1e-4:
+        return None
+
+    eps = 1e-4
+    placed = []
+    max_y = 0.0
+    if mode == 'row':
+        px_same1 = _lattice_min_shift(p1_n, p1_n, 1.0, 0.0, target_gap, w1 * 0.5, w1 + target_gap + 2.0, iters)
+        if px_same1 is None:
+            return None
+        px_same2 = px_same1 if a1 == a2 else _lattice_min_shift(p2_n, p2_n, 1.0, 0.0, target_gap, w2 * 0.5, w2 + target_gap + 2.0, iters)
+        if px_same2 is None:
+            return None
+        dy = frac * h1
+        p2_y = affinity.translate(p2_n, 0.0, dy)
+        dx = _lattice_min_shift(p1_n, p2_y, 1.0, 0.0, target_gap, 0.0, w1 + target_gap + 2.0, iters)
+        if dx is None:
+            return None
+        p2_p = affinity.translate(p2_y, dx, 0.0)
+        px_cross = _lattice_min_shift(p2_p, p1_n, 1.0, 0.0, target_gap, dx, dx + w2 + target_gap + 2.0, iters)
+        if px_cross is None:
+            return None
+        px = max(px_same1, px_same2, px_cross)
+        y_off = -min(0.0, dy)
+        row_items, row_polys = [], []
+        x = eps
+        while x + w1 <= eff_w - eps or (x + dx >= eps and x + dx + w2 <= eff_w - eps):
+            if x + w1 <= eff_w - eps:
+                row_items.append((a1, x, y_off, w1, h1, f1b[0], f1b[1]))
+                row_polys.append(affinity.translate(p1_n, x, y_off))
+            if x + dx >= eps and x + dx + w2 <= eff_w - eps:
+                row_items.append((a2, x + dx, dy + y_off, w2, h2, f2b[0], f2b[1]))
+                row_polys.append(affinity.translate(p2_n, x + dx, dy + y_off))
+            x += px
+        if not row_polys:
+            return None
+        py = _lattice_min_shift_group(
+            row_polys[:3], row_polys[:3], 0.0, 1.0, target_gap,
+            0.0, max(h1, h2) + abs(dy) + target_gap + 2.0, iters)
+        if py <= 1e-4:
+            return None
+        y = eps
+        while True:
+            added = 0
+            for ang, rx, ry, rw, rh, fx0, fy0 in row_items:
+                if y + ry >= eps and y + ry + rh <= eff_h - eps:
+                    placed.append((y + ry, rx, dict(i=src_idx, angle=ang, tx=margin + rx - fx0, ty=margin + y + ry - fy0)))
+                    if y + ry + rh > max_y:
+                        max_y = y + ry + rh
+                    added += 1
+            if added == 0:
+                break
+            y += py
+    else:
+        py_same1 = _lattice_min_shift(p1_n, p1_n, 0.0, 1.0, target_gap, h1 * 0.5, h1 + target_gap + 2.0, iters)
+        if py_same1 is None:
+            return None
+        py_same2 = py_same1 if a1 == a2 else _lattice_min_shift(p2_n, p2_n, 0.0, 1.0, target_gap, h2 * 0.5, h2 + target_gap + 2.0, iters)
+        if py_same2 is None:
+            return None
+        dx = frac * w1
+        p2_x = affinity.translate(p2_n, dx, 0.0)
+        dy = _lattice_min_shift(p1_n, p2_x, 0.0, 1.0, target_gap, 0.0, h1 + target_gap + 2.0, iters)
+        if dy is None:
+            return None
+        p2_p = affinity.translate(p2_x, 0.0, dy)
+        py_cross = _lattice_min_shift(p2_p, p1_n, 0.0, 1.0, target_gap, dy, dy + h2 + target_gap + 2.0, iters)
+        if py_cross is None:
+            return None
+        py = max(py_same1, py_same2, py_cross)
+        x_off = -min(0.0, dx)
+        col_items, col_polys = [], []
+        y = eps
+        while y + h1 <= eff_h - eps or (y + dy >= eps and y + dy + h2 <= eff_h - eps):
+            if y + h1 <= eff_h - eps:
+                col_items.append((a1, x_off, y, w1, h1, f1b[0], f1b[1]))
+                col_polys.append(affinity.translate(p1_n, x_off, y))
+            if y + dy >= eps and y + dy + h2 <= eff_h - eps:
+                col_items.append((a2, dx + x_off, y + dy, w2, h2, f2b[0], f2b[1]))
+                col_polys.append(affinity.translate(p2_n, dx + x_off, y + dy))
+            y += py
+        if not col_polys:
+            return None
+        px = _lattice_min_shift_group(
+            col_polys[:3], col_polys[:3], 1.0, 0.0, target_gap,
+            0.0, max(w1, w2) + abs(dx) + target_gap + 2.0, iters)
+        if px <= 1e-4:
+            return None
+        x = eps
+        while True:
+            added = 0
+            for ang, cx, cy, cw, ch, fx0, fy0 in col_items:
+                if x + cx >= eps and x + cx + cw <= eff_w - eps:
+                    placed.append((cy, x + cx, dict(i=src_idx, angle=ang, tx=margin + x + cx - fx0, ty=margin + cy - fy0)))
+                    if cy + ch > max_y:
+                        max_y = cy + ch
+                    added += 1
+            if added == 0:
+                break
+            x += px
+    if not placed:
+        return None
+    placed.sort(key=lambda item: (round(item[0], 3), round(item[1], 3)))
+    return [item[2] for item in placed], max_y
+
+
+def pack_single_source_lattice(srcs, bank, remaining, board_w, board_h, gap, margin=0.0, allowed_angles=None):
+    """Build a continuous true-polygon orthogonal interlocking lattice for a single-SKU board.
+
+    Eliminates 0.5 mm raster bloat and top-to-bottom row drift by tiling exact
+    minimum-clearance (0/180 or 90/270) interlocking pairs, strictly verified
+    against true-polygon spacing and frame bounds. Results are cached on the
+    source so repeated queries across baselines and quotas cost < 1 ms.
+    """
+    active = [s for s in srcs if remaining[s['i']] > 0]
+    if len(active) != 1:
+        return []
+    src = active[0]
+    poly = src.get('poly')
+    if poly is None or poly.is_empty:
+        return []
+    eff_w = board_w - 2.0 * margin
+    eff_h = board_h - 2.0 * margin
+    if eff_w <= 0.0 or eff_h <= 0.0:
+        return []
+    available = {round(float(m['angle']) % 360.0, 2) for m in bank[src['i']]}
+    if allowed_angles is not None:
+        allowed_set = {round(float(a) % 360.0, 2) for a in allowed_angles}
+        available = available & allowed_set
+    usable_ortho = tuple(a for a in (0.0, 90.0, 180.0, 270.0) if a in available)
+    if not usable_ortho:
+        return []
+
+    cache = src.setdefault('_lattice_cache', {})
+    cache_key = (round(board_w, 4), round(board_h, 4), round(gap, 4), round(margin, 4), usable_ortho)
+    if cache_key not in cache:
+        frame = src.get('frame')
+        if frame is None:
+            frame = poly.envelope
+        spoly = poly.simplify(0.08, preserve_topology=True)
+        if spoly.is_empty:
+            spoly = poly
+        pairs = [
+            (a1, a2) for a1, a2 in ((0.0, 180.0), (90.0, 270.0), (0.0, 0.0), (90.0, 90.0))
+            if a1 in usable_ortho and a2 in usable_ortho
+        ]
+        fracs = (-0.75, -0.6, -0.5, -0.35, -0.2, 0.0, 0.2, 0.35, 0.5, 0.6, 0.75)
+        coarse_hits = []
+        tgap_coarse = gap + 0.02
+        for a1, a2 in pairs:
+            distinct = 1 if a1 == a2 else 2
+            for mode in ('row', 'col'):
+                for frac in fracs:
+                    if a1 == a2 and frac < 0.0:
+                        continue
+                    res = _eval_lattice_candidate(
+                        src['i'], spoly, frame, eff_w, eff_h, margin,
+                        tgap_coarse, a1, a2, mode, frac, iters=10)
+                    if res is not None:
+                        cand, max_y = res
+                        coarse_hits.append((len(cand), -distinct, -max_y, a1, a2, mode, frac))
+        coarse_hits.sort(reverse=True)
+        # Keep top seeds per (a1, a2, mode) so no single orientation crowds out
+        # a tighter interlocking pair during exact-polygon refinement.
+        per_group = {}
+        selected_hits = []
+        for hit in coarse_hits:
+            group_key = (hit[3], hit[4], hit[5])
+            count_in_group = per_group.get(group_key, 0)
+            if count_in_group < 2:
+                per_group[group_key] = count_in_group + 1
+                selected_hits.append(hit)
+        refine_specs = []
+        seen_specs = set()
+        for _, _, _, a1, a2, mode, frac in selected_hits[:8]:
+            for delta in (0.0, -0.05, 0.05):
+                f_val = round(frac + delta, 3)
+                if a1 == a2 and f_val < 0.0:
+                    continue
+                if abs(f_val) > 0.85:
+                    continue
+                spec = (a1, a2, mode, f_val)
+                if spec not in seen_specs:
+                    seen_specs.add(spec)
+                    refine_specs.append(spec)
+        best_board = []
+        best_key = (0, 0, 0.0)
+        tgap_exact = gap + 0.02
+        for a1, a2, mode, frac in refine_specs:
+            res = _eval_lattice_candidate(
+                src['i'], poly, frame, eff_w, eff_h, margin,
+                tgap_exact, a1, a2, mode, frac, iters=16)
+            if res is None:
+                continue
+            cand, max_y = res
+            key = (len(cand), -(1 if a1 == a2 else 2), -max_y)
+            if key <= best_key:
+                continue
+            if _board_geometry_valid(srcs, cand, board_w, board_h, gap, margin):
+                best_board = cand
+                best_key = key
+        cache[cache_key] = best_board
+
+    full_board = cache[cache_key]
+    if not full_board:
+        return []
+    take = min(remaining[src['i']], len(full_board))
+    remaining[src['i']] -= take
+    return [dict(p, i=src['i']) for p in full_board[:take]]

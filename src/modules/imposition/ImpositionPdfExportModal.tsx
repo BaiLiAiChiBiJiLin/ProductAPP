@@ -9,8 +9,11 @@ import { applySourceAssignmentsToSameName, buildImpositionTemplatePreview, build
 import type { ExportSvgSource } from './impositionSvgExport'
 import { chooseImpositionPdfDirectory, exportImpositionPdfs, type ImpositionPdfExportProgress } from './impositionPdfExportService'
 import './impositionPdfExport.css'
-import { createCmykExportPlan, type CmykSettings, type CmykExportPlan } from './impositionCmykExport'
+import { createCmykExportPlan, shouldOmitBackCmyk, type CmykSettings, type CmykExportPlan } from './impositionCmykExport'
+import { readCmykBackConfig, subscribeCmykBackConfig } from './cmykBackConfig'
 import { checkExportTemplate, type ExportGeometryCheck } from './impositionExportDiagnostics'
+import { loadPublicProductConfigs } from '../schematic/services/publicProductOptionService'
+import type { ProductConfig } from '../schematic/services/productConfigService'
 
 type ExportModel = ReturnType<typeof createImpositionExportModel>
 type Props = { geometry?: ExportGeometryCheck; pages: PackedItem[][]; imageSources: Record<string, string>; widthMm: number; heightMm: number; holes?: { count: number; sizeMm: number; gapMm: number; leftMm: number }; onClose: () => void }
@@ -129,6 +132,16 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
     catch { /* Unavailable preference storage must not prevent exporting. */ }
   }, [exportFormats])
   const [cmykSettings, setCmykSettings] = useState<CmykSettings>({ dpi: 400, autoAlign: false })
+  const [omittedProductIds, setOmittedProductIds] = useState<string[]>(() => readCmykBackConfig().omittedProductIds)
+  useEffect(() => subscribeCmykBackConfig(() => setOmittedProductIds(readCmykBackConfig().omittedProductIds)), [])
+  const [publicProducts, setPublicProducts] = useState<ProductConfig[]>([])
+  useEffect(() => {
+    let cancelled = false
+    try {
+      void loadPublicProductConfigs().then(items => { if (!cancelled) setPublicProducts(items) }).catch(() => {})
+    } catch { /* Non-Tauri or partially mocked runtime falls back to image product metadata. */ }
+    return () => { cancelled = true }
+  }, [])
   const [runtimeIssues, setRuntimeIssues] = useState<Record<string, string>>({})
   const [sourceErrors, setSourceErrors] = useState<Record<string, string>>({})
   const [geometryChecks, setGeometryChecks] = useState<{ templates: ExportModel['templates']; issues: Record<string, string[]> }>()
@@ -244,12 +257,13 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
   const cmykPlan = useMemo(() => {
     const plans = new Map<string, CmykExportPlan | undefined>()
     const issues: Record<string, string> = {}
+    const options = { omittedProductIds, publicProducts }
     if (includeCmyk && model) for (const board of model.templates) {
-      try { plans.set(board.id, createCmykExportPlan(model, board.id, cmykSettings)) }
+      try { plans.set(board.id, createCmykExportPlan(model, board.id, cmykSettings, options)) }
       catch (reason) { issues[board.id] = reason instanceof Error ? reason.message : String(reason) }
     }
     return { plans, issues, issue: templateIds.map(id => issues[id]).filter(Boolean).join('；') }
-  }, [includeCmyk, model, templateIds, cmykSettings])
+  }, [includeCmyk, model, templateIds, cmykSettings, omittedProductIds, publicProducts])
   const boardIssues = useMemo(() => Object.fromEntries((model?.templates ?? []).map(board => {
     const issues = [...(geometryChecks?.templates === model?.templates ? geometryChecks?.issues[board.id] ?? [] : [])]
     for (const sourceId of board.sourceIds) {
@@ -275,6 +289,14 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
   const exportedPdfCount = completedFiles.filter(path => /\.pdf$/iu.test(path)).length - exportedCmykCount
   const completedSummary = [[exportedPdfCount, 'PDF'], [exportedDxfCount, 'DXF'], [exportedCmykCount, 'CMYK PDF']].filter(([count]) => count).map(([count, type]) => `${count} 个 ${type}`).join('、')
   const currentCmykPlan = template ? cmykPlan.plans.get(template.id) : undefined
+  const currentOmitBackCount = currentCmykPlan ? currentCmykPlan.sources.filter(item => item.omitBack).length : 0
+  const currentAllOmitBack = !!currentCmykPlan && currentOmitBackCount === currentCmykPlan.sources.length
+  const currentSameFaceAutoFill = !!currentCmykPlan && currentCmykPlan.differentBack && currentCmykPlan.sources.some(item => !item.back && !item.omitBack)
+  const activeSourceOmitBack = useMemo(() => {
+    if (!template || !source) return false
+    const placement = template.placements.find(item => (item.image.sourceImageId ?? item.image.id.replace(/#qt-\d+$/u, '')) === source.sourceId)
+    return shouldOmitBackCmyk(placement?.image, { omittedProductIds, publicProducts })
+  }, [template, source, omittedProductIds, publicProducts])
   async function exportPdf() {
     if (operationLock.current || !selectedModel || !outputCount || exportPlan.issue || cmykPlan.issue || pendingCount > 0 || geometryChecking || selectedGeometryIssue || selectedSourceIssue) return
     operationLock.current = true
@@ -285,9 +307,10 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
       const exportedAt = new Date()
       setDate(exportedAt)
       const entries = enumerateImpositionPdfExports(selectedModel, { date: exportedAt, templateIds })
+      const cmykOptions = { omittedProductIds, publicProducts }
       const result = await exportImpositionPdfs(directory, entries.map(entry => ({ ...entry,
         exportPdf: includePdf,
-        cmyk: includeCmyk ? createCmykExportPlan(selectedModel, entry.templateId, cmykSettings) : undefined,
+        cmyk: includeCmyk ? createCmykExportPlan(selectedModel, entry.templateId, cmykSettings, cmykOptions) : undefined,
         pages: entry.pages.map(page => ({ label: page.groupName, exportDxf: includeDxf && page.groupId === 'paths', renderSvg: () => renderImpositionSvgExport(selectedModel, page) })) })), setProgress)
       setCompletedFiles(result.completedFiles)
       setExportWarnings(result.warnings ?? [])
@@ -309,7 +332,7 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
       {includeCmyk && <div className="imposition-export-cmyk-settings" aria-label="CMYK 导出设置">
         <label>分辨率<Select aria-label="CMYK 分辨率" disabled={busy} value={cmykSettings.dpi} options={[{ value: 400, label: '400 ppi' }, { value: 300, label: '300 ppi' }]} onChange={dpi => setCmykSettings(s => ({ ...s, dpi }))}/></label>
         <Checkbox disabled={busy} checked={cmykSettings.autoAlign} onChange={e => setCmykSettings(s => ({ ...s, autoAlign: e.target.checked }))}>按可见区域居中对齐</Checkbox>
-        {currentCmykPlan && <span role="status" aria-label="CMYK 自动识别">本版：{currentCmykPlan.differentBack ? '双面不同图' : '双面同图'} · {currentCmykPlan.sources.some(item => !!item.window) ? '有彩窗' : '无彩窗'}{currentCmykPlan.differentBack && currentCmykPlan.sources.some(item => !item.back) ? ' · 同图图片自动补入背面' : ''}</span>}
+        {currentCmykPlan && <span role="status" aria-label="CMYK 自动识别">本版：{currentAllOmitBack ? '仅正面四色（已去背面四色）' : currentCmykPlan.differentBack ? '双面不同图' : '双面同图'} · {currentCmykPlan.sources.some(item => !!item.window) ? '有彩窗' : '无彩窗'}{currentSameFaceAutoFill ? ' · 同图图片自动补入背面' : ''}{!currentAllOmitBack && currentOmitBackCount > 0 ? ` · ${currentOmitBackCount} 项已去背面四色` : ''}</span>}
         <small>250.icm · White 收缩 1 像素 · ZIP 无损</small>
       </div>}
       {geometryChecking && <Loading size="small" inline text="检查各版式的边界、轮廓和图片间距…"/>}
@@ -325,7 +348,7 @@ export default function ImpositionPdfExportModal({ pages, imageSources, widthMm,
         <section className="imposition-export-layers"><strong>SVG 图层</strong><Select aria-label="选择 SVG" showSearch optionFilterProp="label" value={activeSourceId || undefined} disabled={busy} virtual listHeight={280} listItemHeight={56} options={template?.sourceIds.map(id => ({ value: id, label: model.sources[id].fileName }))} optionRender={option => <div className="imposition-export-source-option">{sourcePaths.get(String(option.value)) ? <ImpositionThumbnail path={sourcePaths.get(String(option.value))!} name={model.sources[String(option.value)].fileName}/> : <SourceBlobThumbnail source={model.sources[String(option.value)]}/>}<span>{option.label}</span></div>} onChange={id => { setActiveSourceId(id); setLayerIds([]); setAppliedMessage('') }}/>
           {source && <><div className="imposition-export-source-preview" aria-busy={layerPreview.loading}>
             <button type="button" className="imposition-export-source-artwork" aria-label="放大 SVG 图层预览" title="查看大图，可继续缩放" disabled={layerPreview.loading || !layerPreviewUrl} onClick={() => setLayerPreviewOpen(true)}>{layerPreview.loading ? <Loading size="small" text="生成图层预览…"/> : layerPreviewUrl && <><img src={layerPreviewUrl} alt={layerIds.length ? '选中图层预览' : '当前 SVG 原图'}/><span className="imposition-export-preview-magnifier" aria-hidden="true"><ZoomIn size={15}/></span></>}</button>
-            <div className="imposition-export-source-caption"><span>{layerIds.length ? `选中 ${layerIds.length} 个图层` : '勾选图层可单独预览'}</span><span>同一 SVG 在本版式中的所有副本同步修改</span>{layerPreview.error && <small role="alert">图层预览失败：{layerPreview.error}</small>}</div>
+            <div className="imposition-export-source-caption"><span>{layerIds.length ? `选中 ${layerIds.length} 个图层` : '勾选图层可单独预览'}</span><span>同一 SVG 在本版式中的所有副本同步修改</span>{includeCmyk && activeSourceOmitBack && <Tag color="blue">CMYK 已按四色配置去除背面四色</Tag>}{layerPreview.error && <small role="alert">图层预览失败：{layerPreview.error}</small>}</div>
           </div>
             {layerPreviewUrl && <Image src={layerPreviewUrl} alt={layerIds.length ? '选中 SVG 图层大图' : 'SVG 原图大图'} wrapperStyle={{ display: 'none' }} preview={{
               visible: layerPreviewOpen,

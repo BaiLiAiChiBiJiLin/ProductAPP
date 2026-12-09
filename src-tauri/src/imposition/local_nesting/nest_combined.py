@@ -12,10 +12,12 @@ from shapely import affinity
 
 from nesting_common import (
     ORTHO_ALL,
+    ORTHO_HORIZONTAL,
     ORTHO_VERTICAL,
     compact_and_refill,
     compact_board,
     non_orthogonal_count,
+    orthogonalize_boards,
     pack_material_boards,
     pack_one,
     pack_one_columns,
@@ -41,11 +43,15 @@ def _round(value):
     return math.floor(float(value) * 100 + .5) / 100
 
 
+MAX_DILUTED_PACKABLE_HEADROOM = 0.15
+
+
 class CuttingScore:
     """The UI's cutting identity, separate from printed-artwork template identity."""
-    def __init__(self, srcs, origin=(0., 0.)):
+    def __init__(self, srcs, origin=(0., 0.), *, headroom_fn=None):
         self.srcs = srcs
         self.origin = origin
+        self.headroom_fn = headroom_fn
         self.shape_ids = {}
         shapes = {}
         for source in srcs:
@@ -97,17 +103,29 @@ class CuttingScore:
         sheets, layouts = len(boards), len(programs)
         return SHEET_WEIGHT * sheets + CUTTING_LAYOUT_WEIGHT * layouts, sheets, layouts, round(footprint, 7)
 
+    def _is_over_diluted(self, boards):
+        if self.headroom_fn is None or len(boards) < 2:
+            return False
+        # Only inspect the fullest board: if even the fullest board can still
+        # pack >15% additional demand by actual nesting, the plan diluted all
+        # boards evenly instead of filling front boards and leaving a clean tail.
+        fullest = max(boards, key=lambda b: (_area(b, self.srcs), len(b)))
+        return self.headroom_fn(fullest) > MAX_DILUTED_PACKABLE_HEADROOM
+
     def rank(self, boards):
-        """Full comparison key: 60:40 cost, sheets, cutting, print templates,
-        fuller main boards / emptier tail remnant, neatness, and envelope."""
+        """Full comparison key: 60:40 cost, front-loaded fullness guard, sheets,
+        cutting, print templates, fuller main boards / emptier tail remnant,
+        neatness, and envelope."""
         score, sheets, layouts, footprint = self.score(boards)
+        over_diluted = 1 if self._is_over_diluted(boards) else 0
+        effective_score = score + (SHEET_WEIGHT * over_diluted)
         print_templates = len({_art_key(board) for board in boards})
         sheet_areas = [_area(board, self.srcs) for board in boards]
         min_area = round(min(sheet_areas), 3) if sheet_areas else 0.0
         max_area = round(max(sheet_areas), 3) if sheet_areas else 0.0
         concentration = round(sum(area * area for area in sheet_areas), 3)
         non_ortho = sum(non_orthogonal_count(board) for board in boards)
-        return (score, sheets, layouts, print_templates,
+        return (effective_score, over_diluted, score, sheets, layouts, print_templates,
                 min_area, -max_area, -concentration, non_ortho, footprint)
 
     def metrics(self, boards):
@@ -169,12 +187,50 @@ def _donor_sets(boards, srcs):
     return trials
 
 
+def _make_headroom_probe(job, args):
+    """Measure extra packable capacity on a board by actual nesting (cached per layout)."""
+    srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
+    active_srcs = [s for s in srcs if quantities[s['i']] > 0]
+    probe_cache = {}
+
+    def headroom(board):
+        if not board or not active_srcs:
+            return 0.0
+        key = _art_key(board)
+        if key in probe_cache:
+            return probe_cache[key]
+        board_area = _area(board, srcs)
+        if board_area <= 0:
+            probe_cache[key] = 0.0
+            return 0.0
+        counts = Counter(p['i'] for p in board)
+        rem = [max(0, quantities[i] - counts[i]) for i in range(len(srcs))]
+        if not any(rem):
+            probe_cache[key] = 0.0
+            return 0.0
+        try:
+            occupancy = occupied_grid(srcs, board, args, bank=bank)
+            extra = pack_one(
+                active_srcs, bank, rem, args.board_width, args.board_height,
+                args.gap, args.margin, args.resolution, args.seed + 901,
+                'low' if len(active_srcs) > 1 else 'top',
+                'large' if len(active_srcs) > 1 else 'small',
+                1, initial_occupancy=occupancy)
+            ratio = _area(extra, srcs) / board_area if extra else 0.0
+        except (Exception, SystemExit):
+            ratio = 0.0
+        probe_cache[key] = ratio
+        return ratio
+
+    return headroom
+
+
 def improve_occupied_boards(job, args, baseline, *, validate, origin=(0., 0.), progress=None,
-                            max_searches=MAX_REPAIR_SEARCHES, diagnostics=None):
+                            max_searches=MAX_REPAIR_SEARCHES, diagnostics=None, headroom_fn=None):
     """Try bounded true-shape tail transfers, retaining a validated full baseline."""
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     _validate_complete(srcs, quantities, baseline, validate)
-    scorer = CuttingScore(srcs, origin)
+    scorer = CuttingScore(srcs, origin, headroom_fn=headroom_fn or _make_headroom_probe(job, args))
     best = baseline
     best_rank = scorer.rank(best)
     best_score = scorer.score(best)
@@ -384,11 +440,11 @@ def _template_neighborhoods(boards, srcs, board_area):
 
 
 def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), progress=None,
-                            max_searches=MAX_TEMPLATE_SEARCHES, diagnostics=None):
+                            max_searches=MAX_TEMPLATE_SEARCHES, diagnostics=None, headroom_fn=None):
     """Release positions in a template neighborhood, repack, and commit atomically."""
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     _validate_complete(srcs, quantities, baseline, validate)
-    scorer = CuttingScore(srcs, origin)
+    scorer = CuttingScore(srcs, origin, headroom_fn=headroom_fn or _make_headroom_probe(job, args))
     best, best_rank, best_score = baseline, scorer.rank(baseline), scorer.score(baseline)
     active_total = sum(q > 0 for q in quantities)
     effective_max = min(max_searches, 32) if (max_searches == MAX_TEMPLATE_SEARCHES and active_total > 12) else max_searches
@@ -526,12 +582,99 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     return best
 
 
+def _tighten_repeated_from_tail(job, args, boards, scorer, validate):
+    """Move whole-repeat shares from a sparse tail board into repeated main templates.
+
+    For example, if 4 identical main boards each hold 55 pieces and a tail board
+    holds 5 pieces, compacting each main board to absorb 1 extra piece turns
+    ``4*55 + 5`` into ``4*56 + 1`` without adding cutting layouts.
+    """
+    if len(boards) < 2:
+        return boards
+    srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
+    best = boards
+    best_rank = scorer.rank(best)
+    for _ in range(4):
+        groups = _template_groups(best)
+        repeats = sorted((g for g in groups if len(g) >= 2), key=lambda g: -len(g))
+        tails = sorted((g for g in groups if len(g) == 1), key=lambda g: _area(best[g[0]], srcs))
+        if not repeats or not tails:
+            break
+        improved = False
+        for tail_group in tails:
+            tail_idx = tail_group[0]
+            tail_counts = [0] * len(srcs)
+            for p in best[tail_idx]:
+                tail_counts[p['i']] += 1
+            for main_group in repeats:
+                repeat = len(main_group)
+                per_main_quota = [tail_counts[i] // repeat for i in range(len(srcs))]
+                if not any(per_main_quota):
+                    continue
+                main_board = best[main_group[0]]
+                rem_quota = list(per_main_quota)
+                active_q = sum(q > 0 for q in rem_quota)
+                refilled = compact_and_refill(
+                    srcs, bank, main_board, rem_quota, args.board_width, args.board_height,
+                    args.gap, args.margin, args.resolution, args.seed + 733,
+                    'large' if active_q > 1 else 'small', max(1, args.lookahead))
+                if len(refilled) <= len(main_board):
+                    continue
+                added = Counter(p['i'] for p in refilled) - Counter(p['i'] for p in main_board)
+                new_tail_counts = [tail_counts[i] - added.get(i, 0) * repeat for i in range(len(srcs))]
+                if any(q < 0 for q in new_tail_counts):
+                    continue
+                new_tail = []
+                if any(new_tail_counts):
+                    active_srcs = [s for s in srcs if new_tail_counts[s['i']] > 0]
+                    t_order = 'large' if len(active_srcs) > 1 else 'small'
+                    for angles_filter in (ORTHO_HORIZONTAL, ORTHO_VERTICAL, ORTHO_ALL, None):
+                        t_rem = list(new_tail_counts)
+                        try:
+                            cand_tail = pack_one(
+                                active_srcs, bank, t_rem, args.board_width, args.board_height,
+                                args.gap, args.margin, args.resolution, args.seed + 751,
+                                'top', t_order, max(1, args.lookahead), allowed_angles=angles_filter)
+                        except (Exception, SystemExit):
+                            continue
+                        if cand_tail and not any(t_rem):
+                            new_tail = cand_tail
+                            break
+                    if not new_tail:
+                        continue
+                candidate = []
+                main_set = set(main_group)
+                for idx, b in enumerate(best):
+                    if idx == tail_idx:
+                        if new_tail:
+                            candidate.append(new_tail)
+                    elif idx in main_set:
+                        candidate.append(refilled)
+                    else:
+                        candidate.append(b)
+                try:
+                    _validate_complete(srcs, quantities, candidate, validate)
+                except (Exception, SystemExit):
+                    continue
+                cand_rank = scorer.rank(candidate)
+                if cand_rank < best_rank:
+                    best, best_rank = candidate, cand_rank
+                    improved = True
+                    break
+            if improved:
+                break
+        if not improved:
+            break
+    return best
+
+
 def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.), precomputed=None):
     """Generate both real baselines (or reuse validated precomputed ones), then seek a better legal 60:40 plan."""
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     if not any(quantities):
         return []
-    scorer = CuttingScore(srcs, origin)
+    headroom_fn = _make_headroom_probe(job, args)
+    scorer = CuttingScore(srcs, origin, headroom_fn=headroom_fn)
     diagnostics = job.setdefault('combinedDiagnostics', {})
     diagnostics['weights'] = dict(sheets=SHEET_WEIGHT, cuttingLayouts=CUTTING_LAYOUT_WEIGHT)
     diagnostics['baselines'] = {}
@@ -623,12 +766,17 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
 
     with profile_stage("combined.improve_occupied"):
         best = improve_occupied_boards(job, args, best, validate=validate, origin=origin,
-                                       progress=repair_report if progress else None, diagnostics=diagnostics)
+                                       progress=repair_report if progress else None, diagnostics=diagnostics,
+                                       headroom_fn=headroom_fn)
     emit('模板重组：释放少量尾板与重复模板的位置，再比较完整方案', 880)
     with profile_stage("combined.improve_template"):
         best = improve_template_boards(job, args, best, validate=validate, origin=origin,
                                       progress=(lambda detail, done, count: emit(detail, 880 + 119 * done / max(1, count))) if progress else None,
-                                      diagnostics=diagnostics)
+                                      diagnostics=diagnostics, headroom_fn=headroom_fn)
+    best = _tighten_repeated_from_tail(job, args, best, scorer, validate)
+    best = orthogonalize_boards(
+        srcs, bank, best, args.board_width, args.board_height, args.gap, args.margin,
+        args.resolution, args.seed + 900, validate=validate)
     _validate_complete(srcs, quantities, best, validate)
     final_score = scorer.score(best)
     emit(f'综合搜索完成：{final_score[1]} 块板材，{final_score[2]} 套切割布局，尚余 0 QT，已通过间距与数量校验', 1000)

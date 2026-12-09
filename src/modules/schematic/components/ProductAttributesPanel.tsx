@@ -62,7 +62,7 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
   const [notice, noticeContext] = message.useMessage()
   const [localMode, setMode] = useState<'existing' | 'custom'>('existing')
   const [productSource, setProductSource] = useState<ProductSource>('local')
-  const [publicCategoryId, setPublicCategoryId] = useState('')
+  const [publicCategoryId, setPublicCategoryId] = useState<string | undefined>(undefined)
   const [localDraft, setDraft] = useState(emptyAttributeDraft)
   const [localCustom, setCustom] = useState(emptyCustomProduct)
   const editor = session?.editors[session.activeId] ?? { mode: localMode, draft: localDraft, custom: localCustom }
@@ -77,7 +77,7 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
   const [previousSelection, setPreviousSelection] = useState<string | null>(null)
   if (selectionKey !== previousSelection) {
     setPreviousSelection(selectionKey)
-    setPublicCategoryId('')
+    setPublicCategoryId(undefined)
     setError('')
     const cached = selected.length === 1 ? grouping?.readDraft(selected[0].id) : undefined
     const next = cached?.draft ?? readSelectionDraft(selected)
@@ -118,7 +118,11 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
     const category = item.category ?? PUBLIC_UNCATEGORIZED_CATEGORY
     return [category.id, category] as const
   })).values()], [publicProducts])
-  const activeCategoryId = publicCategories.some(category => category.id === publicCategoryId) ? publicCategoryId : ''
+  const inferredCategoryId = productTab === 'public' && product?.id.startsWith('public:')
+    ? (product.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id
+    : ''
+  const requestedCategoryId = publicCategoryId === undefined ? inferredCategoryId : publicCategoryId
+  const activeCategoryId = publicCategories.some(category => category.id === requestedCategoryId) ? requestedCategoryId : ''
   const tabProducts = productTab === 'public'
     ? publicProducts.filter(item => !activeCategoryId || (item.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id === activeCategoryId)
     : localProducts
@@ -130,6 +134,7 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
   }
   const selectProduct = (id: string) => {
     setProductSource(id.startsWith('public:') ? 'public' : 'local')
+    if (id.startsWith('public:')) setPublicCategoryId(undefined)
     const selectedProduct = products.find(item => item.id === id)
     const defaults = selectedProduct ? defaultCatalogSelection(selectedProduct) : { attributes: {}, images: {} }
     changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: id, attributes: defaults.attributes, images: defaults.images, finishMatchDisabled: false } }, true)
@@ -177,7 +182,7 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
           changeEditor(nextEditor, Boolean(groupingTrigger(nextEditor, products)))
           return
         }
-        if (key === 'public' && productTab !== 'public') setPublicCategoryId('')
+        if (key === 'public' && productTab !== 'public') setPublicCategoryId(undefined)
         setProductSource(key as ProductSource)
         const nextEditor = { ...editor, mode: 'existing' as const, draft: productTab === key ? draft : { ...draft, productId: '', attributes: {}, images: {}, finishMatchDisabled: false } }
         changeEditor(nextEditor, false)
