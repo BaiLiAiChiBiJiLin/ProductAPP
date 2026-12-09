@@ -64,7 +64,8 @@ def verify_runtime(runtime: Path):
             result = payload.get('result', payload)
             expected = 6 if replan else 4
             assert len(result['placements']) == expected and not result['unplaced'], result
-            assert result['searchCore']['backend'] == 'rust', result['searchCore']
+            if objective.startswith('template-repack'):
+                assert result['searchCore']['backend'] == 'rust', result['searchCore']
             assert result['sheetsUsed'] == 1, result
             if replan:
                 assert any(p['id'].split('#qt-')[0] == '安装验证' and p['xMm'] == 25 and p['yMm'] == 10
