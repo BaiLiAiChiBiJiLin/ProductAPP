@@ -357,6 +357,36 @@ class CombinedNestingTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertEqual(errors[0][1], 400 if strategy == 'uniform' else 800)
 
+    def test_orthogonalize_boards_replaces_oblique_template_preserving_counts(self):
+        import nesting_common
+        job, args, validate = self.setup_core([item('a', 4, 8, 6)], width=30, height=20)
+        oblique_board = [dict(i=0, angle=15.0, tx=5.0 + k * 4.0, ty=5.0) for k in range(3)]
+        boards = [oblique_board, list(oblique_board)]
+        cleaned = nesting_common.orthogonalize_boards(
+            job['srcs'], job['bank'], boards, args.board_width, args.board_height,
+            args.gap, args.margin, args.resolution, args.seed, validate=validate)
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual([len(b) for b in cleaned], [3, 3])
+        self.assertEqual(sum(nesting_common.non_orthogonal_count(b) for b in cleaned), 0)
+        self.assertEqual(cleaned[0], cleaned[1])
+        validate(cleaned)
+
+    def test_single_source_lattice_packs_interlocking_shapes_tightly_and_validates(self):
+        import nesting_common
+        # Asymmetric teardrop-like polygon that interlocks well under 0/180 or 90/270
+        teardrop = [[10, 0], [16, 4], [20, 14], [18, 26], [10, 30], [2, 26], [0, 14], [4, 4]]
+        job, args, validate = self.setup_core(
+            [dict(id='drop', widthMm=20, heightMm=30, quantity=30, polygon=teardrop)],
+            width=100, height=120)
+        rem = list(job['quantities'])
+        placed = nesting_common.pack_single_source_lattice(
+            job['srcs'], job['bank'], rem, args.board_width, args.board_height, args.gap, args.margin)
+        self.assertGreaterEqual(len(placed), 12)
+        self.assertEqual(len(placed) + rem[0], 30)
+        self.assertEqual(nesting_common.non_orthogonal_count(placed), 0)
+        self.assertLessEqual(len({round(p['angle'] % 360.0, 2) for p in placed}), 2)
+        validate([placed])
+
 
 if __name__ == '__main__':
     unittest.main()

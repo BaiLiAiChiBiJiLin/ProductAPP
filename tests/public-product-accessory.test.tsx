@@ -141,7 +141,7 @@ test('public product categories default to all and filter specific products incl
   expect((await confirmSelection(confirm, 2)).productId).toBe('public:P99')
 })
 
-test('changing the category clears the previous product options and image selection restores all categories', async () => {
+test('changing the category clears the previous product options and image selection echoes the asset public category', async () => {
   const initial = mount()
   await selectPublicProduct()
   await choose('配件样式', 'U形扣')
@@ -157,7 +157,7 @@ test('changing the category clears the previous product options and image select
   const other: Asset = { ...asset, id: 'other', productId: 'public:P99', productName: '其他产品' }
   initial.rerender(<ConfigProvider theme={{ token: { motion: false } }}><ProductAttributesPanel
     allowGrouping={false} assets={[other]} selectedAssetIds={new Set([other.id])} onConfirmAttributes={initial.confirm}/></ConfigProvider>)
-  expect(input('产品大类').closest('.ant-select')?.textContent).toContain('全部产品')
+  expect(input('产品大类').closest('.ant-select')?.textContent).toContain('未分类产品')
   expect(input('具体产品').closest('.ant-select')?.textContent).toContain('其他产品')
 })
 
@@ -200,6 +200,8 @@ test('public accessory values and selected color image restore from the confirme
 
   const restored = mount(saved)
   expect(screen.getByRole('tab', { name: '公共产品' }).getAttribute('aria-selected')).toBe('true')
+  expect(input('产品大类').closest('.ant-select')?.textContent).toContain('钥匙扣')
+  expect(input('具体产品').closest('.ant-select')?.textContent).toContain('透明亚克力钥匙扣')
   expect(input('配件样式').closest('.ant-select')?.textContent).toContain('星形扣')
   expect(input('配件颜色').closest('.ant-select')?.textContent).toContain('星形扣-41')
   expect(screen.getByRole('img', { name: '配件颜色：星形扣-41' }).getAttribute('src')).toBe('star-41.png')

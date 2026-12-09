@@ -1,8 +1,15 @@
-import { expect, test } from 'vitest'
+import { beforeEach, expect, test } from 'vitest'
 import { createImpositionExportModel, enumerateImpositionPdfExports, parseImpositionSvgSource, renderImpositionSvgExport } from '../src/modules/imposition/impositionSvgExport'
-import { createCmykExportPlan, type CmykSettings } from '../src/modules/imposition/impositionCmykExport'
+import { createCmykExportPlan, shouldOmitBackCmyk, type CmykSettings } from '../src/modules/imposition/impositionCmykExport'
+import { resetCmykBackConfig, setProductBackCmykEnabled } from '../src/modules/imposition/cmykBackConfig'
+import type { ProductConfig } from '../src/modules/schematic/services/productConfigService'
 import type { PackedItem } from '../src/modules/imposition/packingAlgorithms'
 import type { ProductionImage } from '../src/modules/imposition/impositionRecords'
+
+beforeEach(() => {
+  localStorage.clear()
+  resetCmykBackConfig()
+})
 
 const settings: CmykSettings = { dpi: 400, autoAlign: true }
 const image = { id: 'art', sourceImageId: 'art', name: 'art', filePath: 'art.svg', widthMm: 20, heightMm: 10 } as ProductionImage
@@ -162,4 +169,84 @@ test('each board detects its own faces and windows, including same-face products
   const changed = createCmykExportPlan(m, m.templates[0].id, settings)!
   expect(changed.differentBack).toBe(false)
   expect(changed.sources.every(source => !source.back && !source.window)).toBe(true)
+})
+
+test('shouldOmitBackCmyk defaults to keeping back CMYK for all products and toggles dynamically with four-color config', () => {
+  const catalog: ProductConfig[] = [
+    { id: 'public:P46', title: '透明亚克力别针', category: { id: 'pins', title: '徽章/别针' }, options: [] },
+    { id: 'public:P31', title: '透明亚克力钥匙扣', category: { id: 'keychains', title: '钥匙扣' }, options: [] },
+  ]
+  const pin = { productId: 'public:P46', productName: '透明亚克力别针' }
+  const keychain = { productId: 'public:P31', productName: '透明亚克力钥匙扣' }
+  // Default: every product keeps back CMYK
+  expect(shouldOmitBackCmyk(pin, { publicProducts: catalog })).toBe(false)
+  expect(shouldOmitBackCmyk(keychain, { publicProducts: catalog })).toBe(false)
+  // Uncheck pin in four-color config -> pin omits back CMYK, keychain keeps it
+  setProductBackCmykEnabled(['public:P46'], false)
+  expect(shouldOmitBackCmyk(pin, { publicProducts: catalog })).toBe(true)
+  expect(shouldOmitBackCmyk({ productId: 'P46', productName: '透明亚克力别针' }, { publicProducts: catalog })).toBe(true)
+  expect(shouldOmitBackCmyk({ productId: '', productName: '透明亚克力别针' }, { publicProducts: catalog })).toBe(true)
+  expect(shouldOmitBackCmyk(keychain, { publicProducts: catalog })).toBe(false)
+  // Re-check pin -> back CMYK comes back
+  setProductBackCmykEnabled(['public:P46'], true)
+  expect(shouldOmitBackCmyk(pin, { publicProducts: catalog })).toBe(false)
+})
+
+test('mixed board omits back CMYK only for products unchecked in four-color config and restores when re-checked', () => {
+  const pinSvg = parseImpositionSvgSource({ sourceId: 'pin', fileName: 'pin.svg', svgText: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">${images}</svg>` })
+  pinSvg.layers.forEach(layer => { if (layer.label === 'front') layer.defaultGroupId = 'image-front'; if (layer.label === 'back') layer.defaultGroupId = 'image-back' })
+  const normalSameSvg = parseImpositionSvgSource({ sourceId: 'same', fileName: 'same.svg', svgText: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><image id="front" width="20" height="10" href="data:image/png;base64,U0FNRQ=="/></svg>' })
+  const normalDiffSvg = parseImpositionSvgSource({ sourceId: 'diff', fileName: 'diff.svg', svgText: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">${images}</svg>` })
+  normalDiffSvg.layers.forEach(layer => { if (layer.label === 'front') layer.defaultGroupId = 'image-front'; if (layer.label === 'back') layer.defaultGroupId = 'image-back' })
+
+  const pinItem: PackedItem = {
+    image: { ...image, id: 'pin#qt-1', sourceImageId: 'pin', productId: 'public:P46', productName: '透明亚克力别针', attributes: { 'Accessories Style': 'Pin Accessories' } },
+    x: 10, y: 12, width: 20, height: 10, rotation: 0,
+  }
+  const sameItem: PackedItem = {
+    image: { ...image, id: 'same#qt-1', sourceImageId: 'same', productId: 'public:P31', productName: '透明亚克力钥匙扣', attributes: { 'Accessories Style': 'Heart Hook Clasp' } },
+    x: 40, y: 12, width: 20, height: 10, rotation: 0,
+  }
+  const diffItem: PackedItem = {
+    image: { ...image, id: 'diff#qt-1', sourceImageId: 'diff', productId: 'public:P31', productName: '透明亚克力钥匙扣', attributes: {} },
+    x: 70, y: 12, width: 20, height: 10, rotation: 0,
+  }
+  const m = createImpositionExportModel({
+    sources: { pin: pinSvg, same: normalSameSvg, diff: normalDiffSvg },
+    pages: [[pinItem, sameItem, diffItem], [pinItem]],
+    plateWidthMm: 300, plateHeightMm: 464,
+  })
+  // Default: pin keeps back CMYK
+  const defaultPlan = createCmykExportPlan(m, m.templates[1].id, settings)!
+  expect(defaultPlan.differentBack).toBe(true)
+  expect(defaultPlan.sources[0].omitBack).toBeUndefined()
+  expect(defaultPlan.sources[0].back!()).toContain('QkFDSw==')
+
+  // Uncheck public:P46 -> mixed board omits back only for pin
+  setProductBackCmykEnabled(['public:P46'], false)
+  const mixed = createCmykExportPlan(m, m.templates[0].id, settings)!
+  expect(mixed.differentBack).toBe(true)
+  const pinSource = mixed.sources.find(s => s.label === 'pin.svg')!
+  const sameSource = mixed.sources.find(s => s.label === 'same.svg')!
+  const diffSource = mixed.sources.find(s => s.label === 'diff.svg')!
+  expect(pinSource.omitBack).toBe(true)
+  expect(pinSource.front()).toContain('RlJPTlQ=')
+  expect(pinSource.back).toBeUndefined()
+  expect(sameSource.omitBack).toBeUndefined()
+  expect(sameSource.back).toBeUndefined()
+  expect(diffSource.omitBack).toBeUndefined()
+  expect(diffSource.back!()).toContain('QkFDSw==')
+
+  const pinOnly = createCmykExportPlan(m, m.templates[1].id, settings)!
+  expect(pinOnly.differentBack).toBe(false)
+  expect(pinOnly.sources).toHaveLength(1)
+  expect(pinOnly.sources[0].omitBack).toBe(true)
+  expect(pinOnly.sources[0].back).toBeUndefined()
+
+  // Re-check public:P46 -> back CMYK returns
+  setProductBackCmykEnabled(['public:P46'], true)
+  const restored = createCmykExportPlan(m, m.templates[1].id, settings)!
+  expect(restored.differentBack).toBe(true)
+  expect(restored.sources[0].omitBack).toBeUndefined()
+  expect(restored.sources[0].back!()).toContain('QkFDSw==')
 })

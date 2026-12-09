@@ -31,6 +31,9 @@ pub(crate) struct Source {
     // when other products on the board have distinct front and back layers.
     pub back_id: Option<String>,
     pub window_id: Option<String>,
+    /// Keep front CMYK and White, but zero out back spot inks (C2/M2/Y2/K2).
+    #[serde(default)]
+    pub omit_back: bool,
     #[serde(default)]
     pub back_offset: Offset,
     #[serde(default)]
@@ -593,7 +596,9 @@ fn convert_source(
         None
     };
     drop(front_layer);
-    let back = if let Some(id) = &source.back_id {
+    let back = if source.omit_back {
+        None
+    } else if let Some(id) = &source.back_id {
         let b = layer(id, client, source.back_offset.clone(), false)?;
         Some(render_layer(
             &b,
@@ -619,7 +624,7 @@ fn convert_source(
     };
     let window_skipped = source.window_id.is_some() && window.is_none();
     let back = back.as_ref().unwrap_or(&front);
-    let different_back = job.different_back && source.back_id.is_some();
+    let different_back = !source.omit_back && job.different_back && source.back_id.is_some();
     // Every picture needs an independent layer if any product on the board
     // has a window, including products without their own window.
     let mut image_layer = preserve_layers.then(LayerEncoder::new);
@@ -693,7 +698,9 @@ fn convert_source(
             } else {
                 front_cmyk[x]
             };
-            let back_inks = if different_back {
+            let back_inks = if source.omit_back {
+                [0; 4]
+            } else if different_back {
                 if preserve_layers {
                     layered_cmyk(
                         back_cmyk[x],
@@ -1000,6 +1007,7 @@ mod tests {
                     front_id: front,
                     back_id: back,
                     window_id: window,
+                    omit_back: false,
                     back_offset: Offset::default(),
                     window_offset: Offset::default(),
                 }],
@@ -1186,6 +1194,41 @@ mod tests {
         assert_eq!(reused_inks, inflate(&same_mode.inks), "mixed mode preserves all same-face ink and White values");
         assert_eq!(reused.mask, same_mode.mask);
         assert!(reused.layers.as_ref().unwrap().window.is_some(), "window remains a separate layer");
+    }
+    #[test]
+    fn omit_back_clears_back_cmyk_while_keeping_front_white_and_mixed_board_backs() {
+        let mut f = Fixture::new();
+        let mut job = f.job(true, false);
+        let mut omitted = job.sources[0].clone();
+        omitted.key = "pin-omit-back".into();
+        omitted.omit_back = true;
+        job.sources.push(omitted);
+        let mut placement = job.placements[1].clone();
+        placement.source_key = "pin-omit-back".into();
+        placement.x = 70.;
+        job.placements.push(placement);
+        job.validate().unwrap();
+        let client = reqwest::blocking::Client::new();
+        let transform = color_transform().unwrap();
+        let normal = convert_source(&job, &job.sources[0], &client, &transform, |_| {}).unwrap();
+        let omitted = convert_source(&job, &job.sources[1], &client, &transform, |_| {}).unwrap();
+        let normal_inks = inflate(&normal.inks);
+        let omitted_inks = inflate(&omitted.inks);
+        let w = omitted.width as usize;
+        let middle = ((0.5 * omitted.height as f64) as usize * w + (0.5 * w as f64) as usize) * 9;
+        assert!(normal_inks[middle..middle + 4].iter().any(|&v| v > 0));
+        assert_eq!(normal_inks[middle + 4], 255);
+        assert!(normal_inks[middle + 5..middle + 9].iter().any(|&v| v > 0));
+        assert_eq!(
+            &omitted_inks[middle..middle + 4],
+            &normal_inks[middle..middle + 4],
+            "omitting back CMYK keeps front CMYK intact"
+        );
+        assert_eq!(omitted_inks[middle + 4], 255, "omitting back CMYK keeps White ink intact");
+        assert!(
+            omitted_inks.chunks_exact(9).all(|p| p[5..9] == [0, 0, 0, 0]),
+            "omitting back CMYK zeroes C2/M2/Y2/K2 on every pixel"
+        );
     }
     #[test]
     #[ignore = "Exports four real nine-ink PDF fixtures or an externally staged job"]

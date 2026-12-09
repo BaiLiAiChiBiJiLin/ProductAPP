@@ -6,6 +6,7 @@ import { chooseHistoryDirectory, loadStorageSettings, saveStorageSettings, type 
 import './settings.css'
 import { invoke } from '../../services/backend'
 import { readPools } from '../imposition/impositionPoolStore'
+import CmykFourColorSettingsPanel from './CmykFourColorSettingsPanel'
 import DiagnosticsPanel from './DiagnosticsPanel'
 
 type Props = { open: boolean; onClose: () => void }
@@ -105,6 +106,7 @@ export default function SettingsModal({ open, onClose }: Props) {
     <div className="app-settings-shell">
       <nav className="app-settings-nav" aria-label="设置项目">
         <button type="button" aria-current={section === 'storage' ? 'page' : undefined} disabled={settingsBusy} onClick={() => setSection('storage')}>历史记录保存目录</button>
+        <button type="button" aria-current={section === 'cmyk' ? 'page' : undefined} disabled={settingsBusy} onClick={() => setSection('cmyk')}>四色配置</button>
         <button type="button" aria-current={section === 'diagnostics' ? 'page' : undefined} disabled={settingsBusy} onClick={() => setSection('diagnostics')}>诊断与反馈</button>
       </nav>
       <div className="app-settings-content">
@@ -138,6 +140,7 @@ export default function SettingsModal({ open, onClose }: Props) {
       </>}
       {saved && <Alert type="success" showIcon message="历史记录保存目录已保存"/>}
     </div>
+    <CmykFourColorSettingsPanel active={open && section === 'cmyk'} disabled={settingsBusy}/>
     <DiagnosticsPanel active={open && section === 'diagnostics'} disabled={settingsBusy && !exportingDiagnostics} onBusyChange={value => { busy.current = value; setExportingDiagnostics(value) }}/>
       </div>
     </div>

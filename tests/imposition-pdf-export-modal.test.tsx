@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ConfigProvider } from 'antd'
 import ImpositionPdfExportModal from '../src/modules/imposition/ImpositionPdfExportModal'
+import { setProductBackCmykEnabled } from '../src/modules/imposition/cmykBackConfig'
 import type { ExportGeometryCheck } from '../src/modules/imposition/impositionExportDiagnostics'
 import type { ProductionImage } from '../src/modules/imposition/impositionRecords'
 import type { PackedItem } from '../src/modules/imposition/packingAlgorithms'
 import type { ImpositionPdfExportEntry, ImpositionPdfExportProgress, ImpositionPdfExportResult } from '../src/modules/imposition/impositionPdfExportService'
 
 const mocks = vi.hoisted(() => ({ loadImage: vi.fn(), chooseDirectory: vi.fn(), exportPdfs: vi.fn(), invoke: vi.fn() }))
-vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke, isTauri: () => false }))
 vi.mock('../src/modules/imposition/impositionRecords', async importOriginal => ({
   ...await importOriginal<typeof import('../src/modules/imposition/impositionRecords')>(),
   loadImpositionImage: mocks.loadImage,
@@ -636,4 +637,47 @@ it('keeps a failed SVG source visible on its template without blocking unrelated
   expect(screen.getByText(/missing.svg：读取 SVG 图层失败，文件不存在/)).toBeTruthy()
   fireEvent.click(screen.getByRole('checkbox', { name: '导出版式 2' }))
   expect(exportButton().disabled).toBe(false)
+})
+
+it('flags products unchecked in four-color config for back-CMYK omission on mixed boards and restores when re-checked', async () => {
+  setProductBackCmykEnabled(['public:P46'], false)
+  const pin: PackedItem = {
+    ...piece(0, 10),
+    image: {
+      ...image,
+      id: 'pin',
+      sourceImageId: 'pin',
+      sourceFileName: '别针.svg',
+      filePath: 'D:/assets/别针.svg',
+      productId: 'public:P46',
+      productName: '透明亚克力别针',
+      attributes: { QT: '2', 'Accessories Style': 'Pin Accessories' },
+    },
+  }
+  const normal: PackedItem = {
+    ...piece(1, 40),
+    image: {
+      ...image,
+      id: 'normal',
+      sourceImageId: 'normal',
+      sourceFileName: '钥匙扣.svg',
+      filePath: 'D:/assets/钥匙扣.svg',
+      productId: 'public:P31',
+      productName: '透明亚克力钥匙扣',
+      attributes: { QT: '2', 'Accessories Style': 'Heart Hook Clasp' },
+    },
+  }
+  mount([[pin, normal]], knownSvg, { sources: { pin: knownSvg, normal: knownSvg } })
+  await ready()
+  expect(screen.getByLabelText('CMYK 自动识别').textContent).toContain('双面同图 · 有彩窗 · 1 项已去背面四色')
+  expect(screen.getByText('CMYK 已按四色配置去除背面四色')).toBeTruthy()
+  fireEvent.click(exportButton())
+  await waitFor(() => expect(mocks.exportPdfs).toHaveBeenCalledOnce())
+  const plan = entries()[0].cmyk!
+  expect(plan.sources.find(s => s.label === '别针.svg')?.omitBack).toBe(true)
+  expect(plan.sources.find(s => s.label === '钥匙扣.svg')?.omitBack).toBeUndefined()
+
+  act(() => { setProductBackCmykEnabled(['public:P46'], true) })
+  await waitFor(() => expect(screen.queryByText('CMYK 已按四色配置去除背面四色')).toBeNull())
+  expect(screen.getByLabelText('CMYK 自动识别').textContent).not.toContain('已去背面四色')
 })

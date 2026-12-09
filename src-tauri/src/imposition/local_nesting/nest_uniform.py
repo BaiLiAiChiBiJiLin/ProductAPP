@@ -18,9 +18,11 @@ from nesting_common import (
     compact_board,
     fill_ortho_pockets,
     non_orthogonal_count,
+    orthogonalize_boards,
     pack_batch,
     pack_one,
     pack_one_columns,
+    pack_single_source_lattice,
     rasterize_placements,
     select_best_board,
 )
@@ -389,7 +391,13 @@ def pack_uniform_boards(job, args, progress=None):
             mix_lookahead = max(2, args.lookahead) if 1 < active_count <= MAX_LOOKAHEAD_TYPES else max(1, args.lookahead)
             base_trials = []
             primary_order = 'large' if active_now else 'small'
-            if has_variants:
+            if active_count == 1:
+                lat_rem = list(remaining)
+                lat_base = pack_single_source_lattice(
+                    srcs, bank, lat_rem, args.board_width, args.board_height, args.gap, args.margin)
+                if lat_base:
+                    base_trials.append(lat_base)
+            if has_variants and not (base_trials and len(base_trials[0]) == left):
                 ortho_first = search(remaining, 1, 'top', primary_order, allowed_angles=ORTHO_ALL)
                 if ortho_first:
                     base_trials.append(ortho_first)
@@ -433,7 +441,14 @@ def pack_uniform_boards(job, args, progress=None):
                     quota_order = 'large' if quota_multi else 'small'
                     quota_lookahead = max(2, args.lookahead) if 1 < quota_types <= MAX_LOOKAHEAD_TYPES else None
                     best_for_quota = 0
-                    if has_variants:
+                    if quota_types == 1:
+                        lat_q_rem = list(quota)
+                        lat_q = pack_single_source_lattice(
+                            srcs, bank, lat_q_rem, args.board_width, args.board_height, args.gap, args.margin)
+                        if lat_q:
+                            candidates.append(lat_q)
+                            best_for_quota = max(best_for_quota, len(lat_q))
+                    if has_variants and best_for_quota < sum(quota):
                         ortho_q = search(quota, repeat, 'top', quota_order, allowed_angles=ORTHO_ALL)
                         candidates.append(ortho_q)
                         best_for_quota = len(ortho_q)
@@ -504,6 +519,10 @@ def pack_uniform_boards(job, args, progress=None):
             complete = _complete_repeat_template(job, args, len(boards), progress)
         if complete is not None:
             placement, repeat = complete
+            complete_boards = orthogonalize_boards(
+                srcs, bank, [placement] * repeat, args.board_width, args.board_height,
+                args.gap, args.margin, args.resolution, args.seed + 900)
+            placement = complete_boards[0]
             return ([placement] * repeat, [(placement, repeat)],
                     [dict(template=1, repeat=repeat, pieces_per_board=len(placement), remaining=0)])
     # Different templates may have different production repeat counts. Search
@@ -519,6 +538,9 @@ def pack_uniform_boards(job, args, progress=None):
             improved = improve_repeated_lots(job, args, improved, progress)
     with profile_stage("uniform.absorb_tail"):
         improved = _absorb_tail_sheet(srcs, bank, improved, args, progress)
+    improved = orthogonalize_boards(
+        srcs, bank, improved, args.board_width, args.board_height,
+        args.gap, args.margin, args.resolution, args.seed + 900)
     if improved is not boards:
         grouped = {}
         for board in improved:
