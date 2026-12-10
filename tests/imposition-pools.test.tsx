@@ -4,7 +4,8 @@ import { ConfigProvider } from 'antd'
 import ImpositionPools from '../src/modules/imposition/ImpositionPools'
 import PoolCustomerPie from '../src/modules/imposition/PoolCustomerPie'
 import ImpositionPage from '../src/modules/imposition/ImpositionPage'
-import { loadPoolRecords, poolImages, poolCustomers, readPools, recordsForPool, replacePoolImages, poolStorageKey } from '../src/modules/imposition/impositionPoolStore'
+import { autoClassifySubmittedJob, loadPoolRecords, poolImages, poolCustomers, readPools, recordsForPool, replacePoolImages, poolStorageKey, type ImpositionPool } from '../src/modules/imposition/impositionPoolStore'
+import { autoClassifyPools, movePoolPriority, summarizePoolRule, type PoolClassificationRule } from '../src/modules/imposition/impositionPoolRules'
 import type { ImpositionRecord } from '../src/modules/imposition/impositionRecords'
 
 const invoke = vi.hoisted(() => vi.fn())
@@ -150,4 +151,136 @@ it('keeps newly saved shared pool membership when an older refresh returns last'
   await screen.findByRole('button', { name: '查看刚保存的池子' })
   await act(async () => finishRead({ pools }))
   expect(screen.queryByRole('button', { name: '查看刚保存的池子' })).not.toBeNull()
+})
+
+it('filters out non-pending (imposing / completed) jobs in loadPoolRecords', async () => {
+  const imposingJob: ImpositionRecord = { ...records[0], id: 'job-imposing', status: 'imposing' }
+  const completedJob: ImpositionRecord = { ...records[1], id: 'job-completed', status: 'completed' }
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'list_pending_impositions') {
+      return { records: [records[0], imposingJob, completedJob], total: 3, page: 1, pageSize: 100 }
+    }
+    if (command === 'load_imposition_job') {
+      return [records[0], imposingJob, completedJob].find(item => item.id === args.id)
+    }
+  })
+  const loaded = await loadPoolRecords(new AbortController().signal)
+  expect(loaded.map(item => item.id)).toEqual(['one'])
+})
+
+it('supports AND/OR multi-condition rules, priority order, manual override protection, and full reclassification', () => {
+  const richRecords: ImpositionRecord[] = [
+    {
+      ...records[0],
+      id: 'ord-1',
+      customerName: 'Alice',
+      paymentStatus: 'paid',
+      images: [
+        { ...records[0].images[0], id: 'img-epoxy', productName: '亚克力立牌', attributes: { QT: '5', Finish: 'Epoxy / Glossy', Thickness: '3mm' } },
+        { ...records[0].images[1], id: 'img-holo', productName: '钥匙扣', attributes: { QT: '10', Finish: 'Holographic', Thickness: '4mm' } },
+      ],
+    },
+    {
+      ...records[1],
+      id: 'ord-2',
+      customerName: 'Bob',
+      paymentStatus: 'unpaid',
+      images: [
+        { ...records[1].images[0], id: 'img-plain', productName: '亚克力立牌', attributes: { QT: '2', Finish: 'Clear', Thickness: '3mm' } },
+      ],
+    },
+  ]
+  const images = poolImages(richRecords)
+  const ruleA: PoolClassificationRule = {
+    enabled: true,
+    logic: 'all',
+    conditions: [
+      { id: 'c1', fieldType: 'productName', operator: 'contains', value: '立牌' },
+      { id: 'c2', fieldType: 'attribute', attributeKey: 'Finish', operator: 'in', values: ['Epoxy'] },
+    ],
+  }
+  const ruleB: PoolClassificationRule = {
+    enabled: true,
+    logic: 'any',
+    conditions: [
+      { id: 'c3', fieldType: 'paymentStatus', operator: 'eq', value: 'unpaid' },
+      { id: 'c4', fieldType: 'attribute', attributeKey: 'Thickness', operator: 'eq', value: '4mm' },
+    ],
+  }
+  const initial: ImpositionPool[] = [
+    { id: 'p1', name: '滴胶立牌池', color: 'blue', imageKeys: [], rule: ruleA },
+    { id: 'p2', name: '常规/未付池', color: 'teal', imageKeys: [], rule: ruleB },
+  ]
+
+  expect(summarizePoolRule(ruleA)).toContain('产品 含 立牌')
+  expect(summarizePoolRule(ruleA)).toContain('Finish ∈ [Epoxy]')
+
+  // Auto-classify unassigned images in priority order
+  const firstRun = autoClassifyPools(initial, images, { mode: 'unassigned' })
+  expect(firstRun.assignedCount).toBe(3)
+  expect(firstRun.pools[0].imageKeys).toEqual(['ord-1::img-epoxy'])
+  expect(firstRun.pools[1].imageKeys).toEqual(['ord-1::img-holo', 'ord-2::img-plain'])
+
+  // Manually remove ord-1::img-epoxy back to unassigned -> protected from auto-classify
+  const manuallyRemoved = replacePoolImages(firstRun.pools, 'p1', [], { trackManualExclusions: true })
+  expect(manuallyRemoved[0].manualExcludedKeys).toEqual(['ord-1::img-epoxy'])
+  const secondRun = autoClassifyPools(manuallyRemoved, images, { mode: 'unassigned' })
+  expect(secondRun.changed).toBe(false)
+  expect(secondRun.pools[0].imageKeys).toEqual([])
+
+  // Explicit full reclassification overrides manual exclusion
+  const fullRun = autoClassifyPools(manuallyRemoved, images, { mode: 'all' })
+  expect(fullRun.pools[0].imageKeys).toEqual(['ord-1::img-epoxy'])
+  expect(fullRun.pools[0].manualExcludedKeys).toBeUndefined()
+
+  // Priority reordering swaps first-match winner when rules overlap
+  const overlapping: ImpositionPool[] = [
+    { id: 'p1', name: '池1', color: 'blue', imageKeys: [], rule: { enabled: true, logic: 'all', conditions: [{ id: 'a', fieldType: 'productName', operator: 'contains', value: '立牌' }] } },
+    { id: 'p2', name: '池2', color: 'teal', imageKeys: [], rule: { enabled: true, logic: 'all', conditions: [{ id: 'b', fieldType: 'paymentStatus', operator: 'eq', value: 'paid' }] } },
+  ]
+  const promoted = movePoolPriority(overlapping, 'p2', 'up')
+  expect(promoted.map(p => p.id)).toEqual(['p2', 'p1'])
+  const overlapResult = autoClassifyPools(promoted, images, { mode: 'all' })
+  expect(overlapResult.pools[0].imageKeys).toEqual(['ord-1::img-epoxy', 'ord-1::img-holo'])
+  expect(overlapResult.pools[1].imageKeys).toEqual(['ord-2::img-plain'])
+})
+
+it('configures classification rule in drawer, auto-assigns pending images, and supports post-submit background auto-pooling', async () => {
+  render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPools active revision={0} onBack={() => {}} onStart={() => {}}/></ConfigProvider>)
+  await waitFor(() => expect((screen.getByRole('button', { name: '管理图片' }) as HTMLButtonElement).disabled).toBe(false))
+
+  // Open rule drawer for first pool (生产池 A)
+  fireEvent.click(screen.getAllByRole('button', { name: /设置分类/ })[0])
+  const drawer = await screen.findByRole('dialog')
+  expect(within(drawer).getByText('生产池 A · 自动分类规则')).toBeTruthy()
+
+  // Default first condition uses attribute 'Finish'; fill value 'Epoxy' and save
+  const valueInput = within(drawer).getByLabelText('条件 1 匹配值')
+  fireEvent.change(valueInput, { target: { value: 'Epoxy' } })
+  await within(drawer).findByText(/预计可自动归入/)
+  fireEvent.click(within(drawer).getByRole('button', { name: '保存并自动归池' }))
+
+  await waitFor(() => {
+    const savedPools = JSON.parse(localStorage.getItem(poolStorageKey())!) as ImpositionPool[]
+    expect(savedPools[0].rule?.enabled).toBe(true)
+    expect(savedPools[0].imageKeys).toHaveLength(4)
+  })
+  expect(screen.getByText(/Finish = Epoxy/)).toBeTruthy()
+
+  // Simulate a brand-new order submitted from SchematicReview -> background autoClassifySubmittedJob assigns it
+  const newOrder: ImpositionRecord = {
+    ...records[0],
+    id: 'ord-new',
+    customerName: '新客户',
+    images: [{ ...records[0].images[0], id: 'new-img', attributes: { QT: '4', Finish: 'Epoxy' } }],
+  }
+  const originalImpl = invoke.getMockImplementation()!
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'load_imposition_job' && args.id === 'ord-new') return newOrder
+    return originalImpl(command, args)
+  })
+  const assigned = await autoClassifySubmittedJob('ord-new')
+  expect(assigned).toBe(1)
+  const afterSubmit = JSON.parse(localStorage.getItem(poolStorageKey())!) as ImpositionPool[]
+  expect(afterSubmit[0].imageKeys).toContain('ord-new::new-img')
 })

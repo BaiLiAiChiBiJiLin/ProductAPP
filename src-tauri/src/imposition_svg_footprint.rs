@@ -946,6 +946,12 @@ mod tests {
         extract(&tree, 30.0, 30.0).unwrap()
     }
 
+    /// Point-in-ring test used by the outline assertions. The production
+    /// spatial index answers the same question for a sampled contour.
+    fn contains(ring: &[[f64; 2]], point: [f64; 2]) -> bool {
+        OuterPolyIndex::new(ring).contains(point)
+    }
+
     fn transparent_artwork(concave: bool) -> String {
         let mut pixmap = tiny_skia::Pixmap::new(30, 30).unwrap();
         for y in 3..23 {
@@ -1093,10 +1099,12 @@ mod tests {
                     height as f32 / tree.size().height(),
                 ),
                 None,
+                false,
                 &mut supports,
                 &mut vectors,
             )
             .unwrap();
+
             let largest_vector = vectors
                 .iter()
                 .map(|ring| polygon_area(ring))

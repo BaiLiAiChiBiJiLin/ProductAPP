@@ -1057,7 +1057,11 @@ pub struct ImpositionGeometry {
     excluded_black_ref: bool,
 }
 
-const OUTLINE_DISK_CACHE_VERSION: &str = "v2";
+// Bump whenever the extracted outline can change for an unchanged SVG.
+// v3: the layer split keeps the loose cutting line of a layer group, so
+// the outline of an already cached SVG may now be the real cut contour
+// instead of the artwork crop rectangle.
+const OUTLINE_DISK_CACHE_VERSION: &str = "v3";
 const OUTLINE_DISK_CACHE_MAX_FILES: usize = 2_048;
 
 fn outline_disk_cache_dir() -> PathBuf {

@@ -1017,7 +1017,12 @@ pub fn import_with_stage_workers(
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let svg_text = if extension == "svg" {
         let text = std::str::from_utf8(&data).map_err(|_| "请将 SVG 保存为 UTF-8 编码")?;
-        Some(embed_relative_images(text, path)?)
+        let embedded = embed_relative_images(text, path)?;
+        let normalized = match svg_modes::zh_normalize::normalize_svg_traditional_attrs(&embedded) {
+            std::borrow::Cow::Borrowed(_) => embedded,
+            std::borrow::Cow::Owned(updated) => updated,
+        };
+        Some(normalized)
     } else {
         None
     };
@@ -1771,6 +1776,27 @@ mod tests {
         assert!(sources.iter().all(|(_, svg)| svg.contains("<image")
             && svg.contains("<path")
             && svg.contains("<clipPath")));
+    }
+
+    #[test]
+    fn layer_group_keeps_the_loose_cut_line_beside_its_picture() {
+        let embedded = STANDARD.encode(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>"#,
+        );
+        let source = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="clip"><rect width="20" height="20"/></clipPath></defs><g id="图层_x0020_1"><g id="picture" style="clip-path:url(#clip)"><image width="20" height="20" href="data:image/svg+xml;base64,{embedded}"/></g><path id="cut-line" d="M-1 -1h22v22h-22z" fill="none" stroke="#E40683" stroke-width="0.2"/><circle id="hole" cx="10" cy="1" r="1" fill="none" stroke="#E40683" stroke-width="0.2"/></g></svg>"##
+        );
+        let sources = split_sources(&source, true).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].1.contains("<image"));
+        assert!(
+            sources[0].1.contains("cut-line"),
+            "a loose cutting line inside the layer group must not be dropped"
+        );
+        assert!(
+            sources[0].1.contains("hole"),
+            "a loose hanging hole inside the layer group must not be dropped"
+        );
     }
 
     #[test]

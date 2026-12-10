@@ -146,9 +146,26 @@ pub(crate) fn split_sources_with_workers<F: Fn(&str, usize, usize)>(
             let opening = opening_tag(&data[root.range()])?;
             let shared = shared_root_content(data, root, &children);
             let mut sources = Vec::with_capacity(total);
+            // Cut lines, hanging holes and product frames are frequently
+            // authored as loose siblings of the picture group inside the layer
+            // wrapper instead of inside it. Splitting by group alone would
+            // drop them, and the imposition would then fall back to the
+            // artwork's crop rectangle instead of the real cutting line.
+            // Attach every loose drawable child to the picture group it
+            // belongs to, mirroring the standalone-outline handling used by
+            // the container path below.
+            let attached = attach_loose_layer_children(
+                data,
+                prefix,
+                opening,
+                &shared,
+                layer,
+                &groups,
+                &options(),
+            );
             for (index, group) in groups.into_iter().enumerate() {
-                let raw_xml = &data[group.range()];
-                let source = atomic_layer_source(prefix, opening, &shared, layer, raw_xml, data)?;
+                let body = layer_group_body(data, layer, group, &attached[index]);
+                let source = atomic_layer_source(prefix, opening, &shared, layer, &body, data)?;
                 let name = group
                     .attribute("data-name")
                     .or_else(|| group.attribute("id"))
@@ -411,14 +428,7 @@ pub(crate) fn find_atomic_layer_group<'a>(
         .count();
     root.children()
         .filter(|node| node.is_element() && node.tag_name().name() == "g")
-        .filter(|node| {
-            let id = node.attribute("id").unwrap_or_default();
-            let name = node.attribute("data-name").unwrap_or_default();
-            id.contains("图层")
-                || name.contains("图层")
-                || id.to_ascii_lowercase().contains("layer")
-                || name.to_ascii_lowercase().contains("layer")
-        })
+        .filter(|node| super::classifier::is_layer_wrapper_name(*node))
         // A layer wrapper is atomic only when it owns the complete artwork.
         // CorelDRAW files can contain a small 图层 wrapper beside a larger
         // RUST_OUTLINE container; selecting the small wrapper would silently
@@ -481,6 +491,125 @@ fn shared_root_content(
         }
     }
     shared
+}
+
+/// Cheap geometric bounds without rasterizing the artwork. The rendered alpha
+/// bounds are exact but force a full-size render per candidate; the layer
+/// bounding box is enough to decide which picture a loose cut line belongs
+/// to.
+fn layer_bounds(source: &str, options: &usvg::Options<'static>) -> Option<[f64; 4]> {
+    let tree = usvg::Tree::from_str(source, options).ok()?;
+    let rect = tree.root().abs_layer_bounding_box();
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+    {
+        return None;
+    }
+    let x = rect.x() as f64;
+    let y = rect.y() as f64;
+    Some([x, y, x + rect.width() as f64, y + rect.height() as f64])
+}
+
+/// Attach the layer wrapper's loose drawable children to the picture group
+/// they belong to. Returns, per group, the loose nodes that must travel with
+/// it so the cutting line is not lost during the import.
+fn attach_loose_layer_children<'a>(
+    data: &str,
+    prefix: &str,
+    opening: &str,
+    shared: &str,
+    layer: roxmltree::Node<'a, 'a>,
+    groups: &[roxmltree::Node<'a, 'a>],
+    options: &usvg::Options<'static>,
+) -> Vec<Vec<roxmltree::Node<'a, 'a>>> {
+    let mut attached: Vec<Vec<roxmltree::Node<'a, 'a>>> = vec![Vec::new(); groups.len()];
+    let loose: Vec<roxmltree::Node<'a, 'a>> = layer
+        .children()
+        .filter(|node| {
+            node.is_element()
+                && node.tag_name().name() != "g"
+                && is_drawable_name(node.tag_name().name())
+        })
+        .collect();
+    if loose.is_empty() {
+        return attached;
+    }
+    // Only picture groups can own a cut line. A vector-only group (a colour
+    // window, for example) must not inherit the outline of another product.
+    let picture_groups: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| {
+            group
+                .descendants()
+                .any(|node| node.is_element() && node.tag_name().name() == "image")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if picture_groups.is_empty() {
+        return attached;
+    }
+    let group_bounds: Vec<Option<[f64; 4]>> = groups
+        .iter()
+        .map(|group| {
+            let source =
+                atomic_layer_source(prefix, opening, shared, layer, &data[group.range()], data).ok()?;
+            layer_bounds(&source, options)
+        })
+        .collect();
+    for node in loose {
+        let Ok(source) =
+            atomic_layer_source(prefix, opening, shared, layer, &data[node.range()], data)
+        else {
+            continue;
+        };
+        let Some(bounds) = layer_bounds(&source, options) else {
+            continue;
+        };
+        let nearest = picture_groups
+            .iter()
+            .filter_map(|index| {
+                let known = group_bounds[*index]?;
+                let (gap, center_distance) = bounds_distance(known, bounds);
+                let scale = (known[2] - known[0])
+                    .max(known[3] - known[1])
+                    .max(bounds[2] - bounds[0])
+                    .max(bounds[3] - bounds[1])
+                    .max(1.0);
+                // A cut line overlaps its picture or sits right beside it.
+                // Page decorations stay away and are not adopted.
+                let close = gap <= (scale * 0.12).max(0.1) || center_distance <= scale * 1.5;
+                close.then_some((*index, gap + center_distance * 0.05))
+            })
+            .min_by(|left, right| {
+                left.1
+                    .partial_cmp(&right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        if let Some((index, _)) = nearest {
+            attached[index].push(node);
+        }
+    }
+    attached
+}
+
+/// Build one candidate body in document order so the authored paint order
+/// (artwork first, cutting line above it) is preserved.
+fn layer_group_body<'a>(
+    data: &str,
+    layer: roxmltree::Node<'a, 'a>,
+    group: roxmltree::Node<'a, 'a>,
+    attached: &[roxmltree::Node<'a, 'a>],
+) -> String {
+    let mut body = String::new();
+    for child in layer.children().filter(|node| node.is_element()) {
+        if child.id() == group.id() || attached.iter().any(|node| node.id() == child.id()) {
+            body.push_str(&data[child.range()]);
+        }
+    }
+    body
 }
 
 fn atomic_layer_source(
