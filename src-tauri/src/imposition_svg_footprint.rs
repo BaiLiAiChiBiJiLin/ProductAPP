@@ -169,6 +169,7 @@ fn collect(
     exclude_black_ref: bool,
     rings: &mut Vec<Ring>,
     vectors: &mut Vec<Ring>,
+    cut_lines: &mut Vec<Ring>,
 ) -> Result<(), String> {
     if group.opacity().get() == 0.0 {
         return Ok(());
@@ -200,7 +201,15 @@ fn collect(
     };
     for child in group.children() {
         match child {
-            Node::Group(group) => collect(group, mm, active_clip, exclude_black_ref, rings, vectors)?,
+            Node::Group(group) => collect(
+                group,
+                mm,
+                active_clip,
+                exclude_black_ref,
+                rings,
+                vectors,
+                cut_lines,
+            )?,
             Node::Path(path)
                 if path.is_visible()
                     && (path.fill().is_some_and(|fill| fill.opacity().get() > 0.0)
@@ -215,6 +224,11 @@ fn collect(
                 // Candidates come from actual visible artwork, never a clip
                 // definition or an element name such as a product-specific ID.
                 append_unique(vectors, &paths)?;
+                if active_clip.is_none()
+                    && stroke_only_color(path).is_some_and(is_red_or_magenta_cut_color)
+                {
+                    append_unique(cut_lines, &paths)?;
+                }
                 if let Some(clip) = active_clip.filter(|clip| area(clip) < area(&paths)) {
                     append_unique(rings, clip)?;
                 } else {
@@ -256,6 +270,7 @@ fn collect(
                 exclude_black_ref,
                 rings,
                 vectors,
+                cut_lines,
             )?,
             _ => {}
         }
@@ -447,10 +462,13 @@ fn clip_to_frame(mut ring: Ring, width: f64, height: f64) -> Ring {
 const VERIFY_PIXELS_PER_MM: f64 = 8.0;
 const MAX_VERIFY_PIXELS: f64 = 4_194_304.0;
 const MAX_DECODE_PIXELS: f64 = 16_777_216.0;
-const MAX_VECTOR_CROSS_CHECKS: usize = 4_194_304;
-// Covers curve sampling (0.03 mm) and thin cut-line antialiasing, without
-// borrowing the configured picture spacing as permission to overlap artwork.
+// Covers curve sampling (0.03 mm) and thin cut-line antialiasing.
 const VERIFY_EDGE_TOLERANCE_MM: f64 = 0.1;
+// Customer art commonly includes several millimetres of print bleed beyond
+// its red/magenta die line. Accept that bleed during cut-line verification,
+// while still rejecting remote independent shapes and isolated hanging holes.
+const CUT_LINE_BLEED_TOLERANCE_MM: f64 = 3.0;
+const MAX_VECTOR_CROSS_CHECKS: usize = 4_194_304;
 // At alpha 1/255, some PNG exporters leave isolated quantization specks in
 // otherwise transparent margins. Bound their total support to 1 mm² AND 0.1%
 // of visible samples; alpha 2+ and substantial faint images are never ignored.
@@ -676,9 +694,11 @@ fn rendered_artwork_fits(
     width_mm: f64,
     height_mm: f64,
     exclude_black_ref: bool,
-) -> bool {
-    let width = (width_mm * VERIFY_PIXELS_PER_MM).ceil();
-    let height = (height_mm * VERIFY_PIXELS_PER_MM).ceil();
+    edge_tolerance_mm: f64,
+    pixels_per_mm: f64,
+) -> Option<bool> {
+    let width = (width_mm * pixels_per_mm).ceil();
+    let height = (height_mm * pixels_per_mm).ceil();
     if !width.is_finite()
         || !height.is_finite()
         || width < 1.0
@@ -687,11 +707,11 @@ fn rendered_artwork_fits(
         || width > 8192.0
         || height > 8192.0
     {
-        return false;
+        return Some(false);
     }
     let transform = Transform::from_scale(
-        (width_mm * VERIFY_PIXELS_PER_MM) as f32 / tree.size().width(),
-        (height_mm * VERIFY_PIXELS_PER_MM) as f32 / tree.size().height(),
+        (width_mm * pixels_per_mm) as f32 / tree.size().width(),
+        (height_mm * pixels_per_mm) as f32 / tree.size().height(),
     );
     let mut budget = RenderBudget {
         can_direct_render: true,
@@ -707,10 +727,10 @@ fn rendered_artwork_fits(
         &mut decoded_images,
     ) || budget.images == 0
     {
-        return false;
+        return None;
     }
     let Some(mut artwork) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
-        return false;
+        return Some(false);
     };
     let mut direct_ok = budget.can_direct_render && decoded_images.len() == budget.images;
     if direct_ok {
@@ -753,8 +773,8 @@ fn rendered_artwork_fits(
     }
     let mut builder = tiny_skia::PathBuilder::new();
     for (index, point) in outline.iter().enumerate() {
-        let x = (point[0] * VERIFY_PIXELS_PER_MM) as f32;
-        let y = (point[1] * VERIFY_PIXELS_PER_MM) as f32;
+        let x = (point[0] * pixels_per_mm) as f32;
+        let y = (point[1] * pixels_per_mm) as f32;
         if index == 0 {
             builder.move_to(x, y);
         } else {
@@ -763,10 +783,10 @@ fn rendered_artwork_fits(
     }
     builder.close();
     let Some(path) = builder.finish() else {
-        return false;
+        return Some(false);
     };
     let Some(mut coverage) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
-        return false;
+        return Some(false);
     };
     // The source renderer antialiases edges. Its boundary pixels represent an
     // intersected pixel cell, so coverage must use the same convention instead
@@ -783,7 +803,7 @@ fn rendered_artwork_fits(
         &path,
         &paint,
         &tiny_skia::Stroke {
-            width: (VERIFY_EDGE_TOLERANCE_MM * 2.0 * VERIFY_PIXELS_PER_MM) as f32,
+            width: (edge_tolerance_mm * 2.0 * pixels_per_mm) as f32,
             line_join: tiny_skia::LineJoin::Round,
             ..Default::default()
         },
@@ -794,7 +814,7 @@ fn rendered_artwork_fits(
         stroke_black_reference_paths(tree.root(), transform, &mut coverage);
     }
     if raster_coverage_fits(&artwork, &coverage) {
-        return true;
+        return Some(true);
     }
     // If direct image-only render had zero visible bitmap pixels while visible
     // vector paths exist, fall back to full resvg render once for exact parity.
@@ -807,9 +827,9 @@ fn rendered_artwork_fits(
         if exclude_black_ref {
             stroke_black_reference_paths(tree.root(), transform, &mut coverage);
         }
-        return raster_coverage_fits(&artwork, &coverage);
+        return Some(raster_coverage_fits(&artwork, &coverage));
     }
-    false
+    Some(false)
 }
 
 fn raster_coverage_fits(artwork: &tiny_skia::Pixmap, coverage: &tiny_skia::Pixmap) -> bool {
@@ -835,40 +855,64 @@ fn raster_coverage_fits(artwork: &tiny_skia::Pixmap, coverage: &tiny_skia::Pixma
 fn verified_vector_outline(
     tree: &usvg::Tree,
     vectors: &[Ring],
+    cut_lines: &[Ring],
     fallback: &Ring,
     width_mm: f64,
     height_mm: f64,
     exclude_black_ref: bool,
 ) -> (Option<Ring>, f64) {
-    let fallback_area = polygon_area(fallback);
-    // An enclosing vector must contain every other visible vector. Start at
-    // the largest; if it cannot contain the bitmap, a nested smaller one cannot.
-    let Some(candidate) = vectors.first() else {
+    let Some(candidate) = cut_lines.first().or_else(|| vectors.first()) else {
         return (None, 0.0);
     };
+    let candidate_area = polygon_area(candidate);
+    let fallback_area = polygon_area(fallback);
+    let is_cut_line = !cut_lines.is_empty();
     if candidate.len() > 2048
-        || polygon_area(candidate) <= 1e-8
-        || polygon_area(candidate) >= fallback_area - 1e-6
-        || candidate
-            .len()
-            .saturating_mul(vectors.iter().map(Vec::len).sum())
+        || candidate_area <= 1e-8
+        || candidate_area >= fallback_area - 1e-6
+        || (is_cut_line && candidate_area < fallback_area * 0.25)
+        || candidate.len().saturating_mul(vectors.iter().map(Vec::len).sum())
             > MAX_VECTOR_CROSS_CHECKS
         || has_self_intersection(candidate)
     {
         return (None, 0.0);
     }
     let candidate_index = OuterPolyIndex::new(candidate);
-    if !vectors
+    if vectors
         .iter()
-        .skip(1)
-        .all(|ring| candidate_index.encloses(ring))
+        .any(|ring| ring != candidate && !candidate_index.encloses(ring))
     {
         return (None, 0.0);
     }
-    let t_verify = std::time::Instant::now();
-    let ok = rendered_artwork_fits(tree, candidate, width_mm, height_mm, exclude_black_ref);
-    let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
-    (ok.then(|| candidate.clone()), verify_ms)
+
+    let started = std::time::Instant::now();
+    let tolerance = if is_cut_line {
+        CUT_LINE_BLEED_TOLERANCE_MM
+    } else {
+        VERIFY_EDGE_TOLERANCE_MM
+    };
+    let verify = |pixels_per_mm| {
+        rendered_artwork_fits(
+            tree,
+            candidate,
+            width_mm,
+            height_mm,
+            exclude_black_ref,
+            tolerance,
+            pixels_per_mm,
+        )
+    };
+    // Large clipped bitmap layers can exceed the budget at full verification
+    // resolution even though the visible SVG is small. Retry within the same
+    // budget by rendering fewer pixels.
+    let verified = match verify(VERIFY_PIXELS_PER_MM) {
+        None if is_cut_line => verify(VERIFY_PIXELS_PER_MM / 2.0).unwrap_or(false),
+        result => result.unwrap_or(false),
+    };
+    (
+        verified.then(|| candidate.clone()),
+        started.elapsed().as_secs_f64() * 1000.0,
+    )
 }
 
 #[cfg(test)]
@@ -888,7 +932,16 @@ pub fn extract_profiled(
     let exclude_black_ref = has_coexisting_black_reference_lines(tree);
     let mut rings = Vec::new();
     let mut vectors = Vec::new();
-    collect(tree.root(), mm, None, exclude_black_ref, &mut rings, &mut vectors)?;
+    let mut cut_lines = Vec::new();
+    collect(
+        tree.root(),
+        mm,
+        None,
+        exclude_black_ref,
+        &mut rings,
+        &mut vectors,
+        &mut cut_lines,
+    )?;
     let mut rings: Vec<_> = rings
         .into_iter()
         .map(|ring| clip_to_frame(ring, width_mm, height_mm))
@@ -905,6 +958,13 @@ pub fn extract_profiled(
         .collect();
     vectors.sort_by(|a, b| polygon_area(b).total_cmp(&polygon_area(a)));
     vectors.dedup();
+    let mut cut_lines: Vec<_> = cut_lines
+        .into_iter()
+        .map(|ring| clip_to_frame(ring, width_mm, height_mm))
+        .filter(|ring| ring.len() >= 3)
+        .collect();
+    cut_lines.sort_by(|a, b| polygon_area(b).total_cmp(&polygon_area(a)));
+    cut_lines.dedup();
     let largest = rings
         .first()
         .ok_or("SVG 中没有可用于异形拼版的闭合路径或图片裁剪轮廓")?;
@@ -926,6 +986,7 @@ pub fn extract_profiled(
     let (verified, verify_ms) = verified_vector_outline(
         tree,
         &vectors,
+        &cut_lines,
         &fallback,
         width_mm,
         height_mm,
@@ -982,6 +1043,18 @@ mod tests {
         );
         assert!(!contains(&ring, [20., 20.]));
         assert!(contains(&ring, [5., 20.]));
+    }
+
+    #[test]
+    fn magenta_die_line_remains_the_footprint_when_print_bleed_extends_beyond_it() {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30">{}<path d="M4 4H25V25H4Z" fill="none" stroke="#E40683" stroke-width=".05"/></svg>"##,
+            transparent_artwork(true)
+        );
+        let ring = footprint(&svg);
+        assert!((polygon_area(&ring) - 441.0).abs() < 1e-5);
+        assert!(!contains(&ring, [3.5, 10.0]));
+        assert!(contains(&ring, [10.0, 10.0]));
     }
 
     #[test]
@@ -1102,6 +1175,7 @@ mod tests {
                 false,
                 &mut supports,
                 &mut vectors,
+                &mut Vec::new(),
             )
             .unwrap();
 

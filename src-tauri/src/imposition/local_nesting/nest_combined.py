@@ -582,89 +582,181 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     return best
 
 
-def _tighten_repeated_from_tail(job, args, boards, scorer, validate):
-    """Move whole-repeat shares from a sparse tail board into repeated main templates.
-
-    For example, if 4 identical main boards each hold 55 pieces and a tail board
-    holds 5 pieces, compacting each main board to absorb 1 extra piece turns
-    ``4*55 + 5`` into ``4*56 + 1`` without adding cutting layouts.
-    """
-    if len(boards) < 2:
+def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
+    """Pool demand from later templates, then fill every copy of a receiver equally."""
+    if len(boards) < 3:
         return boards
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
-    best = boards
-    best_rank = scorer.rank(best)
+    best, best_rank = boards, None
+    searches = 0
     for _ in range(4):
         groups = _template_groups(best)
-        repeats = sorted((g for g in groups if len(g) >= 2), key=lambda g: -len(g))
-        tails = sorted((g for g in groups if len(g) == 1), key=lambda g: _area(best[g[0]], srcs))
-        if not repeats or not tails:
-            break
+        later_counts = Counter(dict(enumerate(quantities)))
         improved = False
-        for tail_group in tails:
-            tail_idx = tail_group[0]
-            tail_counts = [0] * len(srcs)
-            for p in best[tail_idx]:
-                tail_counts[p['i']] += 1
-            for main_group in repeats:
-                repeat = len(main_group)
-                per_main_quota = [tail_counts[i] // repeat for i in range(len(srcs))]
-                if not any(per_main_quota):
+        for group_index, receivers in enumerate(groups):
+            later_counts.subtract(p['i'] for index in receivers for p in best[index])
+            repeat = len(receivers)
+            if repeat < 2:
+                continue
+            quota = [later_counts[i] // repeat for i in range(len(srcs))]
+            if not any(quota):
+                continue
+            if searches >= MAX_REPAIR_SEARCHES:
+                return best
+            searches += 1
+            receiver = best[receivers[0]]
+            active = [source for source in srcs if quota[source['i']] > 0]
+            order = 'large' if len(active) > 1 else 'small'
+            try:
+                occupancy = occupied_grid(srcs, receiver, args, bank=bank)
+                additions = pack_one(active, bank, list(quota), args.board_width, args.board_height,
+                                     args.gap, args.margin, args.resolution, args.seed + 733,
+                                     'top', order, max(1, args.lookahead), initial_occupancy=occupancy)
+                refilled = receiver + additions if additions else compact_and_refill(
+                    srcs, bank, receiver, list(quota), args.board_width, args.board_height,
+                    args.gap, args.margin, args.resolution, args.seed + 733, order, max(1, args.lookahead))
+                added = Counter(p['i'] for p in refilled) - Counter(p['i'] for p in receiver)
+                if not added or any(count > quota[i] for i, count in added.items()):
                     continue
-                main_board = best[main_group[0]]
-                rem_quota = list(per_main_quota)
-                active_q = sum(q > 0 for q in rem_quota)
-                refilled = compact_and_refill(
-                    srcs, bank, main_board, rem_quota, args.board_width, args.board_height,
-                    args.gap, args.margin, args.resolution, args.seed + 733,
-                    'large' if active_q > 1 else 'small', max(1, args.lookahead))
-                if len(refilled) <= len(main_board):
-                    continue
-                added = Counter(p['i'] for p in refilled) - Counter(p['i'] for p in main_board)
-                new_tail_counts = [tail_counts[i] - added.get(i, 0) * repeat for i in range(len(srcs))]
-                if any(q < 0 for q in new_tail_counts):
-                    continue
-                new_tail = []
-                if any(new_tail_counts):
-                    active_srcs = [s for s in srcs if new_tail_counts[s['i']] > 0]
-                    t_order = 'large' if len(active_srcs) > 1 else 'small'
-                    for angles_filter in (ORTHO_HORIZONTAL, ORTHO_VERTICAL, ORTHO_ALL, None):
-                        t_rem = list(new_tail_counts)
-                        try:
-                            cand_tail = pack_one(
-                                active_srcs, bank, t_rem, args.board_width, args.board_height,
-                                args.gap, args.margin, args.resolution, args.seed + 751,
-                                'top', t_order, max(1, args.lookahead), allowed_angles=angles_filter)
-                        except (Exception, SystemExit):
-                            continue
-                        if cand_tail and not any(t_rem):
-                            new_tail = cand_tail
-                            break
-                    if not new_tail:
-                        continue
-                candidate = []
-                main_set = set(main_group)
-                for idx, b in enumerate(best):
-                    if idx == tail_idx:
-                        if new_tail:
-                            candidate.append(new_tail)
-                    elif idx in main_set:
-                        candidate.append(refilled)
-                    else:
-                        candidate.append(b)
-                try:
-                    _validate_complete(srcs, quantities, candidate, validate)
-                except (Exception, SystemExit):
-                    continue
-                cand_rank = scorer.rank(candidate)
-                if cand_rank < best_rank:
-                    best, best_rank = candidate, cand_rank
-                    improved = True
-                    break
-            if improved:
+                to_remove = Counter({i: count * repeat for i, count in added.items()})
+                donors = sorted(
+                    (index for group in groups[group_index + 1:] for index in group
+                     if any(p['i'] in added for p in best[index])),
+                    key=lambda index: (_area(best[index], srcs), index),
+                )
+                candidate = list(best)
+                for index in receivers:
+                    candidate[index] = refilled
+                for index in donors:
+                    if not any(to_remove.values()):
+                        break
+                    remaining = []
+                    for placement in best[index]:
+                        i = placement['i']
+                        if to_remove[i] > 0:
+                            to_remove[i] -= 1
+                        else:
+                            remaining.append(placement)
+                    candidate[index] = remaining
+                candidate = [board for board in candidate if board]
+                _validate_complete(srcs, quantities, candidate, validate)
+                if best_rank is None:
+                    best_rank = rank(best)
+                candidate_rank = rank(candidate)
+            except (ValueError, RuntimeError, MemoryError, SystemExit):
+                continue
+            # Fill earlier repeats when the primary objective ties. All of the
+            # same artwork is removed from later sheets at its existing positions.
+            if candidate_rank <= best_rank:
+                best, best_rank = candidate, candidate_rank
+                improved = True
                 break
         if not improved:
             break
+    return best
+
+
+def tighten_strategy_baseline(job, args, boards, strategy, validate, origin):
+    if len(boards) < 3:
+        return boards
+    scorer = CuttingScore(job['srcs'], origin)
+
+    def rank(candidate):
+        _, sheets, layouts, _ = scorer.score(candidate)
+        return (layouts, sheets) if strategy == 'uniform' else (sheets, layouts)
+
+    best = tighten_repeated_from_later_boards(job, args, boards, validate, rank=rank)
+    if strategy == 'material':
+        best = consolidate_sparse_boards(job, args, best, validate, rank)
+    return best
+
+
+def consolidate_sparse_boards(job, args, boards, validate, rank):
+    """Repack several sparse physical boards under a one-sheet-lower cap."""
+    srcs, bank = job['srcs'], job['bank']
+    board_area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
+    if board_area <= 0:
+        return boards
+    best = boards
+    for _ in range(2):
+        singles = [indices[0] for indices in _template_groups(best) if len(indices) == 1]
+        if len(singles) < 2:
+            break
+        areas = {index: _area(best[index], srcs) for index in singles}
+        sparse = sorted(singles, key=lambda index: (areas[index], index))[:6]
+        best_candidate = best
+        best_rank = rank(best)
+        for count in range(len(sparse), 1, -1):
+            indices = sorted(sparse[:count])
+            if sum(areas[index] for index in indices) > (count - 1) * board_area + 1e-6:
+                continue
+            demand = Counter(p['i'] for index in indices for p in best[index])
+            quantities = [demand[i] for i in range(len(srcs))]
+            try:
+                replacement = pack_material_boards(srcs, bank, quantities, args, max_sheets=count - 1)
+                if not replacement or len(replacement) >= count:
+                    continue
+                _validate_complete(srcs, quantities, replacement, validate)
+                candidate = list(best)
+                for offset, index in enumerate(indices):
+                    candidate[index] = replacement[offset] if offset < len(replacement) else []
+                candidate = [board for board in candidate if board]
+                candidate_rank = rank(candidate)
+                if candidate_rank < best_rank:
+                    best_candidate, best_rank = candidate, candidate_rank
+            except (ValueError, RuntimeError, MemoryError, SystemExit):
+                continue
+        if best_candidate is best:
+            break
+        best = best_candidate
+    return best
+
+
+def backtrack_initial_tail(job, args, boards, validate, threshold):
+    if len(boards) < 2:
+        return boards
+    srcs, bank = job['srcs'], job['bank']
+    area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
+    if area <= 0:
+        return boards
+    utilization = [_area(board, srcs) / area for board in boards]
+    tail_index = len(boards) - 1
+    tail = boards[tail_index]
+    if (utilization[-1] >= threshold and len(tail) > 2) or any(not bank[p['i']] for p in tail):
+        return boards
+
+    preceding = [i for i in range(tail_index - 1, -1, -1)
+                 if utilization[i] < threshold and all(bank[p['i']] for p in boards[i])][:2]
+    if not preceding:
+        return boards
+    minimum = min(utilization)
+    best, best_score = boards, (len(boards), -minimum)
+    trials = [[i] for i in preceding]
+    if len(preceding) == 2:
+        trials.append(preceding)
+    for receivers in trials:
+        indices = sorted([*receivers, tail_index])
+        demand = Counter(p['i'] for index in indices for p in boards[index])
+        quantities = [demand[i] for i in range(len(srcs))]
+        try:
+            replacement = pack_material_boards(srcs, bank, quantities, args, seed_offset=1013,
+                                               max_sheets=len(indices))
+            if not replacement:
+                continue
+            _validate_complete(srcs, quantities, replacement, validate)
+            untouched = [value for index, value in enumerate(utilization) if index not in indices]
+            candidate_minimum = min(untouched + [_area(board, srcs) / area for board in replacement])
+            count = len(boards) - len(indices) + len(replacement)
+            score = (count, -candidate_minimum)
+            if count == len(boards) and candidate_minimum - minimum < .05 - 1e-9:
+                continue
+            if score < best_score:
+                pages = dict(zip(indices, replacement))
+                best = [pages.get(i, board) for i, board in enumerate(boards)
+                        if i not in indices or i in pages]
+                best_score = score
+        except (ValueError, RuntimeError, MemoryError, SystemExit):
+            continue
     return best
 
 
@@ -737,6 +829,7 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
                     candidate, _, _ = pack_uniform_boards(job, args, report)
                 else:
                     candidate = pack_material_boards(srcs, bank, quantities, args, progress=report)
+                candidate = tighten_strategy_baseline(job, args, candidate, strategy, validate, origin)
             _validate_complete(srcs, quantities, candidate, validate)
             candidate_rank = scorer.rank(candidate)
             candidate_score = scorer.score(candidate)
@@ -773,7 +866,8 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
         best = improve_template_boards(job, args, best, validate=validate, origin=origin,
                                       progress=(lambda detail, done, count: emit(detail, 880 + 119 * done / max(1, count))) if progress else None,
                                       diagnostics=diagnostics, headroom_fn=headroom_fn)
-    best = _tighten_repeated_from_tail(job, args, best, scorer, validate)
+    best = tighten_repeated_from_later_boards(job, args, best, validate, rank=lambda boards: scorer.rank(boards)[:6])
+    best = consolidate_sparse_boards(job, args, best, validate, scorer.rank)
     best = orthogonalize_boards(
         srcs, bank, best, args.board_width, args.board_height, args.gap, args.margin,
         args.resolution, args.seed + 900, validate=validate)

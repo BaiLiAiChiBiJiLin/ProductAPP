@@ -1,4 +1,4 @@
-import { expandImpositionImages, type NestExcludedItem, type NestResult, type ProductionImage } from './impositionRecords'
+import { expandImpositionImages, type NestExcludedItem, type NestRequest, type NestResult, type ProductionImage } from './impositionRecords'
 import { groupRepeatedPackingPages, summarizePackingResult, type PackedItem, type PackingLayout, type PackingPlan } from './packingAlgorithms'
 
 /**
@@ -214,15 +214,227 @@ export function mergeAppendPackingPlans(params: {
     excludedItems: [...mergedExcluded.values()],
     warnings: mergedWarnings,
   }
-  const summary = summarizePackingResult(provisional, expandedImages, combinedPolygons)
+  return summarizeAppendPlacements(provisional, expandedImages, combinedPolygons, layout)
+}
+
+function summarizeAppendPlacements(result: NestResult, images: ProductionImage[], polygons: Record<string, Array<[number, number]>>, layout: PackingLayout): PackingPlan {
+  const summary = summarizePackingResult(result, images, polygons)
   const effectiveWidth = Math.max(1, Math.min(layout.effectiveWidth, layout.plateWidth - layout.effectiveRight))
   const effectiveHeight = Math.max(1, layout.effectiveHeight)
   const avgUtilization = summary.pages.length
-    ? summary.pages.reduce((sum, page) => sum + computeBoardUtilization(page, effectiveWidth, effectiveHeight, combinedPolygons), 0) / summary.pages.length
+    ? summary.pages.reduce((sum, page) => sum + computeBoardUtilization(page, effectiveWidth, effectiveHeight, polygons), 0) / summary.pages.length
     : 0
 
   return {
     ...summary,
     utilization: avgUtilization,
+  }
+}
+
+function getTailRepackCopies(tail: PackedItem[], newCopies: ProductionImage[]) {
+  const pools = new Map<string, ProductionImage[]>()
+  for (const image of [...tail.map(item => item.image), ...newCopies]) {
+    const sourceId = image.sourceImageId ?? baseImageId(image.id)
+    const copies = pools.get(sourceId) ?? []
+    copies.push(image)
+    pools.set(sourceId, copies)
+  }
+  return pools
+}
+
+async function solveTailPool(
+  request: NestRequest, pools: Map<string, ProductionImage[]>,
+  polygons: Record<string, Array<[number, number]>>, solve: (request: NestRequest) => Promise<NestResult>,
+) {
+  const bySolverId = new Map<string, ProductionImage>()
+  const items = request.items.flatMap(item => {
+    const copies = pools.get(item.id)
+    if (!copies?.length) return []
+    copies.forEach((copy, index) => bySolverId.set(index ? `${item.id}#qt-${index + 1}` : item.id, copy))
+    return [{ ...item, quantity: copies.length }]
+  })
+  if (!items.length) return undefined
+  const result = await solve({ ...request, items })
+  const seen = new Set<string>()
+  function claim(id: string) {
+    const copy = bySolverId.get(id)
+    if (!copy || seen.has(id)) throw new Error('尾板重排返回了未知或重复的图片副本')
+    seen.add(id)
+    return copy.id
+  }
+  const placements = result.placements.map(placement => {
+    if (!Number.isSafeInteger(placement.sheetIndex) || placement.sheetIndex < 0
+      || ![placement.xMm, placement.yMm, placement.widthMm, placement.heightMm, placement.rotationDeg].every(Number.isFinite)) {
+      throw new Error('尾板重排返回了无效的版号或图片坐标')
+    }
+    return { ...placement, id: claim(placement.id) }
+  })
+  result.unplaced.forEach(claim)
+  if (seen.size !== bySolverId.size) throw new Error('尾板重排返回的图片数量不完整')
+  return summarizePackingResult({ ...result, placements }, [...bySolverId.values()], polygons)
+}
+
+type TailSearch = {
+  pages: PackedItem[][]
+  tailIndex: number
+  newCopies: ProductionImage[]
+  lineOnly?: boolean
+}
+
+type AppendTailParams = {
+  parent: PackingPlan
+  request: NestRequest
+  lineOnlyBySource: ReadonlyMap<string, boolean>
+  newCopies: ProductionImage[]
+  allCopies: ProductionImage[]
+  polygons: Record<string, Array<[number, number]>>
+  layout: PackingLayout
+  threshold: number
+  solve: (request: NestRequest) => Promise<NestResult>
+}
+
+function getTailSearches({ parent, request, newCopies, lineOnlyBySource }: AppendTailParams): TailSearch[] {
+  if (request.allowBaseMixing) return [{ pages: parent.pages, tailIndex: parent.pages.length - 1, newCopies }]
+
+  const subjects: TailSearch = { pages: [], tailIndex: -1, newCopies: [], lineOnly: false }
+  const bases: TailSearch = { pages: [], tailIndex: -1, newCopies: [], lineOnly: true }
+  const classify = (image: ProductionImage) => lineOnlyBySource.get(image.sourceImageId ?? baseImageId(image.id))
+  let group = subjects
+  for (const page of parent.pages) {
+    if (page.length) {
+      const lineOnly = classify(page[0].image)
+      if (lineOnly === undefined || page.some(item => classify(item.image) !== lineOnly)) {
+        throw new Error('原版面含混排或分类未知的图片，请先在关闭底座混排时重新拼版')
+      }
+      group = lineOnly ? bases : subjects
+      group.tailIndex = group.pages.length
+    }
+    group.pages.push(page)
+  }
+
+  const requestedSources = new Set(request.items.map(item => item.id))
+  for (const image of newCopies) {
+    // Images with invalid contours remain in the overall unplaced count.
+    if (!requestedSources.has(image.sourceImageId ?? baseImageId(image.id))) continue
+    const lineOnly = classify(image)
+    if (lineOnly === undefined) throw new Error('新增图片的底座分类未知，请重新读取轮廓')
+    const target = lineOnly ? bases : subjects
+    target.newCopies.push(image)
+  }
+  return [subjects, bases]
+}
+
+function orderRepackedPages(pages: PackedItem[][], utilization: (page: PackedItem[]) => number) {
+  return pages.map(page => ({ page, used: utilization(page) }))
+    .sort((left, right) => right.used - left.used)
+    .map(({ page }) => page)
+}
+
+async function repackTailGroup(
+  group: TailSearch, { request, polygons, threshold, solve }: AppendTailParams,
+  utilization: (page: PackedItem[]) => number,
+) {
+  const { pages: originalPages, tailIndex, newCopies } = group
+  const tail = originalPages[tailIndex] ?? []
+  const newIds = new Set(newCopies.map(image => image.id))
+  const oldIds = new Set(tail.map(item => item.image.id))
+  const newPools = getTailRepackCopies([], newCopies)
+  const hasNewDemand = request.items.some(item => newPools.has(item.id))
+  const joint = hasNewDemand ? await solveTailPool(request, getTailRepackCopies(tail, newCopies), polygons, solve) : undefined
+
+  // A complete single-sheet result takes priority. On overflow, open the old
+  // tail for repacking only if a mixed sheet meets the utilization floor.
+  const jointPlacedIds = new Set(joint?.pages.flatMap(page => page.map(item => item.image.id)))
+  const floor = tail.length && (joint?.pages.length ?? 0) > 1 ? Math.max(threshold, utilization(tail)) : 0
+  const repacked = joint !== undefined && [...oldIds].every(id => jointPlacedIds.has(id)) && joint.pages.some(page =>
+    page.some(item => newIds.has(item.image.id))
+    && (!tail.length || page.some(item => oldIds.has(item.image.id))) && utilization(page) >= floor)
+  const result = repacked || !tail.length ? joint : hasNewDemand ? await solveTailPool(request, newPools, polygons, solve) : undefined
+  const pages = [...originalPages]
+  const ordered = orderRepackedPages(result?.pages ?? [], utilization)
+  if (repacked && tailIndex >= 0) {
+    pages[tailIndex] = ordered[0]
+    pages.push(...ordered.slice(1))
+  } else {
+    pages.push(...ordered)
+  }
+  const targetIndex = ordered.length === 1 && repacked && tailIndex >= 0 ? tailIndex : pages.length - 1
+  return {
+    pages, result,
+    tail: ordered.length ? {
+      index: targetIndex,
+      lineOnly: group.lineOnly,
+      repacked: repacked && tailIndex >= 0,
+      addedToTail: pages[targetIndex].filter(item => newIds.has(item.image.id)).length,
+      utilization: utilization(pages[targetIndex]),
+    } : undefined,
+  }
+}
+
+async function repackSplitGroup(
+  group: TailSearch, { request, polygons, threshold, solve }: AppendTailParams,
+  utilization: (page: PackedItem[]) => number,
+) {
+  const { pages, tailIndex, newCopies, lineOnly } = group
+  if (!newCopies.length) return { pages, result: undefined, tail: undefined }
+  const lastBoard = pages[tailIndex]
+  const oldCopies = lastBoard && utilization(lastBoard) < threshold ? lastBoard : []
+  const result = await solveTailPool(request, getTailRepackCopies(oldCopies, newCopies), polygons, solve)
+  if (!result) return { pages, result, tail: undefined }
+  const placed = new Set(result.pages.flatMap(page => page.map(item => item.image.id)))
+  if (oldCopies.some(item => !placed.has(item.image.id))) throw new Error('追加重排未保留原有图元')
+
+  const newIds = new Set(newCopies.map(image => image.id))
+  const ordered = orderRepackedPages(result.pages, utilization)
+  const repacked = oldCopies.length > 0
+  const updated = [...pages]
+  if (repacked) updated[tailIndex] = ordered[0]
+  updated.push(...(repacked ? ordered.slice(1) : ordered))
+  const index = repacked && ordered.length === 1 ? tailIndex : updated.length - 1
+  const target = updated[index]
+  return { pages: updated, result, tail: ordered.length ? {
+    index, lineOnly, repacked,
+    addedToTail: target.filter(item => newIds.has(item.image.id)).length,
+    utilization: utilization(target),
+  } : undefined }
+}
+
+export async function repackAppendTail(params: AppendTailParams) {
+  const { parent, newCopies, allCopies, polygons, layout } = params
+  const effectiveWidth = Math.min(layout.effectiveWidth, layout.plateWidth - layout.effectiveRight)
+  const utilization = (page: PackedItem[]) => computeBoardUtilization(page, effectiveWidth, layout.effectiveHeight, polygons)
+  const pages: PackedItem[][] = []
+  const tails = []
+  const excludedItems = [...parent.excludedItems]
+  const warnings = new Set(parent.warnings)
+  let algorithm = parent.algorithm
+  // Use the same ordering as the native split solver. Finish both categories
+  // before returning a plan so selection and canvas can be committed together.
+  for (const group of getTailSearches(params)) {
+    const { pages: groupPages, result, tail } = params.request.allowBaseMixing
+      ? await repackTailGroup(group, params, utilization)
+      : await repackSplitGroup(group, params, utilization)
+    if (tail) tails.push({ ...tail, index: pages.length + tail.index })
+    pages.push(...groupPages)
+    if (result) {
+      algorithm = result.algorithm
+      excludedItems.push(...result.excludedItems)
+      result.warnings.forEach(warning => warnings.add(warning))
+    }
+  }
+  const placements = pages.flatMap((page, sheetIndex) => page.map(item => ({
+    id: item.image.id, sheetIndex, xMm: item.x, yMm: item.y, widthMm: item.width, heightMm: item.height, rotationDeg: item.rotation ?? 0,
+  })))
+  const plan = summarizeAppendPlacements({
+    placements, unplaced: [], sheetsUsed: 0, utilization: 0,
+    algorithm, excludedItems, warnings: [...warnings],
+  }, allCopies, polygons, layout)
+  if (plan.placedCount !== placements.length) throw new Error('追加拼版的版面与勾选数量不一致')
+  const newIds = new Set(newCopies.map(image => image.id))
+  return {
+    plan: { ...plan, pages },
+    tails,
+    newBoardCount: Math.max(0, pages.length - parent.pages.length),
+    newUnplacedCount: plan.unplacedIds.filter(id => newIds.has(id)).length,
   }
 }

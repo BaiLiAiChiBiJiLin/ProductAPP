@@ -53,6 +53,34 @@ class TemplateReplanTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return engine.solve(request, cache_dir=self.tmp.name)
 
+    def test_append_preserves_anchor_and_opens_board_for_overflow(self):
+        request = job(40, 20)
+        request.pop('templateRepack')
+        request['items'] = [item('original', 1, 18, 18), item('added', 2, 18, 18), item('oversize', 1, 50, 50)]
+        request['appendBoards'] = [[placed('original', .25, .5)]]
+        result = self.solve(request)
+        by_id = {p['id']: p for p in result['placements']}
+        anchor = by_id['original']
+        self.assertEqual((anchor['sheetIndex'], anchor['xMm'], anchor['yMm'], anchor['rotationDeg']), (0, .25, .5, 0))
+        self.assertEqual(by_id['added']['sheetIndex'], 0)
+        self.assertEqual(by_id['added#qt-2']['sheetIndex'], 1)
+        self.assertEqual(result['sheetsUsed'], 2)
+        self.assertEqual(result['unplaced'], ['oversize'])
+
+    def test_unlocked_tail_fits_new_artwork_blocked_by_fragmented_gaps(self):
+        request = job(32, 20)
+        request.pop('templateRepack')
+        request.update(spacingMm=1, objective='least-material',
+                       items=[item('original', 1, 10, 20), item('added', 1, 19, 20)])
+        fixed = self.solve(dict(request, appendBoards=[[placed('original', 11)]]))
+        repacked = self.solve(request)
+        self.assertEqual(fixed['sheetsUsed'], 2)
+        self.assertEqual(repacked['sheetsUsed'], 1)
+        self.assertFalse(repacked['unplaced'])
+        self.assertNotEqual(next(p['xMm'] for p in repacked['placements'] if p['id'] == 'original'), 11)
+        self.assertAlmostEqual(repacked['utilization'], 29 / 32)
+        self.assertAlmostEqual(fixed['utilization'], 29 / 64)
+
     def verify(self, request, result):
         expected = {entry['id']: entry['quantity'] for entry in request['items']}
         self.assertEqual(Counter(source_id(p) for p in result['placements']), expected)

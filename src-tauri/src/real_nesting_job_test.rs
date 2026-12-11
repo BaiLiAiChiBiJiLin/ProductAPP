@@ -84,6 +84,8 @@ fn request(items: Vec<NestItem>, algorithm: &str) -> NestRequest {
             .unwrap_or_else(|_| "least-material".into()),
         irregular_algorithm: algorithm.into(),
         template_repack: None,
+        append_boards: None,
+        initial_tail_threshold_percent: None,
         allow_base_mixing: false,
         thread_count: None,
         request_id: None,

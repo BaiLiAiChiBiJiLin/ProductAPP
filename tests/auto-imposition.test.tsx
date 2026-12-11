@@ -12,6 +12,7 @@ import {
   APPEND_FULL_BOARD_UTILIZATION_THRESHOLD,
   mergeAppendPackingPlans,
   partitionBoardsForAppend,
+  repackAppendTail,
 } from '../src/modules/imposition/autoImpositionAppend'
 import {
   getAutoImpositionSnapshot,
@@ -30,6 +31,7 @@ import {
 } from '../src/modules/imposition/impositionTaskApi'
 import {
   IMPOSITION_CANCELLED_ERROR,
+  expandImpositionImages,
   type ImpositionJob,
   type ImpositionRecord,
   type NestRequest,
@@ -39,7 +41,7 @@ import {
 import { DEFAULT_LAYOUT, DEFAULT_LAYOUT_PRESETS } from '../src/modules/imposition/layoutPresetStore'
 import type { PackedImpositionItem } from '../src/modules/imposition/ImpositionKonvaCanvas'
 import type { PackingEdit } from '../src/modules/imposition/packingEdits'
-import type { PackingPlan } from '../src/modules/imposition/packingAlgorithms'
+import { summarizePackingResult, type PackingPlan } from '../src/modules/imposition/packingAlgorithms'
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -92,6 +94,103 @@ function rectPolygon(w: number, h: number): Array<[number, number]> {
 }
 
 describe('autoImpositionAppend', () => {
+  it('preserves exact QT identities and leaves the least utilized rebuilt board last', async () => {
+    const old = makeImage('old-order::image', 25, 40, 3)
+    const fresh = makeImage('new-order::image', 50, 50, 2)
+    const oldCopies = expandImpositionImages([old])
+    const newCopies = expandImpositionImages([fresh])
+    const layout = { ...DEFAULT_LAYOUT, plateWidth: 100, plateHeight: 100, effectiveRight: 0, effectiveWidth: 100, effectiveHeight: 100 }
+    const polygons = { [old.id]: rectPolygon(25, 40), [fresh.id]: rectPolygon(50, 50) }
+    const place = (id: string, sheetIndex: number, xMm: number, widthMm: number, heightMm: number, rotationDeg = 0) => ({
+      id, sheetIndex, xMm, yMm: 5, widthMm, heightMm, rotationDeg,
+    })
+    const parent = summarizePackingResult({ placements: [place(oldCopies[1].id, 0, 12, 25, 40, 90), place(oldCopies[2].id, 1, 40, 25, 40)],
+      unplaced: [old.id], sheetsUsed: 2, utilization: .1, algorithm: 'test' }, oldCopies, polygons)
+    const solve = vi.fn(async (_request: NestRequest): Promise<NestResult> => ({
+      placements: [place(fresh.id, 0, 4, 50, 50), place(old.id, 1, 8, 25, 40, 180), place(newCopies[1].id, 1, 36, 50, 50)],
+      unplaced: [], sheetsUsed: 2, utilization: .3, algorithm: 'test',
+    }))
+    const result = await repackAppendTail({ parent, request: {
+      plateWidthMm: 100, plateHeightMm: 100, effectiveWidthMm: 100, effectiveHeightMm: 100, effectiveRightMm: 0,
+      spacingMm: 3, objective: 'combined', allowBaseMixing: true, items: [old, fresh].map(image => ({ id: image.id, widthMm: image.widthMm, heightMm: image.heightMm })),
+    }, lineOnlyBySource: new Map(), newCopies, allCopies: [...oldCopies, ...newCopies], polygons, layout, threshold: .3, solve })
+    expect(solve).toHaveBeenCalledOnce()
+    expect(solve.mock.calls[0][0].items.map(item => [item.id, item.quantity])).toEqual([[old.id, 1], [fresh.id, 2]])
+    expect(result.plan.pages[0]).toBe(parent.pages[0])
+    expect(result.plan.pages[1][0]).toMatchObject({ image: oldCopies[2], x: 8, rotation: 180 })
+    expect(result.plan.pages[1][0].image).toBe(oldCopies[2])
+    expect(result.plan.unplacedIds).toEqual([old.id])
+    expect(result.plan.placedCount).toBe(4)
+    expect(result.tails[0]).toMatchObject({ index: 2, utilization: .25 })
+    expect(result.plan.utilization).toBeCloseTo(.7 / 3)
+  })
+
+  it('puts full repeat boards ahead of the sparse rebuilt subject tail and reuses that tail next time', async () => {
+    const [old, repeat, base, next] = [makeImage('old', 26, 100), makeImage('repeat', 70, 100, 3),
+      makeImage('base', 80, 100), makeImage('next', 10, 100)]
+    const repeats = expandImpositionImages([repeat])
+    const layout = { ...DEFAULT_LAYOUT, plateWidth: 100, plateHeight: 100, effectiveRight: 0, effectiveWidth: 100, effectiveHeight: 100 }
+    const items = [old, repeat, base, next].map(image => ({ id: image.id, widthMm: image.widthMm, heightMm: image.heightMm, lineOnly: image === base }))
+    const lineOnlyBySource = new Map(items.map(item => [item.id, item.lineOnly]))
+    const polygons = Object.fromEntries(items.map(item => [item.id, rectPolygon(item.widthMm, item.heightMm)]))
+    const place = (id: string, sheetIndex: number, widthMm: number, xMm = 0) => ({ id, sheetIndex, widthMm, heightMm: 100, xMm, yMm: 0, rotationDeg: 0 })
+    const resultFor = (placements: NestResult['placements'], sheetsUsed: number): NestResult => ({ placements, sheetsUsed, unplaced: [], utilization: .5, algorithm: 'test' })
+    const parent = summarizePackingResult(resultFor([place(old.id, 0, 26), place(base.id, 1, 80)], 2), [old, base], polygons)
+    const request = { plateWidthMm: 100, plateHeightMm: 100, effectiveWidthMm: 100, effectiveHeightMm: 100, effectiveRightMm: 0,
+      spacingMm: 3, objective: 'combined', allowBaseMixing: false, items }
+    const solve = vi.fn(async (_request: NestRequest) => resultFor([place(old.id, 0, 26), ...repeats.map((image, i) => place(image.id, i + 1, 70))], 4))
+    const first = await repackAppendTail({ parent, request, lineOnlyBySource, newCopies: repeats, allCopies: [old, ...repeats, base], polygons, layout, threshold: .6, solve })
+    expect(first.plan.pages.map(page => page[0].image.id)).toEqual([...repeats.map(image => image.id), old.id, base.id])
+    expect(first.tails[0]).toMatchObject({ index: 3, utilization: .26 })
+
+    solve.mockResolvedValueOnce(resultFor([place(old.id, 0, 26), place(next.id, 0, 10, 30)], 1))
+    const second = await repackAppendTail({ parent: first.plan, request, lineOnlyBySource, newCopies: [next], allCopies: [old, ...repeats, base, next], polygons, layout, threshold: .6, solve })
+    expect(solve.mock.calls[1][0].items.map(item => item.id)).toEqual([old.id, next.id])
+    expect(second.plan.pages[0]).toBe(first.plan.pages[0])
+    expect(second.plan.pages[3].map(item => item.image.id)).toEqual([old.id, next.id])
+    expect(second.plan.pages[4]).toBe(parent.pages[1])
+  })
+
+  it.each([
+    { label: '主体追加跳过两块底座', mix: false, parentIds: ['subject-tail', 'base-first', 'base-tail'], newIds: ['new-subject'], calls: [['subject-tail', 'new-subject']], order: [['subject-tail', 'new-subject'], ['base-first'], ['base-tail']] },
+    { label: '底座追加保留主体与前置底座', mix: false, parentIds: ['subject-first', 'subject-tail', 'base-first', 'base-tail'], newIds: ['new-base'], calls: [['base-tail', 'new-base']], order: [['subject-first'], ['subject-tail'], ['base-first'], ['base-tail', 'new-base']] },
+    { label: '两类同时追加各自重排', mix: false, parentIds: ['subject-first', 'subject-tail', 'base-first', 'base-tail'], newIds: ['new-subject', 'new-base'], calls: [['subject-tail', 'new-subject'], ['base-tail', 'new-base']], order: [['subject-first'], ['subject-tail', 'new-subject'], ['base-first'], ['base-tail', 'new-base']] },
+    { label: '缺少同类板时新开主体板', mix: false, parentIds: ['base-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['new-subject'], ['base-first'], ['base-tail']] },
+    { label: '缺少同类板时新开底座板', mix: false, parentIds: ['subject-first', 'subject-tail'], newIds: ['new-base'], calls: [['new-base']], order: [['subject-first'], ['subject-tail'], ['new-base']] },
+    { label: '最后的主体板达标时直接开新板，前方稀疏主体板保持锁定', mix: false, parentIds: ['subject-tail', 'subject-first', 'base-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['subject-tail'], ['subject-first'], ['new-subject'], ['base-first'], ['base-tail']] },
+    { label: '有多块稀疏主体板时只重排最后一块，溢出新板排在底座前', mix: false, overflow: true, parentIds: ['subject-early', 'subject-tail', 'base-tail'], newIds: ['new-subject'], calls: [['subject-tail', 'new-subject']], order: [['subject-early'], ['subject-tail'], ['new-subject'], ['base-tail']] },
+    { label: '全部主体板达标时只为新增图元开板', mix: false, parentIds: ['subject-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['subject-first'], ['new-subject'], ['base-tail']] },
+    { label: '混排只重排全局尾板', mix: true, parentIds: ['subject-tail', 'base-first', 'base-tail'], newIds: ['new-subject'], calls: [['base-tail', 'new-subject']], order: [['subject-tail'], ['base-first'], ['base-tail', 'new-subject']] },
+  ])('$label', async ({ mix, overflow, parentIds, newIds, calls, order }) => {
+    const parentCopies = parentIds.map(id => makeImage(id, 20, 20))
+    const newCopies = newIds.map(id => makeImage(id, 20, 20))
+    const allCopies = [...parentCopies, ...newCopies]
+    const lineOnlyBySource = new Map(allCopies.map(image => [image.id, image.id.includes('base')]))
+    const polygons = Object.fromEntries(allCopies.map(image => [image.id, rectPolygon(20, 20)]))
+    for (const id of parentIds.filter(id => id.endsWith('-first'))) polygons[id] = rectPolygon(DEFAULT_LAYOUT.effectiveWidth, DEFAULT_LAYOUT.effectiveHeight * .6)
+    const place = (id: string, sheetIndex: number, xMm: number, rotationDeg: number) => ({ id, sheetIndex, xMm, yMm: 15, widthMm: 20, heightMm: 20, rotationDeg })
+    const parent = summarizePackingResult({ placements: parentIds.map((id, index) => place(id, index, 22, 0)),
+      unplaced: [], sheetsUsed: parentIds.length, utilization: .1, algorithm: 'test' }, parentCopies, polygons)
+    const solve = vi.fn(async (request: NestRequest): Promise<NestResult> => ({
+      placements: request.items.map((item, index) => place(item.id, overflow ? index : 0, 42 + index * 25, 90)),
+      unplaced: [], sheetsUsed: overflow ? request.items.length : 1, utilization: .3, algorithm: 'test',
+    }))
+    const result = await repackAppendTail({ parent, request: {
+      plateWidthMm: 300, plateHeightMm: 464, effectiveWidthMm: 277, effectiveHeightMm: 440, effectiveRightMm: 5,
+      spacingMm: 3, objective: 'combined', allowBaseMixing: mix,
+      items: allCopies.map(image => ({ id: image.id, widthMm: 20, heightMm: 20, lineOnly: lineOnlyBySource.get(image.id) })),
+    }, lineOnlyBySource, newCopies, allCopies, polygons, layout: DEFAULT_LAYOUT, threshold: .6, solve })
+    expect(solve.mock.calls.map(([request]) => request.items.map(item => item.id))).toEqual(calls)
+    expect(result.plan.pages.map(page => page.map(item => item.image.id))).toEqual(order)
+    for (const page of parent.pages) {
+      const updated = result.plan.pages.find(candidate => candidate.some(item => item.image.id === page[0].image.id))!
+      if (updated.length > 1) expect(updated[0]).toMatchObject({ image: page[0].image, x: 42, rotation: 90 })
+      else if (!calls.flat().includes(page[0].image.id)) expect(updated).toBe(page)
+    }
+    if (!mix) expect(result.plan.pages.every(page => new Set(page.map(item => lineOnlyBySource.get(item.image.id))).size === 1)).toBe(true)
+    expect(result.plan.placedCount).toBe(allCopies.length)
+    expect(result.plan.unplacedIds).toEqual([])
+  })
   it('locks repeated master boards and >=75% boards while extracting <75% tail boards and conserving QT', () => {
     // Effective area: 285 x 440 = 125,400 mm^2. 75% threshold = 94,050 mm^2.
     const imgFull = makeImage('job1::full', 280, 360, 1) // 100,800 mm^2 (~80.4%)

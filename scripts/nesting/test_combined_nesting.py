@@ -151,6 +151,38 @@ class CombinedNestingTests(unittest.TestCase):
         self.assertEqual(before, original)
         validate(after)
 
+    def test_material_strategy_can_combine_sparse_singles_three_to_two(self):
+        job, args, validate = self.setup_core([item(name, 3, 7, 10) for name in ('a', 'b', 'c')], width=49, height=10)
+        before = [[dict(i=i, angle=0, tx=x + i, ty=0) for x in (4, 19, 34)] for i in range(3)]
+        validate(before)
+        after = nest_combined.tighten_strategy_baseline(job, args, before, 'material', validate, (0., 0.))
+        self.assertEqual(len(after), 2)
+        self.assertEqual(Counter(p['i'] for board in after for p in board), {0: 3, 1: 3, 2: 3})
+        validate(after)
+
+    def test_initial_tail_backtracks_across_a_full_board_without_moving_it(self):
+        job, args, validate = self.setup_core([item(name, qty, 7, 10) for name, qty in [('low', 3), ('full', 5), ('tail', 2)]], width=50, height=10)
+        part = lambda source, x: dict(i=source, angle=0, tx=x, ty=0)
+        full = [part(1, x) for x in (0, 10, 20, 30, 40)]
+        before = [[part(0, x) for x in (0, 13, 26)], full, [part(2, 0), part(2, 13)]]
+        validate(before)
+        after = nest_combined.backtrack_initial_tail(job, args, before, validate, .6)
+        self.assertEqual(len(after), 2)
+        self.assertIs(after[1], full)
+        validate(after)
+        self.assertEqual(Counter(p['i'] for board in after for p in board), {0: 3, 1: 5, 2: 2})
+
+    def test_initial_tail_adopts_same_count_only_for_clear_minimum_gain(self):
+        job, args, validate = self.setup_core([item('a', 4), item('b', 1)], width=52, height=10)
+        part = lambda source, x: dict(i=source, angle=0, tx=x, ty=0)
+        before = [[part(0, x) for x in (0, 13, 26, 39)], [part(1, 0)]]
+        balanced = [[part(0, 0), part(0, 13), part(0, 26)], [part(0, 0), part(1, 13)]]
+        with patch.object(nest_combined, 'pack_material_boards', return_value=balanced):
+            after = nest_combined.backtrack_initial_tail(job, args, before, validate, .7)
+        self.assertEqual(after, balanced)
+        with patch.object(nest_combined, 'pack_material_boards', return_value=before):
+            self.assertIs(nest_combined.backtrack_initial_tail(job, args, before, validate, .7), before)
+
     def test_template_repair_reallocates_repeats_without_mixing_artwork_quantities(self):
         job, args, validate = self.setup_core([item('red', 6), item('blue', 6)], width=25, height=20)
         red = [dict(i=0, angle=0, tx=7.5, ty=y) for y in (0, 11)]
