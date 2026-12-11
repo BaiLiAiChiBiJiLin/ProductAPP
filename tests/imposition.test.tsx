@@ -731,7 +731,7 @@ it('combines selected images across tasks, preserving independent QT counts when
   expect(screen.getByText('已选 1/1 张图片')).toBeTruthy()
 })
 
-it('invalidates results when selection, QT or settings change and waits for manual recalculation', async () => {
+it('clears results after choosing reset or changing QT and settings, then waits for manual recalculation', async () => {
   const [record] = selectionFixture('invalidate-selection')
   const solverCalls = () => mocks.invoke.mock.calls.filter(([command]) => command === 'pack_imposition_irregular')
   render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPage active revision={0}/></ConfigProvider>)
@@ -743,6 +743,7 @@ it('invalidates results when selection, QT or settings change and waits for manu
   await waitFor(() => expect(screen.getByText(/已放置/).textContent).toContain('2/2'))
   await openJobImages(record)
   fireEvent.click(screen.getByRole('checkbox', { name: '参与拼版 未选图.svg' }))
+  fireEvent.click(await screen.findByRole('button', { name: '初始化' }))
   await screen.findByText(/0 种版式 · 共 0 块板材/)
   expect((screen.getByRole('button', { name: '导出 PDF' }) as HTMLButtonElement).disabled).toBe(true)
   expect(solverCalls()).toHaveLength(1)
@@ -1200,7 +1201,19 @@ it('keeps an early preview usable when a later strategy fails and continues to t
   expect((screen.getByRole('button', { name: '导出 PDF' }) as HTMLButtonElement).disabled).toBe(false)
 })
 
-it.each(['add-image', 'cancel-image', 'back'])('releases all comparison choices and canvas results when %s invalidates the workspace', async action => {
+it('uses the smaller validated combined layout for material savings in the manual workspace', async () => {
+  const job = mockComparisonJob(request => comparisonResult(request.objective === 'combined' ? 1 : 2))
+  render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPage active revision={0}/></ConfigProvider>)
+  fireEvent.click(await screen.findByRole('button', { name: '开始拼版' }))
+  await selectWholeJobAndCalculate(job)
+  const choice = await screen.findByRole('button', { name: /节省板材\s*版面 1/ }, { timeout: 8000 })
+  const requests = mocks.invoke.mock.calls.filter(([command]) => command === 'pack_imposition_irregular')
+  expect(requests.map(([, args]) => args.request.initialTailThresholdPercent)).toEqual([60, 60, 60])
+  fireEvent.click(choice)
+  expect(mocks.canvas.mock.calls.at(-1)![0].pages.map(page => page.length)).toEqual([3])
+}, 20000)
+
+it.each(['reset', 'uncheck', 'back'])('keeps comparison choices until the result is cleared via %s', async action => {
   const job = mockComparisonJob(request => comparisonResult(request.objective === 'combined' ? 2 : 1))
   const original = mocks.invoke.getMockImplementation()!
   mocks.invoke.mockImplementation(async (command, args) => {
@@ -1217,14 +1230,26 @@ it.each(['add-image', 'cancel-image', 'back'])('releases all comparison choices 
   const choice = await screen.findByRole('button', { name: /综合最少\s*版面 2/ }, { timeout: 5000 })
   await waitFor(() => expect((choice as HTMLButtonElement).disabled).toBe(false))
   fireEvent.click(choice)
-  expect(mocks.canvas.mock.calls.at(-1)![0].pages).toHaveLength(2)
+  const originalPages = mocks.canvas.mock.calls.at(-1)![0].pages
+  expect(originalPages).toHaveLength(2)
   if (action === 'back') {
     fireEvent.click(screen.getByRole('button', { name: '返回待拼版' }))
     fireEvent.click(await screen.findByRole('button', { name: '开始拼版' }))
+  } else if (action === 'reset') {
+    await openJobImages(job)
+    fireEvent.click(screen.getByRole('checkbox', { name: '参与拼版 额外.svg' }))
+    const decision = (await screen.findByText('如何处理新增勾选项？')).closest<HTMLElement>('[role="dialog"]')!
+    expect(mocks.canvas.mock.calls.at(-1)![0].pages).toBe(originalPages)
+    fireEvent.click(within(decision).getByRole('button', { name: '初始化' }))
+    await screen.findByText(/已选 2\/2 张图片/)
   } else {
     await openJobImages(job)
-    fireEvent.click(screen.getByRole('checkbox', { name: action === 'add-image' ? '参与拼版 额外.svg' : '参与拼版 front.svg' }))
+    const selected = screen.getByRole('checkbox', { name: '参与拼版 front.svg' }) as HTMLInputElement
+    fireEvent.click(selected)
+    expect(selected.checked).toBe(true)
+    expect(mocks.canvas.mock.calls.at(-1)![0].pages).toBe(originalPages)
     await closeImagePicker()
+    fireEvent.click(screen.getByRole('button', { name: '清空拼版结果' }))
   }
   await waitFor(() => expect(screen.queryByLabelText('拼版方案比较')).toBeNull())
   expect(mocks.canvas.mock.calls.at(-1)![0].pages).toEqual([])
@@ -1232,7 +1257,163 @@ it.each(['add-image', 'cancel-image', 'back'])('releases all comparison choices 
   expect((screen.getByRole('button', { name: '导出 PDF' }) as HTMLButtonElement).disabled).toBe(true)
   expect(screen.getByText('勾选右侧图片，点击“智能拼版”生成拼版')).toBeTruthy()
   expect(mocks.invoke.mock.calls.filter(call => call[0] === 'pack_imposition_irregular')).toHaveLength(3)
-})
+}, 20000)
+
+it('reorders the single tail, keeps the frozen prefix on later appends, and rolls back canceled selections', async () => {
+  const job = mockComparisonJob(() => undefined)
+  const original = mocks.invoke.getMockImplementation()!
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'load_imposition_geometry' && args.path.endsWith('/append-front.svg')) {
+      return { polygon: [[0, 0], [140, 0], [140, 120], [0, 120]], lineOnly: false }
+    }
+    if (command === 'pack_imposition_irregular') {
+      const request = args.request
+      const overflow = request.items.length === 3
+      const offset = request.items[0].widthMm === 140 && request.items.length === 2
+        ? ({ 'least-cutting': 0, 'least-material': 7, combined: 14 } as Record<string, number>)[request.objective] : 0
+      const placements = request.items.map((item: { id: string; widthMm: number; heightMm: number }, index: number) => ({ id: item.id,
+        sheetIndex: overflow && index === 2 ? 1 : 0,
+        xMm: index ? 155 + 23 * index : (request.items.length > 1 ? 35 + offset : 25),
+        yMm: 15, widthMm: item.widthMm, heightMm: item.heightMm, rotationDeg: 0 }))
+      return { placements, unplaced: [], sheetsUsed: overflow ? 2 : 1, utilization: .1, algorithm: 'local-tools' }
+    }
+    const value = await original(command, args)
+    if (command !== 'load_imposition_job') return value
+    return { ...value, images: ['front', 'extra', 'later', 'tail-extra', 'final'].map(id => ({
+      ...value.images[0], id, name: `${id}.svg`, filePath: `D:/qa/append-${id}.svg`,
+      widthMm: id === 'front' ? 140 : 20, heightMm: id === 'front' ? 120 : 20, attributes: { QT: '1' },
+    })) }
+  })
+  render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPage active revision={0}/></ConfigProvider>)
+  await startSingleStrategyWorkspace()
+  const check = async (name: string) => await screen.findByRole('checkbox', { name: `参与拼版 ${name}.svg` }) as HTMLInputElement
+  const decide = async (name: string) => {
+    await openJobImages(job)
+    fireEvent.click(await check(name))
+    return within((await screen.findByText('如何处理新增勾选项？')).closest<HTMLElement>('[role="dialog"]')!)
+  }
+  const request = () => mocks.invoke.mock.calls.filter(([command]) => command === 'pack_imposition_irregular').at(-1)![1].request
+  const pages = () => mocks.canvas.mock.calls.at(-1)![0].pages
+  await openJobImages(job)
+  fireEvent.click(await check('front'))
+  await closeImagePicker()
+  fireEvent.click(screen.getByRole('button', { name: '智能拼版' }))
+  await waitFor(() => expect(pages()[0]).toHaveLength(1))
+  const firstPage = pages()[0]
+  let decision = await decide('extra')
+  expect(pages()[0]).toBe(firstPage)
+  expect((await check('extra')).checked).toBe(true)
+  fireEvent.click(decision.getByRole('button', { name: /取\s*消/ }))
+  await waitFor(async () => expect((await check('extra')).checked).toBe(false))
+  await closeImagePicker()
+  decision = await decide('extra')
+  fireEvent.click(decision.getByRole('button', { name: /close/i }))
+  await waitFor(async () => expect((await check('extra')).checked).toBe(false))
+  await closeImagePicker()
+
+  decision = await decide('extra')
+  const threshold = decision.getByRole('spinbutton', { name: '追加拆板阈值' }) as HTMLInputElement
+  expect(threshold.value).toBe('60')
+  fireEvent.change(threshold, { target: { value: '99' } })
+  expect((decision.getByRole('button', { name: '追加拼版' }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.change(threshold, { target: { value: '90' } })
+  fireEvent.click(decision.getByRole('button', { name: '追加拼版' }))
+  await waitFor(() => expect(pages()[0]).toHaveLength(2))
+  expect(pages()[0][0]).toMatchObject({ image: firstPage[0].image, x: 35 })
+  expect(request().items.map((item: { id: string }) => item.id)).toEqual([`${job.id}::front`, `${job.id}::extra`])
+  const appendRequests = mocks.invoke.mock.calls.filter(([command]) => command === 'pack_imposition_irregular').slice(-3)
+  expect(appendRequests.map(([, args]) => args.request.objective)).toEqual(['least-cutting', 'least-material', 'combined'])
+  expect(appendRequests.every(([, args]) => args.request.initialTailThresholdPercent === undefined)).toBe(true)
+  const comparison = within(screen.getByLabelText('拼版方案比较'))
+  const cutting = comparison.getByRole('button', { name: /切割方案优先/ })
+  fireEvent.click(comparison.getByRole('button', { name: /节省板材/ }))
+  expect(pages()[0][0].x).toBe(42)
+  fireEvent.click(comparison.getByRole('button', { name: /综合最少/ }))
+  expect(pages()[0][0].x).toBe(49)
+  fireEvent.click(cutting)
+  expect(pages()[0][0].x).toBe(35)
+  expect(mocks.invoke.mock.calls.filter(([command]) => command === 'pack_imposition_irregular')).toHaveLength(4)
+  const appendedPage = pages()[0]
+
+  decision = await decide('later')
+  fireEvent.change(decision.getByRole('spinbutton', { name: '追加拆板阈值' }), { target: { value: '90' } })
+  fireEvent.click(decision.getByRole('button', { name: '追加拼版' }))
+  await waitFor(() => expect(pages()).toHaveLength(2))
+  expect(pages()[0]).toBe(appendedPage)
+  expect(pages()[1].map(item => item.image.id)).toEqual([`${job.id}::later`])
+  expect(request().items.map((item: { id: string }) => item.id)).toEqual([`${job.id}::later`])
+
+  const oldTail = pages()[1]
+  decision = await decide('tail-extra')
+  fireEvent.click(decision.getByRole('button', { name: '追加拼版' }))
+  await waitFor(() => expect(pages()[1]).toHaveLength(2))
+  expect(pages()[0]).toBe(appendedPage)
+  expect(pages()[1][0]).toMatchObject({ image: oldTail[0].image, x: 35 })
+  expect(request().items.map((item: { id: string }) => item.id)).toEqual([`${job.id}::later`, `${job.id}::tail-extra`])
+  expect(new Set(pages().flat().map(item => item.image.id)).size).toBe(4)
+
+  fireEvent.click(screen.getByRole('checkbox', { name: `选择任务 ${job.customerName}` }))
+  decision = within((await screen.findByText('如何处理新增勾选项？')).closest<HTMLElement>('[role="dialog"]')!)
+  fireEvent.click(decision.getByRole('button', { name: '重新拼版' }))
+  await waitFor(() => expect(pages()[0]).toHaveLength(5))
+  expect(request().appendBoards).toBeUndefined()
+  expect(request().items.map((item: { id: string }) => item.id)).toEqual(['front', 'extra', 'later', 'tail-extra', 'final'].map(id => `${job.id}::${id}`))
+}, 30000)
+
+it('uses the SVG classification to repack only the final sheet of each category with mixing disabled', async () => {
+  const job = mockComparisonJob(() => undefined)
+  const invoke = mocks.invoke.getMockImplementation()!
+  const ids = ['original-subject', 'original-base', 'new-subject', 'new-base']
+  const marker = `${job.id}::`
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'load_imposition_geometry') {
+      return { polygon: [[0, 0], [20, 0], [20, 20], [0, 20]], lineOnly: args.path.endsWith('-base.svg') }
+    }
+    if (command === 'pack_imposition_irregular') {
+      const request = args.request
+      const append = request.items.some((item: { id: string }) => item.id.startsWith(`${marker}new-`))
+      const copies = request.items.flatMap((item: { id: string; quantity: number }) => Array.from({ length: item.quantity }, (_, index) => index ? `${item.id}#qt-${index + 1}` : item.id))
+      return { placements: copies.map((id: string, index: number) => ({ id, sheetIndex: append ? 0 : index,
+        xMm: append ? 42 + index * 25 : 20, yMm: 15, widthMm: 20, heightMm: 20, rotationDeg: append ? 90 : 0 })),
+      unplaced: [], sheetsUsed: append ? 1 : copies.length, utilization: .1, algorithm: 'local-tools' }
+    }
+    const value = await invoke(command, args)
+    if (command !== 'load_imposition_job') return value
+    return { ...value, images: ids.map(id => ({ ...value.images[0], id, name: `${id}.svg`, filePath: `D:/qa/split-${id}.svg`, attributes: { QT: id === 'original-base' ? '2' : '1' } })) }
+  })
+  render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPage active revision={0}/></ConfigProvider>)
+  await startSingleStrategyWorkspace()
+  fireEvent.click(screen.getByRole('switch', { name: '底座混排' }))
+  await openJobImages(job)
+  const check = async (id: string) => fireEvent.click(await screen.findByRole('checkbox', { name: `参与拼版 ${id}.svg` }))
+  await check('original-subject')
+  await check('original-base')
+  await closeImagePicker()
+  fireEvent.click(screen.getByRole('button', { name: '智能拼版' }))
+  const pages = () => mocks.canvas.mock.calls.at(-1)![0].pages
+  await waitFor(() => expect(pages()).toHaveLength(3))
+  const original = pages()
+
+  for (const [id, index] of [['new-subject', 0], ['new-base', 2]] as const) {
+    const before = pages()
+    await openJobImages(job)
+    await check(id)
+    fireEvent.click(await screen.findByRole('button', { name: '追加拼版' }))
+    await waitFor(() => expect(pages()[index]).toHaveLength(2))
+    const [command, { request }] = mocks.invoke.mock.calls.filter(([name]) => name === 'pack_imposition_irregular').at(-1)!
+    expect(command).toBe('pack_imposition_irregular')
+    expect(request.allowBaseMixing).toBe(false)
+    expect(request.items.map((item: { id: string; quantity: number }) => [item.id, item.quantity])).toEqual([
+      [`${marker}${index === 0 ? 'original-subject' : 'original-base'}`, 1], [`${marker}${id}`, 1],
+    ])
+    expect(request.items.every((item: { lineOnly: boolean }) => item.lineOnly === (index === 2))).toBe(true)
+    for (const other of index === 0 ? [1, 2] : [0, 1]) expect(pages()[other]).toBe(before[other])
+    expect(pages()[index][0]).toMatchObject({ image: original[index][0].image, rotation: 90 })
+  }
+  expect(pages().map(page => page.map(item => item.image.id))).toEqual([
+    [`${marker}original-subject`, `${marker}new-subject`], [`${marker}original-base`], [`${marker}original-base#qt-2`, `${marker}new-base`],
+  ])
+}, 30000)
 
 it('production hides development controls, uses automatic cores, and keeps valid comparison choices when one solver fails', async () => {
   vi.stubEnv('DEV', false)

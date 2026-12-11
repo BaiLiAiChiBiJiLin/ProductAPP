@@ -29,8 +29,8 @@ from nesting_profile import (
 )
 from nesting_common import make_masks, pack_material_boards
 from nest_uniform import pack_uniform_boards
-from nest_replan import pack_template_replan, _placement
-from nest_combined import pack_combined_boards
+from nest_replan import append_to_fixed_boards, pack_template_replan, _placement
+from nest_combined import backtrack_initial_tail, pack_combined_boards, tighten_strategy_baseline
 from nesting_rust import MaskBank, core_status, native_validate_board
 from shapely import affinity
 from shapely.geometry import Polygon, box
@@ -203,6 +203,26 @@ def _source(item, index, cache):
                 excluded_black_ref=excluded_black_ref)
 
 
+def _single_sheet_placement(source, width, height):
+    """Find a legal angle for the rectangular cutting frame between sampled rotations."""
+    x0, y0, x1, y1 = source['frame'].bounds
+    w, h = x1 - x0, y1 - y0
+    diagonal = math.hypot(w, h)
+    candidates = [0., math.pi / 2]
+    for limit, peak in ((width, math.atan2(h, w)), (height, math.atan2(w, h))):
+        if limit < diagonal:
+            delta = math.acos(limit / diagonal)
+            candidates.extend((peak - delta, peak + delta))
+    for theta in sorted(candidates):
+        if not 0 <= theta <= math.pi / 2:
+            continue
+        angle = math.degrees(theta)
+        left, top, right, bottom = affinity.rotate(source['frame'], angle, origin=(0, 0)).bounds
+        if right - left <= width + 1e-8 and bottom - top <= height + 1e-8:
+            return dict(i=source['i'], angle=angle, tx=-left, ty=-top)
+    return None
+
+
 def _validate_boards(srcs, boards, width, height, gap, allow_base_mixing=False, validated_cache=None):
     """Check final true polygons, not the raster search approximation."""
     with profile_measure("validate_boards"):
@@ -320,6 +340,9 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
     args = SimpleNamespace(board_width=width, board_height=height, gap=gap, margin=0.,
                            resolution=resolution, rotation_step=15, runs=3, lookahead=1, seed=0)
     srcs, bank, excluded, warnings, requested = [], MaskBank(), [], [], []
+    isolated = {}
+    template_repack = request.get("templateRepack")
+    append_boards = request.get("appendBoards")
     sources_by_digest = {}
     items = request.get("items", [])
     for item in items:
@@ -362,7 +385,12 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                 masks = sources_by_digest[mask_key]
                 usable = [m for m in masks if m["frame_width"] <= width + 1e-7 and m["frame_height"] <= height + 1e-7]
                 if not usable:
-                    raise ValueError("尝试完整一周的多个旋转角度后仍放不进有效区域，未参与拼版")
+                    placement = _single_sheet_placement(source, width, height)
+                    if placement is None:
+                        raise ValueError("图片尺寸超出单块板材有效区域，任意旋转角度均无法放入")
+                    if template_repack is not None or append_boards:
+                        raise ValueError("图片仅能按精确角度独立开板，当前固定版面操作无法重排")
+                    isolated[source['i']] = placement
                 srcs.append(source)
                 bank[source["i"]] = usable
             except MemoryError:
@@ -377,7 +405,8 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
     quantities = [source["quantity"] for source in srcs]
     total = sum(quantities)
     objective = request.get("objective", "least-material")
-    template_repack = request.get("templateRepack")
+    if template_repack is not None and append_boards:
+        raise ValueError('跨方案重排与固定版面追加不能同时执行')
     allow_base_mixing = request.get("allowBaseMixing") is True
     strategy = "combined" if objective in ("combined", "least-combined") else ("uniform" if objective == "least-cutting" else "material")
     vc_sorted = sorted(vertex_counts)
@@ -422,17 +451,21 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                                       validate=validate_all,
                                       progress=replan_progress)
         boards.extend(preserved)
-    elif srcs:
+    tail_quantities = [0 if i in isolated else count for i, count in enumerate(quantities)]
+    if append_boards:
+        boards, tail_quantities = append_to_fixed_boards(
+            srcs, bank, quantities, append_boards, args, (left, top), allow_base_mixing, validate_all,
+            lambda index, count: progress.emit("search", f"正在搜索原板余隙 {index + 1}/{count}", index, count, 25))
+    if srcs and template_repack is None:
+        initial_threshold = request.get('initialTailThresholdPercent')
         # Keep global source indexes and a single native MaskBank. A zero QT
         # removes the other class from every baseline, tail repair and template
         # recombination without rebuilding masks or expanding QT into sources.
-        completed = 0
+        completed = total - sum(tail_quantities)
         for line_only in ((False,) if allow_base_mixing else (False, True)):
             group_quantities = [quantity if allow_base_mixing or source["line_only"] == line_only else 0
-                                for source, quantity in zip(srcs, quantities)]
+                                for source, quantity in zip(srcs, tail_quantities)]
             group_total = sum(group_quantities)
-            if not group_total:
-                continue
             label = "底座与其他图片混排" if allow_base_mixing else ("纯线条 SVG 独立板材" if line_only else "其他图片板材")
             group_job = dict(srcs=srcs, bank=bank, quantities=group_quantities)
 
@@ -446,7 +479,9 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                           completed, total, 25 + 65 * completed / max(1, total), True)
             group_key = _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only)
             validate_group = validate_all
-            if strategy == "combined":
+            if not group_total:
+                group_boards = []
+            elif strategy == "combined":
                 precomputed = {}
                 reused_core = None
                 for base_name in ("uniform", "material"):
@@ -467,6 +502,7 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                                    group_total - remaining, group_total)
                 group_boards, _, _ = pack_uniform_boards(group_job, args, uniform_progress)
                 validate_group(group_boards)
+                group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
                 _save_baseline_cache(cache, group_key, "uniform", group_boards, core_status(bank))
             else:
                 def material_progress(board, attempt, count, remaining):
@@ -474,8 +510,27 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                                    group_total - remaining - count, group_total)
                 group_boards = pack_material_boards(srcs, bank, group_quantities, args, progress=material_progress)
                 validate_group(group_boards)
+                group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
                 _save_baseline_cache(cache, group_key, "material", group_boards, core_status(bank))
+            group_start = len(boards)
             boards.extend(group_boards)
+            placed = Counter(p['i'] for board in group_boards for p in board)
+            for source, qty in zip(srcs, quantities):
+                if not allow_base_mixing and source['line_only'] != line_only:
+                    continue
+                i = source['i']
+                remaining = (qty if i in isolated else group_quantities[i]) - placed[i]
+                if remaining > 0:
+                    placement = isolated.get(i) or _single_sheet_placement(source, width, height)
+                    if placement is None:
+                        raise ValueError(f'图片 {source["id"]} 未通过独立开板校验')
+                    boards.extend([[placement]] * remaining)
+            if initial_threshold is not None and not append_boards:
+                group_progress('回溯合并尾板', group_total, group_total)
+                boards[group_start:] = backtrack_initial_tail(
+                    group_job, args, boards[group_start:], validate_group,
+                    max(0., min(100., initial_threshold)) / 100,
+                )
             completed += group_total
     progress.emit("validation", "验证真实轮廓间距、完整图片边界和 QT 数量", total, total, 93, True)
     validate_all(boards)

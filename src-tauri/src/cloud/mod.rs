@@ -591,6 +591,53 @@ fn validate_pools(value: &Value) -> Result<()> {
                 return Err("同一图片不能同时属于多个拼版池".into());
             }
         }
+        if let Some(excluded) = pool.get("manualExcludedKeys").filter(|v| !v.is_null()) {
+            for item in excluded.as_array().ok_or("拼版池手工排除列表无效")? {
+                item.as_str().ok_or("拼版池手工排除标识无效")?;
+            }
+        }
+        if let Some(rule) = pool.get("rule").filter(|v| !v.is_null()) {
+            let rule_obj = rule.as_object().ok_or("拼版池分类规则格式无效")?;
+            if !rule_obj.get("enabled").is_some_and(Value::is_boolean) {
+                return Err("拼版池分类规则启用状态无效".into());
+            }
+            if !matches!(
+                rule_obj.get("logic").and_then(Value::as_str),
+                Some("all" | "any")
+            ) {
+                return Err("拼版池分类规则组合逻辑无效".into());
+            }
+            let conditions = rule_obj
+                .get("conditions")
+                .and_then(Value::as_array)
+                .ok_or("拼版池分类条件列表无效")?;
+            for condition in conditions {
+                let cond = condition.as_object().ok_or("拼版池分类条件格式无效")?;
+                if !matches!(
+                    cond.get("fieldType").and_then(Value::as_str),
+                    Some("productName" | "attribute" | "paymentStatus" | "customerName")
+                ) {
+                    return Err("拼版池分类条件字段无效".into());
+                }
+                if !matches!(
+                    cond.get("operator").and_then(Value::as_str),
+                    Some("eq" | "neq" | "contains" | "not_contains" | "in" | "not_in")
+                ) {
+                    return Err("拼版池分类条件操作符无效".into());
+                }
+                if let Some(attr) = cond.get("attributeKey").filter(|v| !v.is_null()) {
+                    attr.as_str().ok_or("拼版池分类属性字段无效")?;
+                }
+                if let Some(val) = cond.get("value").filter(|v| !v.is_null()) {
+                    val.as_str().ok_or("拼版池分类条件值无效")?;
+                }
+                if let Some(vals) = cond.get("values").filter(|v| !v.is_null()) {
+                    for entry in vals.as_array().ok_or("拼版池分类条件列表值无效")? {
+                        entry.as_str().ok_or("拼版池分类条件列表项无效")?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -52,6 +52,23 @@ class LineOnlyNestingTests(unittest.TestCase):
         if os.environ.get("PRINTFLOW_NESTING_CORE") == "rust":
             self.assertEqual(result["searchCore"]["backend"], "rust", result.get("warnings"))
 
+    def test_exact_angle_opens_separate_boards_and_excludes_only_oversize(self):
+        angle = math.radians(37)
+        width = 100 * math.cos(angle) + 10 * math.sin(angle) + .05
+        height = 100 * math.sin(angle) + 10 * math.cos(angle) + .05
+        sources = [item('subject', 1), dict(item('base', 2, 100, 10), lineOnly=True), item('oversize', 1, 160, 10)]
+        for objective in ('least-material', 'least-cutting', 'combined'):
+            with self.subTest(objective=objective):
+                req = request(sources, objective)
+                req.update(plateWidthMm=width + 10, plateHeightMm=height + 10, effectiveWidthMm=width, effectiveHeightMm=height)
+                result = self.solve(req)
+                self.verify(req, result, invalid=('oversize',))
+                self.assertEqual(result['unplaced'], ['oversize'])
+                self.assertIn('图片尺寸超出', result['excludedItems'][0]['reason'])
+                bases = [p for p in result['placements'] if p['id'].startswith('base')]
+                self.assertEqual([p['sheetIndex'] for p in bases], [1, 2])
+                self.assertTrue(all(abs(p['rotationDeg'] - 37) < .15 for p in bases))
+
     def test_all_strategies_share_masks_but_never_mix_classes(self):
         # Every artwork has the same geometry and all 12 copies would fit on
         # one board; the line-only classification must force exactly two.

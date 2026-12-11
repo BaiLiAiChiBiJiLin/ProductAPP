@@ -7,6 +7,17 @@ pub(crate) enum SvgKind {
     LayerGroups,
 }
 
+pub(crate) fn is_layer_wrapper_name(node: Node<'_, '_>) -> bool {
+    let id = node.attribute("id").unwrap_or_default();
+    let name = node.attribute("data-name").unwrap_or_default();
+    id.contains("图层")
+        || name.contains("图层")
+        || id.contains("圖層")
+        || name.contains("圖層")
+        || id.to_ascii_lowercase().contains("layer")
+        || name.to_ascii_lowercase().contains("layer")
+}
+
 fn is_page_decoration(node: Node<'_, '_>) -> bool {
     let id = node.attribute("id").unwrap_or_default();
     let name = node.attribute("data-name").unwrap_or_default();
@@ -46,13 +57,7 @@ pub(crate) fn classify(data: &str) -> Result<SvgKind, String> {
     // semantic layer. Keep that boundary explicit and avoid SceneTree's
     // geometry-based descendant merging for this format.
     let has_direct_layer_wrapper = direct_groups.iter().any(|group| {
-        let id = group.attribute("id").unwrap_or_default();
-        let name = group.attribute("data-name").unwrap_or_default();
-        let layer_name = id.contains("图层")
-            || name.contains("图层")
-            || id.to_ascii_lowercase().contains("layer")
-            || name.to_ascii_lowercase().contains("layer");
-        layer_name
+        is_layer_wrapper_name(*group)
             && group.children().any(|child| {
                 child.is_element() && child.tag_name().name() == "g"
             })
@@ -100,6 +105,12 @@ mod tests {
     #[test]
     fn detects_standard_direct_layer_wrapper() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="图层_1"><g id="front"><image width="10" height="10" href="data:image/png;base64,AA=="/></g><g id="back"><image width="10" height="10" href="data:image/png;base64,AA=="/></g></g></svg>"#;
+        assert_eq!(classify(svg).unwrap(), SvgKind::LayerGroups);
+    }
+
+    #[test]
+    fn detects_traditional_chinese_layer_wrapper() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="圖層_x0020_1"><g id="item1"><image width="10" height="10" href="data:image/png;base64,AA=="/></g><g id="item2"><image width="10" height="10" href="data:image/png;base64,AA=="/></g></g></svg>"#;
         assert_eq!(classify(svg).unwrap(), SvgKind::LayerGroups);
     }
 }

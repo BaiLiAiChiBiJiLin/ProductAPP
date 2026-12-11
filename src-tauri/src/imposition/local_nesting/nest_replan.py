@@ -63,6 +63,33 @@ def occupied_grid(srcs, fixed, args, bank=None):
         args.gap, args.margin, args.resolution, bank=bank)
 
 
+def append_to_fixed_boards(srcs, bank, quantities, seeds, args, origin, allow_base_mixing, validate, progress):
+    if any(not seed for seed in seeds):
+        raise ValueError('追加拼版的固定版面不能为空')
+    by_id = {source['id']: source for source in srcs}
+    boards = [[_placement(slot, by_id, origin) for slot in seed] for seed in seeds]
+    validate(boards)
+    fixed_counts = Counter(p['i'] for board in boards for p in board)
+    if any(fixed_counts[i] != quantities[i] for i in fixed_counts):
+        raise ValueError('追加拼版的固定图片数量与原版面不一致')
+    remaining = [quantity - fixed_counts[i] for i, quantity in enumerate(quantities)]
+    for index, board in enumerate(boards):
+        if not any(remaining):
+            break
+        progress(index, len(boards))
+        line_only = srcs[board[0]['i']]['line_only']
+        quota = [quantity if allow_base_mixing or source['line_only'] == line_only else 0
+                 for source, quantity in zip(srcs, remaining)]
+        if not any(quota):
+            continue
+        new = pack_one(srcs, bank, quota, args.board_width, args.board_height, args.gap,
+                       args.margin, args.resolution, args.seed, initial_occupancy=occupied_grid(srcs, board, args, bank))
+        for placement in new:
+            remaining[placement['i']] -= 1
+        board.extend(new)
+    return boards, remaining
+
+
 def _search(srcs, bank, remaining, fixed, repeat, priority, args, seed, mode, validate, progress):
     quota = [quantity // repeat for quantity in remaining]
     for i, count in _counts(fixed).items():

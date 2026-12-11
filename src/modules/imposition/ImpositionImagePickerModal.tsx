@@ -14,6 +14,7 @@ type Props = {
   title: string
   record?: { images: ProductionImage[] }
   selectedIds: string[]
+  preserveSelectionOnClick?: boolean
   disabled?: boolean
   loading?: boolean
   quantitySaving?: boolean
@@ -39,6 +40,7 @@ export default function ImpositionImagePickerModal({
   title,
   record,
   selectedIds,
+  preserveSelectionOnClick = false,
   disabled = false,
   loading = false,
   quantitySaving = false,
@@ -98,7 +100,7 @@ export default function ImpositionImagePickerModal({
   function selectImage(image: ProductionImage, modifiers: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }, checkbox = false) {
     if (locked) return
     setBatchMessage(''); setBatchError('')
-    const additive = modifiers.ctrlKey || modifiers.metaKey || checkbox
+    const additive = modifiers.ctrlKey || modifiers.metaKey || checkbox || preserveSelectionOnClick
     const anchor = filtered.findIndex(candidate => candidate.id === anchorId.current)
     const index = filtered.findIndex(candidate => candidate.id === image.id)
     if (modifiers.shiftKey && anchor >= 0) {

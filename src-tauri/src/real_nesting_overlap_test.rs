@@ -294,6 +294,8 @@ fn real_job_artwork_does_not_overlap() {
         objective: objective.clone(),
         irregular_algorithm: "local-tools".into(),
         template_repack: None,
+        append_boards: None,
+        initial_tail_threshold_percent: None,
         allow_base_mixing: std::env::var("PRINTFLOW_OVERLAP_BASE_MIXING")
             .is_ok_and(|value| value == "1" || value == "true"),
         thread_count: std::env::var("PRINTFLOW_OVERLAP_THREADS")

@@ -282,6 +282,10 @@ pub struct NestRequest {
     pub irregular_algorithm: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_repack: Option<TemplateRepackRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_boards: Option<Vec<Vec<TemplateRepackPlacement>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tail_threshold_percent: Option<u8>,
     /// None selects half the available logical CPUs; bounded again by the core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_count: Option<u32>,
@@ -1057,7 +1061,10 @@ pub struct ImpositionGeometry {
     excluded_black_ref: bool,
 }
 
-const OUTLINE_DISK_CACHE_VERSION: &str = "v2";
+// Bump whenever the extracted outline can change for an unchanged SVG.
+// v3: loose cutting lines survive layer splitting. v4: red/magenta die lines
+// are verified independently of other artwork vectors, allowing normal print bleed.
+const OUTLINE_DISK_CACHE_VERSION: &str = "v4";
 const OUTLINE_DISK_CACHE_MAX_FILES: usize = 2_048;
 
 fn outline_disk_cache_dir() -> PathBuf {
@@ -1763,8 +1770,10 @@ mod tests {
         assert_eq!(forwarded["templateRepack"], combined["templateRepack"]);
         let mut normal = payload;
         normal.as_object_mut().unwrap().remove("templateRepack");
+        normal["initialTailThresholdPercent"] = serde_json::json!(60);
         let request: NestRequest = serde_json::from_value(normal).unwrap();
         assert!(request.template_repack.is_none());
+        assert_eq!(serde_json::to_value(request).unwrap()["initialTailThresholdPercent"], 60);
     }
 
     fn rotated_polygon_bounds(polygon: &[[f64; 2]], rotation_deg: f64) -> (f64, f64, f64, f64) {
@@ -1930,6 +1939,8 @@ mod tests {
             objective: "least-material".into(),
             irregular_algorithm: "local-tools".into(),
             template_repack: None,
+            append_boards: None,
+            initial_tail_threshold_percent: None,
             allow_base_mixing: false,
             thread_count: None,
             request_id: None,
@@ -2109,6 +2120,8 @@ mod tests {
                     objective: objective.into(),
                     irregular_algorithm: "local-tools".into(),
                     template_repack: None,
+                    append_boards: None,
+                    initial_tail_threshold_percent: None,
                     allow_base_mixing: false,
                     thread_count: None,
                     request_id: None,
@@ -2226,6 +2239,8 @@ mod tests {
                 objective: "least-material".into(),
                 irregular_algorithm: "local-tools".into(),
                 template_repack: None,
+                append_boards: None,
+                initial_tail_threshold_percent: None,
                 allow_base_mixing: false,
                 thread_count: None,
                 request_id: None,
@@ -2273,6 +2288,8 @@ mod tests {
             objective: "combined".into(),
             irregular_algorithm: "local-tools".into(),
             template_repack: None,
+            append_boards: None,
+            initial_tail_threshold_percent: None,
             allow_base_mixing: false,
             thread_count: None,
             request_id: None,
@@ -2321,6 +2338,8 @@ mod tests {
             objective: "least-sheets".into(),
             irregular_algorithm: "local-tools".into(),
             template_repack: None,
+            append_boards: None,
+            initial_tail_threshold_percent: None,
             allow_base_mixing: false,
             thread_count: None,
             request_id: None,
@@ -2363,6 +2382,8 @@ mod tests {
             objective: "least-material".into(),
             irregular_algorithm: "not-a-real-engine".into(),
             template_repack: None,
+            append_boards: None,
+            initial_tail_threshold_percent: None,
             allow_base_mixing: false,
             thread_count: None,
             request_id: None,
@@ -2412,6 +2433,8 @@ mod tests {
             objective: "combined".into(),
             irregular_algorithm: "local-tools".into(),
             template_repack: None,
+            append_boards: None,
+            initial_tail_threshold_percent: None,
             allow_base_mixing: false,
             thread_count: None,
             request_id: Some(request_id.clone()),

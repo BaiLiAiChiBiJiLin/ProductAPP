@@ -7,6 +7,7 @@ import 'dayjs/locale/zh-cn'
 import { ChevronDown, RefreshCw } from 'lucide-react'
 import { deleteReviewRecord, listReviewRecords, loadReviewRecord, type PaymentStatus, type ReviewListResult, type SchematicReviewRecord, type SchematicReviewSummary } from './reviewRecords'
 import { submitReviewToImposition } from '../imposition/impositionRecords'
+import { autoClassifySubmittedJob } from '../imposition/impositionPoolStore'
 import { useAutoImpositionState } from '../imposition/autoImpositionStore'
 import ModulePage from '../../components/ModulePage'
 import './schematic-review.css'
@@ -119,6 +120,7 @@ export default function SchematicReviewPage({ active, revision, working = false,
       // Invalidate list requests that started before the stage transition.
       setRefresh(value => value + 1)
       onImpositionSubmitted?.()
+      void autoClassifySubmittedJob(job.id)
     } catch (reason) { setError(`进入生产拼版失败：${String(reason)}`) }
     finally { operationLock.current = false; setUpdatingId(null) }
   }
