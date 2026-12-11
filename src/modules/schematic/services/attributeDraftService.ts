@@ -1,9 +1,9 @@
 import type { Asset, NoteImage } from '../../../model'
 import { DEFAULT_NOTE_COLOR, DEFAULT_NOTE_FONT_SIZE, getNoteImages, noteImagesPatch, sameNoteImages } from './assetNotesService.ts'
 import type { ProductConfig } from './productConfigService'
-import { availableOptionValues, isCatalogSizeOption, type ProductAttributePatch } from './productOptionRules.ts'
+import { availableOptionValues, hasDifferentPrintDesign, isCatalogSizeOption, type ProductAttributePatch } from './productOptionRules.ts'
 
-export type AttributeDraft = { productId: string; attributes: Record<string, string>; images: Record<string, string>; note: string; noteFontSize: number; noteColor: string; noteImage: string; noteImages?: NoteImage[]; finishMatchDisabled?: boolean }
+export type AttributeDraft = { productId: string; attributes: Record<string, string>; images: Record<string, string>; note: string; noteFontSize: number; noteColor: string; noteImage: string; noteImages?: NoteImage[]; finishMatchDisabled?: boolean; backMirrorX?: boolean }
 export const emptyAttributeDraft = (): AttributeDraft => ({ productId: '', attributes: {}, images: {}, note: '', noteFontSize: DEFAULT_NOTE_FONT_SIZE, noteColor: DEFAULT_NOTE_COLOR, noteImage: '', finishMatchDisabled: false })
 
 /** Hydrate only the current selection; blank or conflicting values start empty. */
@@ -25,6 +25,7 @@ export function readSelectionDraft(selected: Asset[]): AttributeDraft {
   const imageKeys = new Set(selected.flatMap(asset => Object.keys(asset.attributeImages ?? {})))
   for (const key of imageKeys) if (selected.every(asset => (asset.attributeImages?.[key] ?? '') === (first.attributeImages?.[key] ?? ''))) images[key] = first.attributeImages?.[key] ?? ''
   return { ...draft, productId: first.productId, attributes, images,
+    ...(selected.every(asset => asset.backMirrorX === false) ? { backMirrorX: false } : {}),
     finishMatchDisabled: selected.every(asset => Boolean(asset.finishMatchDisabled)) }
 }
 
@@ -61,5 +62,8 @@ export function catalogConfirmationPatch(draft: AttributeDraft, product: Product
     }
   }
   if (draft.attributes.QT) attributes.QT = draft.attributes.QT
-  return { productId: product.id, productName: product.title, attributes, attributeImages, clearAttributes: true, note: draft.note, noteFontSize: draft.noteFontSize, noteColor: draft.noteColor, ...noteImagesPatch(getNoteImages(draft)), suppressFinishMatch: Boolean(draft.finishMatchDisabled) }
+  const backMirror = product.id.startsWith('public:')
+    ? { backMirrorX: hasDifferentPrintDesign(selections, product.options) ? draft.backMirrorX ?? true : null }
+    : {}
+  return { productId: product.id, productName: product.title, attributes, attributeImages, clearAttributes: true, note: draft.note, noteFontSize: draft.noteFontSize, noteColor: draft.noteColor, ...noteImagesPatch(getNoteImages(draft)), suppressFinishMatch: Boolean(draft.finishMatchDisabled), ...backMirror }
 }

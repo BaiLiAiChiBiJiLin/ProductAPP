@@ -5,7 +5,7 @@ import { catalogConfirmationPatch } from '../services/attributeDraftService.ts'
 import type { CustomProduct } from '../services/customProductService'
 import { customProductPatch, customAttributes, customImages, emptyCustomProduct } from '../services/customProductService.ts'
 import type { ProductConfig, ProductOptionValue } from '../services/productConfigService'
-import { applyProductAttributePatch, availableOptionValues } from '../services/productOptionRules.ts'
+import { applyProductAttributePatch, availableOptionValues, hasDifferentPrintDesign } from '../services/productOptionRules.ts'
 
 export type GroupEditor = { mode: 'existing' | 'custom'; draft: AttributeDraft; custom: CustomProduct }
 export type GroupTrigger = { kind: 'standees' | 'shaker' | 'photo-holder' | 'product' | 'free'; label: string; count?: number; quantityName?: string }
@@ -96,7 +96,7 @@ export function inheritGroupIdentity(editor: GroupEditor, leader: GroupEditor, p
   if (!sameProduct && editor.draft.attributes.QT) attributes.QT = editor.draft.attributes.QT
   return {
     mode: leader.mode,
-    draft: { ...editor.draft, productId: leader.draft.productId, attributes, images },
+    draft: { ...editor.draft, productId: leader.draft.productId, attributes, images, backMirrorX: sameProduct ? editor.draft.backMirrorX : undefined },
     custom: { ...(sameProduct ? editor.custom : leader.custom), qt: editor.custom.qt, id: leader.custom.id, name: leader.custom.name },
   }
 }
@@ -104,7 +104,7 @@ export function inheritGroupIdentity(editor: GroupEditor, leader: GroupEditor, p
 export function readGroupAssetEditor(asset: Asset): GroupEditor {
   return {
     mode: asset.productId.startsWith('custom:') ? 'custom' : 'existing',
-    draft: { productId: asset.productId, attributes: { ...asset.attributes }, images: { ...asset.attributeImages }, note: asset.note ?? '', noteFontSize: asset.noteFontSize ?? DEFAULT_NOTE_FONT_SIZE, noteColor: asset.noteColor ?? DEFAULT_NOTE_COLOR, ...noteImagesPatch(getNoteImages(asset)), finishMatchDisabled: Boolean(asset.finishMatchDisabled) },
+    draft: { productId: asset.productId, attributes: { ...asset.attributes }, images: { ...asset.attributeImages }, note: asset.note ?? '', noteFontSize: asset.noteFontSize ?? DEFAULT_NOTE_FONT_SIZE, noteColor: asset.noteColor ?? DEFAULT_NOTE_COLOR, ...noteImagesPatch(getNoteImages(asset)), finishMatchDisabled: Boolean(asset.finishMatchDisabled), ...(asset.backMirrorX !== undefined ? { backMirrorX: asset.backMirrorX } : {}) },
     custom: { id: Number(asset.productId.slice(7)) || null, name: asset.productName ?? '', size: asset.attributes?.Size ?? '', printOption: asset.attributes?.['Print Option'] ?? '', finish: asset.attributes?.Finish ?? '', accessoryColor: asset.attributes?.['Accessories Color'] ?? '', accessoryColorImage: asset.attributeImages?.['Accessories Color'] ?? '', qt: asset.attributes?.QT?.trim() ? Number(asset.attributes.QT) : null, attributes: { ...asset.attributes }, attributeImages: { ...asset.attributeImages }, finishMatchDisabled: Boolean(asset.finishMatchDisabled) },
   }
 }
@@ -152,7 +152,7 @@ function replaceGroupProduct(previous: GroupEditor, target: GroupEditor): GroupE
     mode: target.mode,
     draft: { ...previous.draft,
       productId: target.mode === 'custom' ? target.custom.id == null ? '' : `custom:${target.custom.id}` : target.draft.productId,
-      attributes: { QT: qt }, images: {}, finishMatchDisabled: false },
+      attributes: { QT: qt }, images: {}, finishMatchDisabled: false, backMirrorX: undefined },
     custom: { ...emptyCustomProduct(), id: target.custom.id, name: target.custom.name,
       qt: qt.trim() ? Number(qt) : null, attributeImages: {}, finishMatchDisabled: false },
   }
@@ -191,7 +191,7 @@ export function newGroupColor(assets: Asset[]): string {
 }
 
 /** Confirm each member's draft with shared identity/count rules and group-wide epoxy. */
-export function confirmGroupEditor(asset: Asset, editor: GroupEditor, leader: GroupEditor, products: ProductConfig[], independent = false): Asset {
+export function confirmGroupEditor(asset: Asset, editor: GroupEditor, leader: GroupEditor, products: ProductConfig[], independent = false, customCatalog?: ProductConfig): Asset {
   const fixed = copyEpoxy(independent ? editor : inheritGroupIdentity(editor, leader, products), leader)
   const product = products.find(item => item.id === fixed.draft.productId)
   // A free group is also useful for images whose attributes have not been
@@ -201,6 +201,11 @@ export function confirmGroupEditor(asset: Asset, editor: GroupEditor, leader: Gr
   if (fixed.mode === 'custom' && !fixed.custom.name.trim()) return independent ? asset : (() => { throw new Error('请填写自定义产品名称。') })()
   const patch = fixed.mode === 'existing' ? catalogConfirmationPatch(fixed.draft, product!)
     : { ...customProductPatch(fixed.custom), note: fixed.draft.note, noteFontSize: fixed.draft.noteFontSize, noteColor: fixed.draft.noteColor, ...noteImagesPatch(getNoteImages(fixed.draft)) }
+  if (fixed.mode === 'custom') {
+    patch.backMirrorX = customCatalog
+      ? hasDifferentPrintDesign(patch.attributes ?? {}, customCatalog.options) ? fixed.draft.backMirrorX ?? true : null
+      : fixed.draft.backMirrorX
+  }
   if (fixed.mode === 'existing') for (const key of sharedOptionNames(leader, products)) {
     // Retain the fixed count even while this member's technique is temporarily empty.
     if (fixed.draft.attributes[key]) {
@@ -212,11 +217,11 @@ export function confirmGroupEditor(asset: Asset, editor: GroupEditor, leader: Gr
 }
 
 /** Confirm and end use the same complete snapshot; only leaving the guide differs. */
-export function applyProductGroup(assets: Asset[], session: ProductGroupSession, products: ProductConfig[]): Asset[] {
+export function applyProductGroup(assets: Asset[], session: ProductGroupSession, products: ProductConfig[], customCatalog?: ProductConfig): Asset[] {
   const next = assets.map(asset => {
     const editor = session.editors[asset.id]
     if (!editor || !session.memberIds.includes(asset.id)) return asset
-    return confirmGroupEditor(asset, editor, session.editors[session.leaderId], products, session.trigger.kind === 'free')
+    return confirmGroupEditor(asset, editor, session.editors[session.leaderId], products, session.trigger.kind === 'free', customCatalog)
   })
   return applyGroupMembership(next, session)
 }

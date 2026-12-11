@@ -3,8 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { Asset } from '../src/model'
 import ProductAttributesPanel from '../src/modules/schematic/components/ProductAttributesPanel'
+import UploadPanel from '../src/modules/schematic/components/UploadPanel'
+import { ProductGroupingContext, useProductGrouping } from '../src/modules/schematic/grouping/useProductGrouping'
+import { paginateAssets } from '../src/modules/schematic/services/paginationService'
 import { normalizePublicProductOptions } from '../src/modules/schematic/services/publicProductOptionService'
 import { applyProductAttributePatch, type ProductAttributePatch } from '../src/modules/schematic/services/productOptionRules'
+import { defaultBatchMetadata } from '../src/modules/schematic/types'
 
 vi.mock('../src/modules/schematic/hooks/useProductConfigs', () => ({
   default: () => ({ products: [], loading: false, error: '', refreshing: false, refresh: vi.fn() }),
@@ -19,6 +23,7 @@ vi.mock('../src/modules/schematic/services/customProductService', async original
   saveCustomProduct: async (product: { id: number | null }) => ({ ...product, id: 1 }),
 }))
 vi.mock('../src/modules/schematic/components/AssetNotesEditor', () => ({ default: () => null }))
+vi.mock('../src/modules/schematic/components/CorelDrawTool', () => ({ default: () => null }))
 
 // The public endpoint nests colors under each style instead of providing a
 // separate linked option. Exercise the actual adapter and editor together.
@@ -52,10 +57,15 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-function mount(source = asset, arrangement = false) {
+function mount(source = asset, upload = false) {
   const confirm = vi.fn(async (_patch: ProductAttributePatch) => {})
-  const rendered = render(<ConfigProvider theme={{ token: { motion: false } }}><ProductAttributesPanel
-    arrangement={arrangement} allowGrouping={false} assets={[source]} selectedAssetIds={new Set([source.id])} onConfirmAttributes={confirm}/></ConfigProvider>)
+  const panelProps = { assets: [source], selectedAssetIds: new Set([source.id]), onConfirmAttributes: confirm }
+  const rendered = render(<ConfigProvider theme={{ token: { motion: false } }}>
+    {upload ? <UploadPanel {...panelProps} batchOpen activeTab="attributes" busy={false} dropActive={false}
+      progress={{ parse: { phase: 'parse', completed: 0, total: 0 }, generate: { phase: 'generate', completed: 0, total: 0 } }}
+      metadata={defaultBatchMetadata} onMetadataChange={() => {}} onUpload={() => {}} onTabChange={() => {}}/>
+      : <ProductAttributesPanel {...panelProps} allowGrouping={false}/>}
+  </ConfigProvider>)
   return { ...rendered, confirm }
 }
 
@@ -81,7 +91,7 @@ async function confirmSelection(confirm: ReturnType<typeof mount>['confirm'], co
   return confirm.mock.calls[count - 1][0]
 }
 
-test('arrangement drops the existing catalog tab and saves the public print option with its back orientation', async () => {
+test('upload attributes omit the existing catalog and save the public print option with its back orientation', async () => {
   const source = { ...asset, productId: 'old-catalog', attributes: { 'Print Option': 'Double Sided Different Design', QT: '3' } }
   const { confirm, unmount } = mount(source, true)
   expect(screen.queryByRole('tab', { name: '已有产品' })).toBeNull()
@@ -104,7 +114,7 @@ test('arrangement drops the existing catalog tab and saves the public print opti
   expect((await confirmSelection(reopened.confirm, 1)).backMirrorX).toBeNull()
 })
 
-test('arrangement custom products offer and persist the same back mirror switch', async () => {
+test('upload attributes offer the same back mirror switch for custom products', async () => {
   const { confirm } = mount({ ...asset, productId: 'custom:1', productName: '测试自定义产品', attributes: { 'Print Option': 'Y1' } }, true)
   await screen.findByRole('combobox', { name: '印刷选项' })
   expect(screen.queryByRole('switch', { name: '背面水平翻转' })).toBeNull()
@@ -113,6 +123,32 @@ test('arrangement custom products offer and persist the same back mirror switch'
   expect(backMirror.getAttribute('aria-checked')).toBe('true')
   fireEvent.click(backMirror)
   expect(await confirmSelection(confirm, 1)).toMatchObject({ productId: 'custom:1', attributes: { 'Print Option': 'Y2' }, backMirrorX: false })
+})
+
+test('switching group members keeps each back orientation through confirmation and layout', async () => {
+  const first = { ...asset, productId: 'public:P31', productName: '透明亚克力钥匙扣', attributes: { 'Print Option': 'Y2' } }
+  const second = { ...first, id: 'two', name: 'two.svg' }
+  const assets = [first, second]
+  const saved = vi.fn(async (_assets: Asset[]) => {})
+  function GroupEditor() {
+    const grouping = useProductGrouping({ assets, products: publicProducts, save: saved, activate: () => {}, revealAll: () => {} })
+    return <ProductGroupingContext.Provider value={grouping}><ProductAttributesPanel assets={assets} selectedAssetIds={new Set(['one', 'two'])} onConfirmAttributes={async () => {}}/></ProductGroupingContext.Provider>
+  }
+  render(<ConfigProvider theme={{ token: { motion: false } }}><GroupEditor/></ConfigProvider>)
+  fireEvent.click(screen.getByRole('button', { name: '图片组合' }))
+  const mirror = () => screen.getByRole('switch', { name: '背面水平翻转' })
+  expect(mirror().getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(mirror())
+  fireEvent.click(screen.getByRole('button', { name: '编辑组内图片 two.svg' }))
+  expect(mirror().getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(screen.getByRole('button', { name: '编辑组内图片 one.svg' }))
+  expect(mirror().getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(screen.getByRole('button', { name: /^确\s*认$/ }))
+  await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+  const confirmed = saved.mock.calls[0][0]
+  expect(confirmed.map(item => item.backMirrorX)).toEqual([false, true])
+  const backs = paginateAssets(confirmed).flatMap(page => page.items.filter(item => item.derivedFrom))
+  expect(Object.fromEntries(backs.map(item => [item.assetId, item.mirrorX]))).toEqual({ one: false, two: true })
 })
 
 test('public product categories default to all and filter specific products including uncategorized artwork', async () => {

@@ -9,9 +9,9 @@ vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: mocks.invo
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }))
 vi.mock('../src/modules/schematic/services/uploadService', () => ({ importAssets: mocks.importAssets }))
-vi.mock('../src/modules/schematic/services/productConfigService', async importOriginal => ({
+vi.mock('../src/modules/schematic/services/publicProductOptionService', async importOriginal => ({
   ...await importOriginal<object>(),
-  loadProductConfigs: async () => [{ id: 'test-product', title: '测试产品', options: [] }],
+  loadPublicProductConfigs: async () => [{ id: 'public:test-product', title: '测试产品', options: [] }],
 }))
 vi.mock('../src/modules/schematic/services/finishService', () => ({ loadFinishNames: async () => ({}) }))
 vi.mock('../src/modules/schematic/history/BatchHistoryPanel', () => ({ default: () => null }))
@@ -29,7 +29,7 @@ import { defaultLayoutBounds } from '../src/model'
 type SaveArgs = { id: string; assets: Asset[]; metadata: unknown }
 type PendingSave = { args: SaveArgs; resolve: (value: unknown) => void }
 const assets: Asset[] = ['A', 'B', 'C'].map(id => ({
-  id, name: `图片${id}`, productId: 'test-product', productName: '测试产品',
+  id, name: `图片${id}`, productId: 'public:test-product', productName: '测试产品',
   attributes: {}, attributesConfirmed: true, width: 200, height: 100, svg: '',
   storagePath: `printflow:${id}`, thumbnailUrl: '', previewUrl: '',
 }))

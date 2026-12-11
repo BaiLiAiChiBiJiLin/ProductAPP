@@ -1,4 +1,5 @@
 .product-config-form { align-items: start; }
+.back-mirror-field .ant-switch { align-self: flex-start; margin-top: 5px; }
 .product-option-preview {
   display: flex;
   align-items: center;

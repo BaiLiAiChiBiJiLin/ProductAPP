@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { Alert, Button, InputNumber, Select, Switch, Tabs, Tooltip, message } from 'antd'
 import AssetNotesEditor from './AssetNotesEditor'
 import { getNoteImages, noteImagesPatch } from '../services/assetNotesService'
 import type { Asset } from '../../../model'
-import type { ProductConfig } from '../services/productConfigService'
+import type { ProductConfig, ProductOption } from '../services/productConfigService'
 import Loading from '../../../components/Loading'
 import useProductConfigs from '../hooks/useProductConfigs'
 import usePublicProductConfigs from '../hooks/usePublicProductConfigs'
@@ -21,8 +21,7 @@ import { restoreProductGroup } from '../grouping/productGroupRestore'
 import { orderAssetsByProductGroup } from '../services/productGroupOrdering'
 import { useAttributePanelOverflow } from '../hooks/useAttributePanelOverflow'
 
-type Props = { assets: Asset[]; batchId?: string; selectedAssetIds: Set<string>; onConfirmAttributes: (patch: ProductAttributePatch) => Promise<void>; disabled?: boolean; selectionHint?: string; allowGrouping?: boolean; showSelectionSummary?: boolean; arrangement?: boolean }
-type ProductSource = 'local' | 'public'
+type Props = { assets: Asset[]; batchId?: string; selectedAssetIds: Set<string>; onConfirmAttributes: (patch: ProductAttributePatch) => Promise<void>; disabled?: boolean; selectionHint?: string; allowGrouping?: boolean; showSelectionSummary?: boolean }
 
 function defaultCatalogSelection(product: NonNullable<ProductConfig>) {
   const attributes: Record<string, string> = {}
@@ -41,8 +40,8 @@ function defaultCatalogSelection(product: NonNullable<ProductConfig>) {
   return { attributes, images }
 }
 
-export default function ProductAttributesPanel({ assets, batchId, selectedAssetIds, onConfirmAttributes, disabled = false, selectionHint, allowGrouping = true, showSelectionSummary = true, arrangement = false }: Props) {
-  const { products: localProducts, loading, error: configError, refreshing, refresh } = useProductConfigs(!arrangement)
+export default function ProductAttributesPanel({ assets, batchId, selectedAssetIds, onConfirmAttributes, disabled = false, selectionHint, allowGrouping = true, showSelectionSummary = true }: Props) {
+  const { products: localProducts } = useProductConfigs(allowGrouping)
   const { products: publicProducts, loading: publicLoading, error: publicConfigError, refreshing: publicRefreshing, refresh: refreshPublic } = usePublicProductConfigs()
   const products = useMemo(() => [...localProducts, ...publicProducts], [localProducts, publicProducts])
   const grouping = useProductGroup()
@@ -61,11 +60,9 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
   const lockedOptions = lockGroup ? sharedOptionNames(lockGroup.editors[lockGroup.leaderId], products) : new Set<string>()
   const [notice, noticeContext] = message.useMessage()
   const [localMode, setMode] = useState<'existing' | 'custom'>('existing')
-  const [productSource, setProductSource] = useState<ProductSource>(arrangement ? 'public' : 'local')
   const [publicCategoryId, setPublicCategoryId] = useState<string | undefined>(undefined)
   const [localDraft, setDraft] = useState(emptyAttributeDraft)
   const [localCustom, setCustom] = useState(emptyCustomProduct)
-  const [backMirrorX, setBackMirrorX] = useState(true)
   const editor = session?.editors[session.activeId] ?? { mode: localMode, draft: localDraft, custom: localCustom }
   const { mode, draft, custom } = editor
   const [confirming, setConfirming] = useState(false)
@@ -80,19 +77,17 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
     setPreviousSelection(selectionKey)
     setPublicCategoryId(undefined)
     setError('')
-    setBackMirrorX(selected[0]?.backMirrorX ?? true)
-    const cached = !arrangement && selected.length === 1 ? grouping?.readDraft(selected[0].id) : undefined
+    const cached = allowGrouping && selected.length === 1 ? grouping?.readDraft(selected[0].id) : undefined
     const next = cached?.draft ?? readSelectionDraft(selected)
-    if (cached) { setMode(cached.mode); setProductSource(cached.draft.productId.startsWith('public:') ? 'public' : 'local'); setDraft(cached.draft); setCustom(cached.custom) }
-    else if (!session) {
-      const isCustom = next.productId.startsWith('custom:')
+    if (!session) {
+      const isCustom = cached ? cached.mode === 'custom' : next.productId.startsWith('custom:')
       const isPublic = next.productId.startsWith('public:')
-      setDraft(arrangement && !isCustom && !isPublic
-        ? { ...next, productId: '', attributes: { QT: next.attributes.QT ?? '' }, images: {}, finishMatchDisabled: false }
+      setDraft(!isCustom && !isPublic
+        ? { ...next, productId: '', attributes: { QT: next.attributes.QT ?? '' }, images: {}, finishMatchDisabled: false, backMirrorX: undefined }
         : next)
       setMode(isCustom ? 'custom' : 'existing')
-      setProductSource(isPublic || arrangement ? 'public' : 'local')
-      if (isCustom) setCustom({ id: Number(next.productId.slice(7)), name: selected[0]?.productName ?? '', size: next.attributes.Size ?? '', printOption: next.attributes['Print Option'] ?? '', finish: next.attributes.Finish ?? '', accessoryColor: next.attributes['Accessories Color'] ?? '', accessoryColorImage: next.images['Accessories Color'] ?? '', qt: next.attributes.QT?.trim() ? Number(next.attributes.QT) : null, attributes: { ...next.attributes }, attributeImages: { ...next.images }, finishMatchDisabled: Boolean(next.finishMatchDisabled) })
+      if (cached) setCustom(cached.custom)
+      else if (isCustom) setCustom({ id: Number(next.productId.slice(7)), name: selected[0]?.productName ?? '', size: next.attributes.Size ?? '', printOption: next.attributes['Print Option'] ?? '', finish: next.attributes.Finish ?? '', accessoryColor: next.attributes['Accessories Color'] ?? '', accessoryColorImage: next.images['Accessories Color'] ?? '', qt: next.attributes.QT?.trim() ? Number(next.attributes.QT) : null, attributes: { ...next.attributes }, attributeImages: { ...next.images }, finishMatchDisabled: Boolean(next.finishMatchDisabled) })
       else setCustom(emptyCustomProduct())
     }
   }
@@ -101,25 +96,23 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
   }, [session?.id])
   const changeEditor = (next: GroupEditor, mayStart = false) => {
     setMode(next.mode); setDraft(next.draft); setCustom(next.custom)
-    if (next.mode === 'existing' && next.draft.productId.startsWith('public:')) setProductSource('public')
-    else if (next.mode === 'existing' && next.draft.productId) setProductSource('local')
     if (session) grouping!.updateEditor(next, session.activeId)
     else {
-      if (!arrangement && selected.length === 1) grouping?.rememberDraft(selected[0].id, next)
+      if (allowGrouping && selected.length === 1) grouping?.rememberDraft(selected[0].id, next)
       if (allowGrouping && mayStart) grouping?.start(next, selected.map(asset => asset.id))
     }
   }
   const changeCustom = (value: SetStateAction<typeof custom>) => {
     const next = typeof value === 'function' ? value(custom) : value
-    if (next.name !== custom.name) setBackMirrorX(true)
     // Check the complete custom editor on every change. A saved preset can
     // already be named 摇摇乐/照片夹, so comparing only the name change would
     // miss the first trigger after switching to the custom tab.
     const shouldStartGuide = Boolean(groupingTrigger({ ...editor, mode: 'custom', custom: next }, products))
-    changeEditor({ ...editor, mode: 'custom', custom: next }, shouldStartGuide)
+    const sameProduct = next.name === custom.name
+    changeEditor({ ...editor, mode: 'custom', custom: next, draft: sameProduct ? draft : { ...draft, backMirrorX: undefined } }, shouldStartGuide)
   }
-  const product = products.find(item => item.id === draft.productId)
-  const productTab = mode === 'custom' ? 'custom' : draft.productId ? draft.productId.startsWith('public:') ? 'public' : 'local' : productSource
+  const product = publicProducts.find(item => item.id === draft.productId)
+  const productTab = mode === 'custom' ? 'custom' : 'public'
   const publicCategories = useMemo(() => [...new Map(publicProducts.map(item => {
     const category = item.category ?? PUBLIC_UNCATEGORIZED_CATEGORY
     return [category.id, category] as const
@@ -129,23 +122,20 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
     : ''
   const requestedCategoryId = publicCategoryId === undefined ? inferredCategoryId : publicCategoryId
   const activeCategoryId = publicCategories.some(category => category.id === requestedCategoryId) ? requestedCategoryId : ''
-  const tabProducts = productTab === 'public'
-    ? publicProducts.filter(item => !activeCategoryId || (item.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id === activeCategoryId)
-    : localProducts
+  const tabProducts = publicProducts.filter(item => !activeCategoryId || (item.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id === activeCategoryId)
   const selectPublicCategory = (id: string) => {
     setPublicCategoryId(id)
-    if (id && draft.productId && (!product || (product.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id !== id)) {
-      changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: '', attributes: {}, images: {}, finishMatchDisabled: false } }, false)
+    if (id && product && (product.category ?? PUBLIC_UNCATEGORIZED_CATEGORY).id !== id) {
+      changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: '', attributes: { QT: draft.attributes.QT ?? '' }, images: {}, finishMatchDisabled: false, backMirrorX: undefined } })
     }
   }
   const selectProduct = (id: string) => {
-    if (id !== draft.productId) setBackMirrorX(true)
-    setProductSource(id.startsWith('public:') ? 'public' : 'local')
-    if (id.startsWith('public:')) setPublicCategoryId(undefined)
-    const selectedProduct = products.find(item => item.id === id)
-    const defaults = selectedProduct ? defaultCatalogSelection(selectedProduct) : { attributes: {}, images: {} }
-    const attributes = arrangement && draft.attributes.QT ? { ...defaults.attributes, QT: draft.attributes.QT } : defaults.attributes
-    changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: id, attributes, images: defaults.images, finishMatchDisabled: false } }, true)
+    const selectedProduct = publicProducts.find(item => item.id === id)
+    if (!selectedProduct || id === draft.productId) return
+    setPublicCategoryId(undefined)
+    const defaults = defaultCatalogSelection(selectedProduct)
+    const attributes = draft.attributes.QT ? { ...defaults.attributes, QT: draft.attributes.QT } : defaults.attributes
+    changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: id, attributes, images: defaults.images, finishMatchDisabled: false, backMirrorX: undefined } }, true)
   }
   const groupGuideTrigger = !session && !savedGroup && selected.length > 0 ? groupingTrigger(editor, products) : null
   const indexes = orderAssetsByProductGroup(assets).flatMap((asset, i) => selectedAssetIds.has(asset.id) ? [i + 1] : [])
@@ -172,19 +162,19 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
       let patch: ProductAttributePatch
       if (mode === 'custom') { const saved = await saveCustomProduct(custom); setCustom(saved); patch = { ...customProductPatch(saved), note: draft.note, noteFontSize: draft.noteFontSize, noteColor: draft.noteColor, ...noteImagesPatch(getNoteImages(draft)) } }
       else patch = catalogConfirmationPatch(draft, product!)
-      if (arrangement) {
-        const catalog = mode === 'custom' ? await loadCustomProductConfig() : product!
-        patch.backMirrorX = hasDifferentPrintDesign(patch.attributes ?? {}, catalog.options) ? backMirrorX : null
+      if (mode === 'custom') {
+        const catalog = await loadCustomProductConfig()
+        patch.backMirrorX = hasDifferentPrintDesign(patch.attributes ?? {}, catalog.options) ? draft.backMirrorX ?? true : null
       }
       await onConfirmAttributes(patch)
       grouping?.clearDrafts(selected.map(asset => asset.id))
     } catch (reason) { setError(`确认保存失败：${String(reason)}`) }
     finally { confirmingRef.current = false; setConfirming(false) }
   }
-  const renderBackMirror = (attributes: Record<string, string>, catalog: ProductConfig) =>
-    hasDifferentPrintDesign(attributes, catalog.options) && <label className="product-config-field">
+  const renderBackMirror = (attributes: Record<string, string>, option: ProductOption) =>
+    hasDifferentPrintDesign(attributes, [option]) && <label className="product-config-field back-mirror-field">
       <span>背面水平翻转</span>
-      <Switch aria-label="背面水平翻转" checked={backMirrorX} disabled={!selected.length} onChange={setBackMirrorX}/>
+      <Switch aria-label="背面水平翻转" checked={draft.backMirrorX ?? true} disabled={!selected.length} onChange={backMirrorX => changeEditor({ ...editor, draft: { ...draft, backMirrorX } })}/>
     </label>
   return <div className="image-attributes-panel" role="tabpanel">
     {noticeContext}
@@ -194,34 +184,37 @@ export default function ProductAttributesPanel({ assets, batchId, selectedAssetI
     {session?.editingSavedGroup && session.trigger.kind !== 'free' && <p className="upload-panel-hint">更换产品会应用到整组并清空旧产品选项，QT 和备注保留。</p>}
     <fieldset className="attribute-edit-fields" disabled={disabled || confirming || grouping?.saving} inert={disabled || confirming || grouping?.saving}>
       <Tabs activeKey={productTab} className="product-attribute-mode-tabs" onChange={key => {
-        setBackMirrorX(true)
         if (key === 'custom') {
-          const nextEditor = { ...editor, mode: 'custom' as const }
+          const nextEditor = { ...editor, mode: 'custom' as const, draft: { ...draft, backMirrorX: undefined } }
           changeEditor(nextEditor, Boolean(groupingTrigger(nextEditor, products)))
           return
         }
-        if (key === 'public' && productTab !== 'public') setPublicCategoryId(undefined)
-        setProductSource(key as ProductSource)
-        const nextEditor = { ...editor, mode: 'existing' as const, draft: productTab === key ? draft : { ...draft, productId: '', attributes: {}, images: {}, finishMatchDisabled: false } }
-        changeEditor(nextEditor, false)
-      }} items={[...(arrangement ? [] : [{ key: 'local', label: '已有产品', disabled: productLocked }]), { key: 'public', label: '公共产品', disabled: productLocked }, { key: 'custom', label: '自定义', disabled: productLocked }]}/>
-      <div hidden={productTab !== 'local' && productTab !== 'public'}>
-        {(productTab === 'public' ? publicLoading : loading) && <Loading size="small" text="正在加载产品选项…"/>}
-        {productTab === 'local' && (configError || (!loading && !localProducts.length)) && <Alert type="warning" showIcon
-          message={localProducts.length ? '产品配置更新失败，当前使用本地缓存' : '产品配置不可用'}
-          description={<><div>{configError || '本地没有可用的产品配置，请刷新从接口重新获取。'}</div><Button style={{ marginTop: 8 }} disabled={refreshing || loading} icon={refreshing ? <Loading size="small" inline/> : undefined} onClick={() => void refresh()}>{refreshing ? '正在刷新…' : '刷新产品配置'}</Button></>}/>} 
+        setPublicCategoryId(undefined)
+        changeEditor({ ...editor, mode: 'existing', draft: { ...draft, productId: '', attributes: { QT: draft.attributes.QT ?? '' }, images: {}, finishMatchDisabled: false, backMirrorX: undefined } })
+      }} items={[{ key: 'public', label: '公共产品', disabled: productLocked }, { key: 'custom', label: '自定义', disabled: productLocked }]}/>
+      <div hidden={productTab !== 'public'}>
+        {publicLoading && <Loading size="small" text="正在加载产品选项…"/>}
         {productTab === 'public' && (publicConfigError || (!publicLoading && !publicProducts.length)) && <Alert type="warning" showIcon
           message={publicProducts.length ? '公共产品更新失败，当前使用本地缓存' : '公共产品配置不可用'}
           description={<><div>{publicConfigError || '公共产品缓存尚未准备好，请稍后重试。'}</div><Button style={{ marginTop: 8 }} disabled={publicRefreshing || publicLoading} icon={publicRefreshing ? <Loading size="small" inline/> : undefined} onClick={() => void refreshPublic()}>{publicRefreshing ? '正在刷新…' : '刷新公共产品'}</Button></>}/>}
         <div className="product-config-form">
-          {productTab === 'public' && <label className="product-config-field"><span>产品大类</span><Select aria-label="产品大类" showSearch optionFilterProp="label" disabled={!selected.length || publicLoading || productLocked} value={activeCategoryId} options={[{ value: '', label: '全部产品' }, ...publicCategories.map(category => ({ value: category.id, label: category.title }))]} onChange={selectPublicCategory}/></label>}
-          <label className="product-config-field"><span>{productTab === 'public' ? '具体产品' : '产品'}</span><Select aria-label={productTab === 'public' ? '具体产品' : '产品'} showSearch optionFilterProp="label" disabled={!selected.length || (productTab === 'public' ? publicLoading : loading) || productLocked} placeholder="请选择产品" value={tabProducts.some(item => item.id === product?.id) ? product?.id : undefined} options={tabProducts.map(item => ({ value: item.id, label: item.title }))} onChange={selectProduct}/></label>
-          {product?.options.filter(option => !isCatalogSizeOption(option)).map(option => { const values = availableOptionValues(option, draft.attributes); const value = draft.attributes[option.name] ?? (option.name.trim().toLowerCase() === 'finish' ? draft.attributes['工艺'] : undefined); const image = draft.images[option.name] ?? (option.name.trim().toLowerCase() === 'finish' ? draft.images['工艺'] : undefined); return values.length ? <ProductOptionField key={`${product.id}:${option.name}`} option={option} values={values} value={value} imageOverride={image} disabled={!selected.length || (quantityLocked && lockedOptions.has(option.name))} onChange={(nextValue, nextImage) => changeOption(option.name, nextValue, nextImage)}/> : null })}
-          {arrangement && productTab === 'public' && product && renderBackMirror(draft.attributes, product)}
+          <label className="product-config-field"><span>产品大类</span><Select aria-label="产品大类" showSearch optionFilterProp="label" disabled={!selected.length || publicLoading || productLocked} value={activeCategoryId} options={[{ value: '', label: '全部产品' }, ...publicCategories.map(category => ({ value: category.id, label: category.title }))]} onChange={selectPublicCategory}/></label>
+          <label className="product-config-field"><span>具体产品</span><Select aria-label="具体产品" showSearch optionFilterProp="label" disabled={!selected.length || publicLoading || productLocked} placeholder="请选择产品" value={tabProducts.some(item => item.id === product?.id) ? product?.id : undefined} options={tabProducts.map(item => ({ value: item.id, label: item.title }))} onChange={selectProduct}/></label>
+          {product?.options.filter(option => !isCatalogSizeOption(option)).map(option => {
+            const values = availableOptionValues(option, draft.attributes)
+            if (!values.length) return null
+            const finish = option.name.trim().toLowerCase() === 'finish'
+            const value = draft.attributes[option.name] ?? (finish ? draft.attributes['工艺'] : undefined)
+            const image = draft.images[option.name] ?? (finish ? draft.images['工艺'] : undefined)
+            return <Fragment key={`${product.id}:${option.name}`}>
+              <ProductOptionField option={option} values={values} value={value} imageOverride={image} disabled={!selected.length || (quantityLocked && lockedOptions.has(option.name))} onChange={(nextValue, nextImage) => changeOption(option.name, nextValue, nextImage)}/>
+              {renderBackMirror(draft.attributes, option)}
+            </Fragment>
+          })}
           <label className="product-config-field"><span>QT（数量）</span><InputNumber aria-label="QT（数量）" disabled={!selected.length} min={0} max={2147483647} precision={0} value={draft.attributes.QT ? Number(draft.attributes.QT) : undefined} onChange={value => changeOption('QT', value == null ? '' : String(value))}/></label>
         </div>
       </div>
-      <div hidden={mode !== 'custom'}><CustomProductForm draft={custom} onDraftChange={changeCustom} productLocked={productLocked} renderBackMirror={arrangement ? renderBackMirror : undefined}/></div>
+      <div hidden={mode !== 'custom'}><CustomProductForm draft={custom} onDraftChange={changeCustom} productLocked={productLocked} renderBackMirror={renderBackMirror}/></div>
       <AssetNotesEditor assets={selected.map(asset => ({ ...asset, note: draft.note, noteFontSize: draft.noteFontSize, noteColor: draft.noteColor, ...noteImagesPatch(getNoteImages(draft)) }))} onUploadingChange={setUploadingNote} onAssign={patch => changeEditor({ ...editor, draft: { ...draft, ...(patch.note !== undefined ? { note: patch.note } : {}), ...(patch.noteFontSize !== undefined ? { noteFontSize: patch.noteFontSize } : {}), ...(patch.noteColor !== undefined ? { noteColor: patch.noteColor } : {}), ...(patch.noteImages !== undefined || patch.noteImage !== undefined ? noteImagesPatch(getNoteImages(patch)) : {}) } })}/>
     </fieldset>
     {error && <div role="alert" className="product-config-error">{error}</div>}

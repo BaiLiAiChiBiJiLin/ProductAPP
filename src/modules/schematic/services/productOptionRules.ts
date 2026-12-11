@@ -25,13 +25,13 @@ export type CommonSelectionValues = { productId?: string; attributes: Record<str
 
 const normalized = (value: string) => value.trim().toLowerCase()
 
-const isPrintOption = (name: string) => /^(?:print|printoption(?:id)?|印刷|印刷选项)$/i.test(name.replace(/[\s_-]+/g, ''))
+const isPrintOptionName = (name: string) => /^(?:print|printoption(?:id)?|印刷|印刷选项)$/i.test(name.replace(/[\s_-]+/g, ''))
 const isDifferentPrint = (value: string) => /double[\s_-]*sided[\s_-]*different[\s_-]*design|双面不同/i.test(value)
 
 export function hasDifferentPrintDesign(attributes: Record<string, string>, options?: ProductOption[]): boolean {
   if (!options) return Object.values(attributes).some(isDifferentPrint)
   return options.some(option => {
-    if (!isPrintOption(option.name) && !isPrintOption(option.label)) return false
+    if (!isPrintOptionName(option.name) && !isPrintOptionName(option.label)) return false
     const selected = availableOptionValues(option, attributes).find(value => value.name === attributes[option.name])
     return !!selected && (isDifferentPrint(selected.name) || isDifferentPrint(selected.label))
   })
@@ -125,7 +125,7 @@ export function applyAttributeImages(current: Record<string, string> = {}, patch
 export function applyProductAttributePatch(asset: Asset, patch: ProductAttributePatch): Asset {
   const { backMirrorX: previousBackMirror, ...current } = asset
   const attributes = applyAttributeValues(current.attributes, patch)
-  const printKeys = new Set([...Object.keys(current.attributes ?? {}), ...Object.keys(attributes)].filter(isPrintOption))
+  const printKeys = new Set([...Object.keys(current.attributes ?? {}), ...Object.keys(attributes)].filter(isPrintOptionName))
   const printChanged = [...printKeys].some(key => (current.attributes?.[key] ?? '') !== (attributes[key] ?? ''))
   const sameProduct = patch.productId === undefined || patch.productId === current.productId
   const backMirrorX = patch.backMirrorX === undefined && sameProduct && !printChanged ? previousBackMirror : patch.backMirrorX

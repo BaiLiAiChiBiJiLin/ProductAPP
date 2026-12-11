@@ -2,7 +2,7 @@ import { DEFAULT_NOTE_COLOR, DEFAULT_NOTE_FONT_SIZE, getNoteImages, noteImagesPa
 import { createContext, useContext, useRef, useState } from 'react'
 import type { Asset } from '../../../model'
 import type { ProductConfig } from '../services/productConfigService'
-import { emptyCustomProduct, saveCustomProduct } from '../services/customProductService'
+import { emptyCustomProduct, loadCustomProductConfig, saveCustomProduct } from '../services/customProductService'
 import { emptyAttributeDraft } from '../services/attributeDraftService'
 import { removeProductGroupMember } from './productGroupRemoval'
 import { restoreProductGroup } from './productGroupRestore'
@@ -103,7 +103,10 @@ export function useProductGrouping({ assets, products, save, activate, revealAll
         prepared = { ...group, editors: Object.fromEntries(group.memberIds.map(id => [id, { ...group.editors[id], custom: { ...group.editors[id].custom, id: saved.id } }])) }
         commit(prepared)
       }
-      const persisted = applyProductGroup(assets, prepared, products)
+      const customCatalog = group.memberIds.some(id => prepared.editors[id].mode === 'custom' && prepared.editors[id].custom.name.trim())
+        ? await loadCustomProductConfig()
+        : undefined
+      const persisted = applyProductGroup(assets, prepared, products, customCatalog)
       await save(persisted)
       for (const id of prepared.memberIds) { dirty.current.delete(id); delete drafts.current[id]; delete clearedEditors.current[id] }
       commit(finish ? null : { ...prepared, editingSavedGroup: true, editors: Object.fromEntries(prepared.memberIds.map(id => [id, readGroupAssetEditor(persisted.find(asset => asset.id === id)!)])) })

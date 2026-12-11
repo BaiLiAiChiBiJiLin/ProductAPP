@@ -30,6 +30,7 @@ mod imposition_layout_presets;
 mod imposition_tasks;
 mod local_api;
 mod local_sync_state;
+mod order_image_edit;
 mod product_config_cache;
 mod production_imposition;
 mod public_product_options;
@@ -1622,6 +1623,20 @@ async fn export_pdf_sources(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let image_edit_only = order_image_edit::standalone_requested();
+    let mut context = tauri::generate_context!();
+    if image_edit_only {
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            window.url = tauri::WebviewUrl::App("image-edit.html".into());
+            window.title = "订单图片编辑 · PrintFlow".into();
+        }
+    }
     // Keep development logs beside the executable; the managed Windows profile
     // may deny writes to the OS log directory even when app data is readable.
     let log_dir = std::env::current_dir()
@@ -1630,6 +1645,7 @@ pub fn run() {
     let _ = fs::create_dir_all(&log_dir);
     tauri::Builder::default()
         .manage(local_sync_state::SyncWrites::default())
+        .manage(order_image_edit::Workspace::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1644,7 +1660,10 @@ pub fn run() {
                 ])
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
+            if image_edit_only {
+                return Ok(());
+            }
             let diagnostic_root = project_data_dir();
             let diagnostic_version = app.package_info().version.to_string();
             tauri::async_runtime::spawn_blocking(move || {
@@ -1691,6 +1710,11 @@ pub fn run() {
             local_sync_state::append_local_sync_write,
             local_sync_state::commit_local_sync_write,
             local_sync_state::abort_local_sync_write,
+            order_image_edit::import_order_artwork,
+            order_image_edit::load_order_artwork_preview,
+            order_image_edit::remove_order_artworks,
+            order_image_edit::process_order_artwork,
+            order_image_edit::export_order_artwork,
             staged_artwork::write_export_resource_chunk,
             schematic_review::load_schematic_review_resource,
             schematic_review::save_schematic_review,
@@ -1767,6 +1791,11 @@ pub fn run() {
             acrylic_cam_io::read_acrylic_cam_file,
             coreldraw::open_with_coreldraw
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                order_image_edit::close_workspace(app);
+            }
+        });
 }

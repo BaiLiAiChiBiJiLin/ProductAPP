@@ -15,7 +15,7 @@ export function removeProductGroupMember(assets: Asset[], session: ProductGroupS
   } : null
   const cleared = assets.map(asset => asset.id === id ? {
     ...asset, productId: 'a', productName: '', attributes: {}, attributeImages: {},
-    attributesConfirmed: false, productGroupId: '', productGroupColor: '', productGroupLeaderId: '', ...(asset.productGroupPosition !== undefined ? { productGroupPosition: 0 } : {}),
+    backMirrorX: undefined, attributesConfirmed: false, productGroupId: '', productGroupColor: '', productGroupLeaderId: '', ...(asset.productGroupPosition !== undefined ? { productGroupPosition: 0 } : {}),
   } : asset)
   return { assets: next ? applyGroupMembership(cleared, next) : cleared, session: next }
 }

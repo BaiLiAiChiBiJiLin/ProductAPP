@@ -1,0 +1,40 @@
+import type { Background, ImageEditOptions, ImportedArtwork, ProcessMode } from './types'
+
+export const processingModes: { value: ProcessMode; label: string }[] = [
+  { value: 'outline', label: '巡边' },
+  { value: 'roundHole', label: '巡边+孔' },
+  { value: 'standee', label: '巡边+插口' },
+]
+
+export const initialBackground: Background = {
+  mode: 'none', color: '#E3F2FD', endColor: '#F8DDEA', angle: 180,
+  x: 0, y: 0, scale: 1, rotation: 0, opacity: 1,
+}
+
+export function initialOptions(artwork: Pick<ImportedArtwork, 'widthPx' | 'heightPx'>, mode: ProcessMode = 'outline'): ImageEditOptions {
+  const mmPerPixel = 60 / Math.max(artwork.widthPx, artwork.heightPx)
+  return {
+    mode, outlineShape: 'customize',
+    widthMm: Number((artwork.widthPx * mmPerPixel).toFixed(4)),
+    heightMm: Number((artwork.heightPx * mmPerPixel).toFixed(4)),
+    targetWidthMm: null, targetHeightMm: null, imageOffsetXMm: 0, imageOffsetYMm: 0,
+    outlineOffsetMm: 2, alphaThreshold: 127, toolDiameterMm: 2, smoothingMm: 0.02,
+    strokeWidthMm: 0.076, strokeColor: '#FF0000', tinplateCutOffsetMm: 6, tinplateBleedOffsetMm: 1.5,
+    holeDiameterMm: 3.5, holeOuterDiameterMm: null, holeEdgeClearanceMm: 2,
+    standeeWidthMm: 15.6, standeeHeightMm: 5.5, standeeStepHeightMm: 4, position: null,
+    whiteInk: true, whiteInkContract: true, whiteInkContractMm: 0.1, whiteInkOpacity: 0.38,
+  }
+}
+
+export function settingsError(options: ImageEditOptions) {
+  if (options.widthMm <= 0 || options.heightMm <= 0) return '图稿宽高须大于 0'
+  if ((options.targetWidthMm === null) !== (options.targetHeightMm === null)
+    || (options.targetWidthMm !== null && options.targetWidthMm <= 0)
+    || (options.targetHeightMm !== null && options.targetHeightMm <= 0)) return '成品宽高须同时留空或填写正数'
+  if (options.strokeWidthMm <= 0 || options.strokeWidthMm > 10) return '切割线宽须大于 0 且不超过 10 mm'
+  if (options.mode === 'roundHole' && options.holeOuterDiameterMm !== null
+    && options.holeOuterDiameterMm < options.holeDiameterMm) return '孔外径须大于或等于内径'
+  if (options.mode === 'standee' && (options.standeeWidthMm <= 0 || options.standeeHeightMm <= 0
+    || options.standeeStepHeightMm > options.standeeHeightMm)) return '插口宽高须大于 0，台阶高度不能超过总高'
+  return ''
+}

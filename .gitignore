@@ -52,6 +52,7 @@ measurement-output/
 # Python runtime and test bytecode
 __pycache__/
 *.py[cod]
+!src-tauri/vendor/editor-artwork-sdk-0.1.0-windows-x64/desktop-artwork-sdk/runtime/**/*.pyd
 
 # Generated self-contained installer nesting runtime
 src-tauri/resources/imposition-runtime/*

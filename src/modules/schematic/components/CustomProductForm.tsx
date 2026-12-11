@@ -2,11 +2,11 @@ import { Fragment, useEffect, useState, type Dispatch, type ReactNode, type SetS
 import { AutoComplete, Button, InputNumber } from 'antd'
 import Loading from '../../../components/Loading'
 import { customAttributes, customImages, emptyCustomProduct, listCustomProducts, loadCustomProductConfig, addCustomProductName, type CustomProductName, type CustomProduct } from '../services/customProductService'
-import type { ProductConfig } from '../services/productConfigService'
+import type { ProductConfig, ProductOption } from '../services/productConfigService'
 import ProductOptionField from './ProductOptionField'
 import { applyAttributeImages, applyAttributeValues, availableOptionValues, dependentOptionNames } from '../services/productOptionRules'
 
-type Props = { draft: CustomProduct; onDraftChange: Dispatch<SetStateAction<CustomProduct>>; productLocked?: boolean; renderBackMirror?: (attributes: Record<string, string>, catalog: ProductConfig) => ReactNode }
+type Props = { draft: CustomProduct; onDraftChange: Dispatch<SetStateAction<CustomProduct>>; productLocked?: boolean; renderBackMirror?: (attributes: Record<string, string>, option: ProductOption) => ReactNode }
 export default function CustomProductForm({ draft, onDraftChange: setDraft, productLocked = false, renderBackMirror }: Props) {
   const [presets, setPresets] = useState<CustomProductName[]>([])
   const [catalog, setCatalog] = useState<ProductConfig>()
@@ -66,10 +66,13 @@ export default function CustomProductForm({ draft, onDraftChange: setDraft, prod
         {accessoryIndex < 0 && quantityField}
         {catalog?.options.map((option, index) => {
           const values = availableOptionValues(option, attributes)
-          return <Fragment key={option.name}>{index === accessoryIndex && quantityField}{values.length ? <ProductOptionField option={option} values={values} value={attributes[option.name]} imageOverride={images[option.name]} disabled={saving}
-            onChange={(value, image) => changeOption(option.name, value, image)}/> : null}</Fragment>
+          return <Fragment key={option.name}>
+            {index === accessoryIndex && quantityField}
+            {values.length > 0 && <ProductOptionField option={option} values={values} value={attributes[option.name]} imageOverride={images[option.name]} disabled={saving}
+              onChange={(value, image) => changeOption(option.name, value, image)}/>}
+            {renderBackMirror?.(attributes, option)}
+          </Fragment>
         })}
-        {catalog && renderBackMirror?.(attributes, catalog)}
       </div>
     </>}
     {error && <div className="product-config-error" role="alert">{error}<Button type="link" disabled={saving || loading} onClick={() => setReload(value => value + 1)}>重新读取</Button></div>}
