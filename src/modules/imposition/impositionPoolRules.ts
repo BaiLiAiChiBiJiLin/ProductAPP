@@ -1,6 +1,8 @@
 import type { ImpositionPool, PoolImage } from './impositionPoolStore'
+import type { ProductConfig } from '../schematic/services/productConfigService'
+import { isCatalogSizeOption } from '../schematic/services/productOptionRules'
 
-export type PoolRuleFieldType = 'productName' | 'attribute' | 'paymentStatus' | 'customerName'
+export type PoolRuleFieldType = 'productCategory' | 'productId' | 'productName' | 'attribute' | 'paymentStatus' | 'customerName'
 export type PoolRuleOperator = 'eq' | 'neq' | 'contains' | 'not_contains' | 'in' | 'not_in'
 
 export type PoolRuleCondition = {
@@ -19,6 +21,8 @@ export type PoolClassificationRule = {
 }
 
 export const POOL_RULE_FIELD_OPTIONS: Array<{ value: PoolRuleFieldType; label: string }> = [
+  { value: 'productCategory', label: '产品大类' },
+  { value: 'productId', label: '具体产品' },
   { value: 'productName', label: '产品名称' },
   { value: 'attribute', label: '图片属性' },
   { value: 'paymentStatus', label: '付款状态' },
@@ -135,8 +139,18 @@ export function hasEnabledPoolRules(pools: ImpositionPool[]): boolean {
   return pools.some(pool => hasActivePoolRule(pool.rule))
 }
 
+export function hasPoolCategoryRules(pools: ImpositionPool[]): boolean {
+  return pools.some(pool => pool.rule?.enabled && pool.rule.conditions.some(condition =>
+    condition.fieldType === 'productCategory' && isConditionConfigured(condition),
+  ))
+}
+
 function readCandidateValue(item: PoolImage, condition: PoolRuleCondition): string {
   switch (condition.fieldType) {
+    case 'productCategory':
+      return item.productCategoryId ?? ''
+    case 'productId':
+      return item.image.productId === 'a' ? '' : item.image.productId || ''
     case 'productName':
       return item.image.productName || ''
     case 'customerName':
@@ -151,7 +165,9 @@ function readCandidateValue(item: PoolImage, condition: PoolRuleCondition): stri
       const normalizedTarget = normalizeComparable(targetKey)
       const matchedEntry = Object.entries(item.image.attributes)
         .find(([key]) => normalizeComparable(key) === normalizedTarget)
-      return matchedEntry ? matchedEntry[1] : ''
+      if (matchedEntry) return matchedEntry[1]
+      const finishAlias = normalizedTarget === 'finish' ? '工艺' : normalizedTarget === '工艺' ? 'finish' : undefined
+      return Object.entries(item.image.attributes).find(([key]) => normalizeComparable(key) === finishAlias)?.[1] ?? ''
     }
   }
 }
@@ -159,11 +175,14 @@ function readCandidateValue(item: PoolImage, condition: PoolRuleCondition): stri
 export function matchesPoolCondition(item: PoolImage, condition: PoolRuleCondition): boolean {
   if (!isConditionConfigured(condition)) return false
   const actualRaw = readCandidateValue(item, condition)
-  const actual = normalizeComparable(actualRaw)
+  const isIdentity = condition.fieldType === 'productCategory' || condition.fieldType === 'productId'
+  const normalize = isIdentity ? (value: string) => value.trim() : normalizeComparable
+  const actual = normalize(actualRaw)
+  if (!actual && isIdentity) return false
 
   if (isListOperator(condition.operator)) {
     const expectedList = (condition.values ?? [])
-      .map(normalizeComparable)
+      .map(normalize)
       .filter(Boolean)
     if (!expectedList.length) return false
     const tokens = condition.fieldType === 'attribute' ? splitMultiTokens(actualRaw) : (actual ? [actual] : [])
@@ -171,7 +190,7 @@ export function matchesPoolCondition(item: PoolImage, condition: PoolRuleConditi
     return condition.operator === 'in' ? matched : !matched
   }
 
-  const expected = normalizeComparable(condition.value ?? '')
+  const expected = normalize(condition.value ?? '')
   if (!expected) return false
   switch (condition.operator) {
     case 'eq':
@@ -202,83 +221,96 @@ function formatPaymentValue(value: string): string {
   return value
 }
 
-export function formatPoolCondition(condition: PoolRuleCondition): string {
+export function formatPoolCondition(condition: PoolRuleCondition, catalog?: PoolFieldCatalog): string {
   const fieldLabel = condition.fieldType === 'attribute'
-    ? (condition.attributeKey?.trim() || '属性')
-    : condition.fieldType === 'productName'
-      ? '产品'
-      : condition.fieldType === 'paymentStatus'
-        ? '付款'
-        : '客户'
+    ? (catalog?.attributeLabels.get(condition.attributeKey ?? '') || condition.attributeKey?.trim() || '属性')
+    : condition.fieldType === 'productName' ? '产品' : POOL_RULE_FIELD_OPTIONS.find(option => option.value === condition.fieldType)?.label
+  const display = (value: string) => {
+    if (condition.fieldType === 'paymentStatus') return formatPaymentValue(value)
+    if (condition.fieldType === 'productCategory') return catalog?.categories.get(value) ?? value
+    if (condition.fieldType === 'productId') return catalog?.products.get(value) ?? value
+    return catalog?.attributeValueLabels.get(condition.attributeKey ?? '')?.get(value) ?? value
+  }
   const opMeta = POOL_RULE_OPERATOR_OPTIONS.find(option => option.value === condition.operator)
   const opLabel = opMeta?.shortLabel ?? condition.operator
   if (isListOperator(condition.operator)) {
-    const vals = (condition.values ?? []).filter(Boolean).map(v => condition.fieldType === 'paymentStatus' ? formatPaymentValue(v) : v)
+    const vals = (condition.values ?? []).filter(Boolean).map(display)
     return `${fieldLabel} ${opLabel} [${vals.join('、')}]`
   }
-  const val = condition.fieldType === 'paymentStatus'
-    ? formatPaymentValue(condition.value ?? '')
-    : (condition.value ?? '').trim()
+  const val = display((condition.value ?? '').trim())
   return `${fieldLabel} ${opLabel} ${val}`
 }
 
-export function summarizePoolRule(rule?: PoolClassificationRule): string {
+export function summarizePoolRule(rule?: PoolClassificationRule, catalog?: PoolFieldCatalog): string {
   if (!rule || !rule.conditions.some(isConditionConfigured)) return '待配置'
   const activeConditions = rule.conditions.filter(isConditionConfigured)
   const joiner = rule.logic === 'any' ? ' 或 ' : ' 且 '
-  const summary = activeConditions.map(formatPoolCondition).join(joiner)
+  const summary = activeConditions.map(condition => formatPoolCondition(condition, catalog)).join(joiner)
   return rule.enabled ? summary : `已停用（${summary}）`
 }
 
 export type PoolFieldCatalog = {
+  categories: Map<string, string>
+  products: Map<string, string>
   productNames: string[]
   customerNames: string[]
   attributeKeys: string[]
-  attributeValues: Record<string, string[]>
+  attributeLabels: Map<string, string>
+  attributeValueLabels: Map<string, Map<string, string>>
 }
 
-export function collectRuleFieldCatalog(images: PoolImage[]): PoolFieldCatalog {
+export function collectRuleFieldCatalog(images: PoolImage[], publicProducts: ProductConfig[] = []): PoolFieldCatalog {
+  const categories = new Map<string, string>()
+  const products = new Map<string, string>()
   const productSet = new Set<string>()
   const customerSet = new Set<string>()
-  const attrKeySet = new Set<string>()
-  const attrValueSets = new Map<string, Set<string>>()
+  const attributeLabels = new Map<string, string>()
+  const attributeValueLabels = new Map<string, Map<string, string>>()
+  for (const product of publicProducts) {
+    products.set(product.id, product.title)
+    productSet.add(product.title)
+    if (product.category) categories.set(product.category.id, product.category.title)
+    for (const option of product.options) {
+      if (isCatalogSizeOption(option)) continue
+      const key = normalizeComparable(option.name) === 'finish' ? '工艺' : option.name
+      attributeLabels.set(key, option.label)
+      const values = attributeValueLabels.get(key) ?? new Map<string, string>()
+      for (const value of option.values) values.set(value.name, value.label)
+      attributeValueLabels.set(key, values)
+    }
+  }
 
   for (const item of images) {
     const product = item.image.productName?.trim()
     if (product) productSet.add(product)
+    const productId = item.image.productId
+    if (productId && productId !== 'a' && !products.has(productId)) products.set(productId, product || productId)
     const customer = item.customer?.trim()
     if (customer) customerSet.add(customer)
     for (const [rawKey, rawValue] of Object.entries(item.image.attributes ?? {})) {
       const key = rawKey.trim()
       if (!key) continue
-      attrKeySet.add(key)
       const value = rawValue?.trim()
+      const values = attributeValueLabels.get(key) ?? new Map<string, string>()
+      attributeValueLabels.set(key, values)
       if (!value) continue
-      let bucket = attrValueSets.get(key)
-      if (!bucket) {
-        bucket = new Set<string>()
-        attrValueSets.set(key, bucket)
-      }
-      bucket.add(value)
-      // Also expose individual slash-separated tokens (e.g. Finish: "Epoxy / Holographic")
-      if (value.includes('/')) {
-        for (const token of value.split('/').map(part => part.trim()).filter(Boolean)) {
-          bucket.add(token)
-        }
+      if (!values.has(value)) values.set(value, value)
+      for (const token of value.split(/[/,，;；|]/).map(part => part.trim()).filter(Boolean)) {
+        if (!values.has(token)) values.set(token, token)
       }
     }
   }
 
-  const attributeValues: Record<string, string[]> = {}
-  for (const [key, set] of attrValueSets.entries()) {
-    attributeValues[key] = [...set].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  }
+  const sorted = (values: Iterable<string>) => [...values].sort((a, b) => a.localeCompare(b, 'zh-CN'))
 
   return {
-    productNames: [...productSet].sort((a, b) => a.localeCompare(b, 'zh-CN')),
-    customerNames: [...customerSet].sort((a, b) => a.localeCompare(b, 'zh-CN')),
-    attributeKeys: [...attrKeySet].sort((a, b) => a.localeCompare(b, 'zh-CN')),
-    attributeValues,
+    categories,
+    products,
+    productNames: sorted(productSet),
+    customerNames: sorted(customerSet),
+    attributeKeys: sorted(attributeValueLabels.keys()),
+    attributeLabels,
+    attributeValueLabels,
   }
 }
 

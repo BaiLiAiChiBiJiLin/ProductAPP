@@ -615,7 +615,10 @@ fn validate_pools(value: &Value) -> Result<()> {
                 let cond = condition.as_object().ok_or("拼版池分类条件格式无效")?;
                 if !matches!(
                     cond.get("fieldType").and_then(Value::as_str),
-                    Some("productName" | "attribute" | "paymentStatus" | "customerName")
+                    Some(
+                        "productCategory" | "productId" | "productName" | "attribute"
+                        | "paymentStatus" | "customerName"
+                    )
                 ) {
                     return Err("拼版池分类条件字段无效".into());
                 }
