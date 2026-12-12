@@ -25,6 +25,9 @@ type Props = {
   allImages: PoolImage[]
   unassignedImages: PoolImage[]
   catalog: PoolFieldCatalog
+  catalogError: string
+  catalogRefreshing: boolean
+  onRefreshCatalog: () => Promise<void>
   saving: boolean
   onClose: () => void
   onMovePriority: (direction: 'up' | 'down') => void
@@ -38,6 +41,9 @@ export default function PoolRuleDrawer({
   allImages,
   unassignedImages,
   catalog,
+  catalogError,
+  catalogRefreshing,
+  onRefreshCatalog,
   saving,
   onClose,
   onMovePriority,
@@ -59,10 +65,13 @@ export default function PoolRuleDrawer({
         })),
       })
     } else {
+      const firstCondition = catalog.categories.size
+        ? { ...createEmptyPoolCondition(), fieldType: 'productCategory' as const }
+        : createEmptyPoolCondition(catalog.attributeKeys[0])
       setDraft({
         enabled: true,
         logic: 'all',
-        conditions: [createEmptyPoolCondition(catalog.attributeKeys[0])],
+        conditions: [firstCondition],
       })
     }
   }, [pool?.id])
@@ -101,6 +110,8 @@ export default function PoolRuleDrawer({
     updateCondition(condition.id, {
       fieldType,
       attributeKey: nextAttrKey,
+      operator: (fieldType === 'productCategory' || fieldType === 'productId')
+        && (condition.operator === 'contains' || condition.operator === 'not_contains') ? 'eq' : condition.operator,
       value: isListOperator(condition.operator) ? '' : nextValue,
       values: isListOperator(condition.operator) ? nextValues : [],
     })
@@ -147,11 +158,11 @@ export default function PoolRuleDrawer({
     if (condition.fieldType === 'productName') return catalog.productNames
     if (condition.fieldType === 'customerName') return catalog.customerNames
     if (condition.fieldType === 'attribute' && condition.attributeKey?.trim()) {
-      const exact = catalog.attributeValues[condition.attributeKey.trim()]
-      if (exact) return exact
+      const exact = catalog.attributeValueLabels.get(condition.attributeKey.trim())
+      if (exact) return [...exact.keys()]
       const lower = condition.attributeKey.trim().toLocaleLowerCase()
-      const matchedKey = Object.keys(catalog.attributeValues).find(key => key.toLocaleLowerCase() === lower)
-      return matchedKey ? catalog.attributeValues[matchedKey] : []
+      const matchedKey = catalog.attributeKeys.find(key => key.toLocaleLowerCase() === lower)
+      return [...(catalog.attributeValueLabels.get(matchedKey ?? '')?.keys() ?? [])]
     }
     return []
   }
@@ -251,6 +262,12 @@ export default function PoolRuleDrawer({
           message="优先级与手工调整说明"
           description="新订单进入或刷新拼版池时，会按池子优先级从上到下依次匹配首个命中的池子。已手工归池或手工移出的图片会保留你的调整，如需全量重算可点击顶部「按规则重新分类」。"
         />
+        <div className="pool-rule-logic-row">
+          <Button size="small" loading={catalogRefreshing} onClick={() => void onRefreshCatalog()}>
+            刷新公共产品选项
+          </Button>
+          {catalogError && <span role="status">公共产品选项刷新或读取失败</span>}
+        </div>
 
         <div className="pool-rule-logic-row">
           <span>条件组合方式：</span>
@@ -274,6 +291,12 @@ export default function PoolRuleDrawer({
             draft.conditions.map((condition, index) => {
               const candidates = candidateValuesFor(condition)
               const listOp = isListOperator(condition.operator)
+              const identityOptions = condition.fieldType === 'productCategory' ? catalog.categories
+                : condition.fieldType === 'productId' ? catalog.products : undefined
+              const candidateOptions = candidates.map(value => ({
+                value,
+                label: catalog.attributeValueLabels.get(condition.attributeKey ?? '')?.get(value) ?? value,
+              }))
               return (
                 <div className="pool-rule-condition-card" key={condition.id}>
                   <div className="pool-rule-condition-row">
@@ -290,12 +313,12 @@ export default function PoolRuleDrawer({
                       <AutoComplete
                         style={{ flex: 1, minWidth: 120 }}
                         value={condition.attributeKey ?? ''}
-                        options={catalog.attributeKeys.map(key => ({ value: key, label: key }))}
+                        options={catalog.attributeKeys.map(key => ({ value: key, label: catalog.attributeLabels.get(key) ?? key }))}
                         filterOption={(input, option) =>
-                          String(option?.value ?? '').toLocaleLowerCase().includes(input.trim().toLocaleLowerCase())
+                          `${option?.label ?? ''} ${option?.value ?? ''}`.toLocaleLowerCase().includes(input.trim().toLocaleLowerCase())
                         }
-                        placeholder="属性名，如 Finish"
-                        onChange={value => updateCondition(condition.id, { attributeKey: value })}
+                        placeholder="选择属性，如印刷选项、工艺、材质"
+                        onChange={value => updateCondition(condition.id, { attributeKey: value, value: '', values: [] })}
                       >
                         <Input size="small" aria-label={`条件 ${index + 1} 属性名`} />
                       </AutoComplete>
@@ -305,7 +328,9 @@ export default function PoolRuleDrawer({
                       aria-label={`条件 ${index + 1} 操作符`}
                       style={{ width: 104 }}
                       value={condition.operator}
-                      options={POOL_RULE_OPERATOR_OPTIONS.map(option => ({ value: option.value, label: option.label }))}
+                      options={POOL_RULE_OPERATOR_OPTIONS.filter(option =>
+                        !identityOptions || (option.value !== 'contains' && option.value !== 'not_contains'),
+                      )}
                       onChange={value => changeOperator(condition, value)}
                     />
                     <Button
@@ -318,15 +343,19 @@ export default function PoolRuleDrawer({
                     />
                   </div>
                   <div className="pool-rule-condition-value">
-                    {condition.fieldType === 'paymentStatus' ? (
+                    {condition.fieldType === 'paymentStatus' || identityOptions ? (
                       <Select
                         size="small"
                         style={{ width: '100%' }}
                         aria-label={`条件 ${index + 1} 匹配值`}
                         mode={listOp ? 'multiple' : undefined}
-                        placeholder="选择付款状态"
+                        placeholder={identityOptions ? '选择条件值' : '选择付款状态'}
+                        showSearch={Boolean(identityOptions)}
+                        optionFilterProp="label"
                         value={listOp ? (condition.values ?? []) : (condition.value || undefined)}
-                        options={[...POOL_RULE_PAYMENT_OPTIONS]}
+                        options={identityOptions
+                          ? [...identityOptions].map(([value, label]) => ({ value, label }))
+                          : [...POOL_RULE_PAYMENT_OPTIONS]}
                         onChange={value =>
                           listOp
                             ? updateCondition(condition.id, { values: Array.isArray(value) ? value : [value] })
@@ -341,16 +370,16 @@ export default function PoolRuleDrawer({
                         aria-label={`条件 ${index + 1} 匹配值列表`}
                         placeholder="选择现有值或直接输入后回车（可多选）"
                         value={condition.values ?? []}
-                        options={candidates.map(val => ({ value: val, label: val }))}
+                        options={candidateOptions}
                         onChange={values => updateCondition(condition.id, { values })}
                       />
                     ) : (
                       <AutoComplete
                         style={{ width: '100%' }}
                         value={condition.value ?? ''}
-                        options={candidates.map(val => ({ value: val, label: val }))}
+                        options={candidateOptions}
                         filterOption={(input, option) =>
-                          String(option?.value ?? '').toLocaleLowerCase().includes(input.trim().toLocaleLowerCase())
+                          `${option?.label ?? ''} ${option?.value ?? ''}`.toLocaleLowerCase().includes(input.trim().toLocaleLowerCase())
                         }
                         placeholder="选择现有值或直接输入匹配内容"
                         onChange={value => updateCondition(condition.id, { value })}
@@ -399,8 +428,8 @@ export default function PoolRuleDrawer({
         </div>
 
         <div className="pool-rule-catalog">
-          <h3>当前待拼版图片中的可用属性字段</h3>
-          <p className="pool-muted">点击任意属性标签可快速添加一条该属性的条件：</p>
+          <h3>可用图片属性</h3>
+          <p className="pool-muted">包含公共产品目录和待拼版图片中的属性。点击即可添加条件。</p>
           <div className="pool-field-tags">
             {catalog.attributeKeys.length ? (
               catalog.attributeKeys.map(field => (
@@ -410,7 +439,7 @@ export default function PoolRuleDrawer({
                   style={{ cursor: 'pointer' }}
                   onClick={() => addCondition(field)}
                 >
-                  + {field}
+                  + {catalog.attributeLabels.get(field) ?? field}
                 </Tag>
               ))
             ) : (

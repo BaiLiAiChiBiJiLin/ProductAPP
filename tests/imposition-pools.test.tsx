@@ -5,12 +5,18 @@ import ImpositionPools from '../src/modules/imposition/ImpositionPools'
 import PoolCustomerPie from '../src/modules/imposition/PoolCustomerPie'
 import ImpositionPage from '../src/modules/imposition/ImpositionPage'
 import { autoClassifySubmittedJob, loadPoolRecords, poolImages, poolCustomers, readPools, recordsForPool, replacePoolImages, poolStorageKey, type ImpositionPool } from '../src/modules/imposition/impositionPoolStore'
-import { autoClassifyPools, movePoolPriority, summarizePoolRule, type PoolClassificationRule } from '../src/modules/imposition/impositionPoolRules'
+import { autoClassifyPools, collectRuleFieldCatalog, movePoolPriority, summarizePoolRule, type PoolClassificationRule } from '../src/modules/imposition/impositionPoolRules'
+import { normalizePublicProductOptions } from '../src/modules/schematic/services/publicProductOptionService'
 import type { ImpositionRecord } from '../src/modules/imposition/impositionRecords'
 
 const invoke = vi.hoisted(() => vi.fn())
 const storageMode = vi.hoisted(() => vi.fn())
+const loadPublicProductConfigs = vi.hoisted(() => vi.fn())
 vi.mock('../src/services/backend', () => ({ invoke, storageMode }))
+vi.mock('../src/modules/schematic/services/publicProductOptionService', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/modules/schematic/services/publicProductOptionService')>(),
+  loadPublicProductConfigs,
+}))
 vi.mock('@tauri-apps/api/core', () => ({ invoke, isTauri: () => false }))
 vi.mock('../src/modules/imposition/ImpositionKonvaCanvas', () => ({ default: () => null }))
 const records: ImpositionRecord[] = ['one', 'two'].map((id, index) => ({ id, sourceReviewId: id, customerName: index ? '客户乙' : '客户甲', output: `${id}.pdf`, submittedAt: '2026-10-19T01:00:00Z', paymentStatus: 'paid', status: 'pending', imageCount: 2, images: ['same-asset', 'other'].map(asset => ({ id: asset, name: `${id}-${asset}.svg`, sourceFileName: `${asset}.svg`, filePath: `D:/assets/${id}-${asset}.svg`, widthMm: 30, heightMm: 40, productId: 'product', productName: '照片夹', attributes: { QT: '8', Finish: 'Epoxy' }, attributeImages: {}, note: '', noteImage: null, productGroupId: '', productGroupLeaderId: '', productGroupPosition: 0 })) }))
@@ -18,6 +24,7 @@ const records: ImpositionRecord[] = ['one', 'two'].map((id, index) => ({ id, sou
 beforeEach(() => {
   localStorage.clear()
   storageMode.mockResolvedValue({ shared: false })
+  loadPublicProductConfigs.mockReset().mockResolvedValue([])
   Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }) })
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
   invoke.mockImplementation(async (command, args) => {
@@ -80,7 +87,9 @@ it('reads every page even when the production list only shows the first page', a
 it('shows actual thumbnail paths and persists manual membership before launching the pool', async () => {
   const onStart = vi.fn()
   render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPools active revision={0} onBack={() => {}} onStart={onStart}/></ConfigProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: '管理图片' }))
+  const manageButton = await screen.findByRole<HTMLButtonElement>('button', { name: '管理图片' })
+  await waitFor(() => expect(manageButton.disabled).toBe(false))
+  fireEvent.click(manageButton)
   const dialog = await screen.findByRole('dialog')
   await within(dialog).findByText('one-same-asset.svg')
   fireEvent.click(within(dialog).getAllByRole('checkbox')[1])
@@ -283,4 +292,57 @@ it('configures classification rule in drawer, auto-assigns pending images, and s
   expect(assigned).toBe(1)
   const afterSubmit = JSON.parse(localStorage.getItem(poolStorageKey())!) as ImpositionPool[]
   expect(afterSubmit[0].imageKeys).toContain('ord-new::new-img')
+})
+
+it('offers public catalog attributes for empty pools and routes a submitted image with combined catalog rules', async () => {
+  const products = normalizePublicProductOptions({ categories: [{
+    name: 'acrylic',
+    titleZh: '亚克力',
+    products: [{
+      productId: 'standee',
+      titleZh: '立牌',
+      options: [
+        { name: 'Print Option', labelZh: '印刷选项', values: [{ name: 'Clear', labelZh: '透明' }] },
+        { name: 'Finish', values: [{ name: 'Epoxy', labelZh: '滴胶' }] },
+      ],
+    }],
+  }] })
+  const catalog = collectRuleFieldCatalog([], products)
+  expect(catalog.categories.get('acrylic')).toBe('亚克力')
+  expect(catalog.products.get('public:standee')).toBe('立牌')
+  expect(catalog.attributeValueLabels.get('Print Option')?.get('Clear')).toBe('透明')
+  expect(catalog.attributeValueLabels.get('工艺')?.get('Epoxy')).toBe('滴胶')
+
+  const rule: PoolClassificationRule = {
+    enabled: true,
+    logic: 'all',
+    conditions: [
+      { id: 'category', fieldType: 'productCategory', operator: 'eq', value: 'acrylic' },
+      { id: 'product', fieldType: 'productId', operator: 'eq', value: 'public:standee' },
+      { id: 'print', fieldType: 'attribute', attributeKey: 'Print Option', operator: 'eq', value: 'Clear' },
+      { id: 'finish', fieldType: 'attribute', attributeKey: '工艺', operator: 'in', values: ['Epoxy'] },
+    ],
+  }
+  const [target, ...otherPools] = readPools()
+  localStorage.setItem(poolStorageKey(), JSON.stringify([{ ...target, rule }, ...otherPools]))
+  const image = { ...records[0].images[0], productId: 'public:standee', productName: '新版立牌' }
+  const job = {
+    ...records[0],
+    id: 'public-catalog-submission',
+    images: [
+      { ...image, id: 'match', attributes: { 'Print Option': 'Clear', 工艺: 'Epoxy' } },
+      { ...image, id: 'legacy', attributes: { 'Print Option': 'Clear', Finish: 'Epoxy / Holographic' } },
+      { ...image, id: 'different-print', attributes: { 'Print Option': 'Opaque', 工艺: 'Epoxy' } },
+    ],
+  }
+  const original = invoke.getMockImplementation()!
+  invoke.mockImplementation((command, args) => command === 'load_imposition_job' && args.id === job.id
+    ? Promise.resolve(job)
+    : original(command, args))
+  loadPublicProductConfigs.mockResolvedValue(products)
+  const assigned = await autoClassifySubmittedJob(job.id)
+  expect(loadPublicProductConfigs).toHaveBeenCalled()
+  expect(invoke).toHaveBeenCalledWith('load_imposition_job', { id: job.id })
+  expect(assigned).toBe(2)
+  expect(readPools()[0].imageKeys).toEqual([`${job.id}::match`, `${job.id}::legacy`])
 })

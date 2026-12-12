@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Group, Image as KonvaImage, Layer, Path, Rect, Stage, Text, Transformer } from 'react-konva'
+import { Group, Image as KonvaImage, Layer, Path, Rect, Shape, Stage, Text, Transformer } from 'react-konva'
 import type Konva from 'konva'
 import { bounds, isValidPlacement, polygonArea, SpatialIndex, type PackedImpositionItem, type Point } from './impositionGeometry'
 export type { PackedImpositionItem } from './impositionGeometry'
@@ -10,6 +10,7 @@ import { ImpositionCanvasImages, canvasPreviewEdge } from './impositionCanvasIma
 import { BOARD_HOLE_COLOR, BOARD_HOLE_STROKE_MM, boardHoleLayout, boardHolePath } from './impositionHoles'
 
 type Polygon = Array<[number, number]>
+type BoardLabelProps = { customerNamesBySource?: ReadonlyMap<string, string>; numberRepeatedLayouts?: boolean }
 type Props = { pages: PackedImpositionItem[][]; imageSources?: Record<string, string>; imagePaths?: Record<string, string>; polygons?: Record<string, Polygon>; excludedBlackRefIds?: Record<string, boolean>; collapseRepeatedLayouts?: boolean; boardWidth: number; boardHeight: number; boardScale: number; effectiveX: number; effectiveY: number; effectiveWidth: number; effectiveHeight: number; spacing: number; holeCount: number; holeSize: number; holeLeft: number; holeGap: number; zoom: number; panOffset: { x: number; y: number }; panMode: boolean; selectedImageId?: string; onSelectImage: (id: string) => void; onPagesChange?: (pages: PackedImpositionItem[][]) => void; onEdit?: (pages: PackedImpositionItem[][], edit: PackingEdit) => void; onInteractionHint?: (hint: string) => void }
 
 function useSourceImage(store: ImpositionCanvasImages, path: string | undefined, source: string | undefined, edge: number) {
@@ -37,7 +38,7 @@ function CanvasImage({ item, source, path, imageStore, previewEdge, scale, edita
     onTransformEnd={editable ? event => onTransformEnd(event.target as Konva.Image) : undefined} opacity={image ? 1 : .35} />
 }
 
-export default function ImpositionKonvaCanvas(props: Props) {
+export default function ImpositionKonvaCanvas(props: Props & BoardLabelProps) {
   const { pages, imageSources = {}, imagePaths = {}, polygons = {}, excludedBlackRefIds = {}, collapseRepeatedLayouts = false, boardWidth, boardHeight, boardScale, effectiveX, effectiveY, effectiveWidth, effectiveHeight, spacing, holeCount, holeSize, holeLeft, holeGap, zoom, panOffset, panMode, selectedImageId, onSelectImage } = props
   const imageStore = useMemo(() => new ImpositionCanvasImages(), [])
   useEffect(() => () => imageStore.dispose(), [imageStore])
@@ -46,7 +47,31 @@ export default function ImpositionKonvaCanvas(props: Props) {
   const pagesChangedRef = useRef(props.onPagesChange)
   pagesChangedRef.current = props.onPagesChange
   useEffect(() => { pagesChangedRef.current?.(localPages) }, [localPages])
-  const displayGroups = useMemo(() => collapseRepeatedLayouts ? groupRepeatedPackingPages(localPages) : localPages.map((page, pageIndex) => ({ page, pageIndices: [pageIndex], repeatCount: 1 })), [localPages, collapseRepeatedLayouts])
+  const { customerNamesBySource, numberRepeatedLayouts } = props
+  const groupRepeatedLayouts = collapseRepeatedLayouts || numberRepeatedLayouts
+  const repeatedGroups = useMemo(() => groupRepeatedLayouts ? groupRepeatedPackingPages(localPages) : [], [localPages, groupRepeatedLayouts])
+  const displayGroups = useMemo(() => collapseRepeatedLayouts ? repeatedGroups : localPages.map((page, pageIndex) => ({ page, pageIndices: [pageIndex], repeatCount: 1 })), [localPages, collapseRepeatedLayouts, repeatedGroups])
+  const boardLabels = useMemo(() => {
+    const labels = new Map<number, string>()
+    if (!customerNamesBySource) return labels
+    const labelGroups = numberRepeatedLayouts ? repeatedGroups : displayGroups
+    for (const [index, { page, pageIndices, repeatCount }] of labelGroups.entries()) {
+      if (!page.length) continue
+      let shortestName = ''
+      let shortestLength = Infinity
+      for (const { image } of page) {
+        const name = customerNamesBySource.get(image.sourceImageId ?? image.id.split('#qt-')[0])
+        if (!name) continue
+        const length = [...name].length
+        if (length >= shortestLength) continue
+        shortestName = name
+        shortestLength = length
+      }
+      const label = `${shortestName || '未填写客户'} - ${index + 1} - ${repeatCount}F`
+      for (const pageIndex of pageIndices) labels.set(pageIndex, label)
+    }
+    return labels
+  }, [numberRepeatedLayouts, repeatedGroups, displayGroups, customerNamesBySource])
   const displayIndexByPage = useMemo(() => new Map(displayGroups.flatMap((group, displayIndex) => group.pageIndices.map(pageIndex => [pageIndex, displayIndex] as const))), [displayGroups])
   const pageUtilizations = useMemo(() => {
     // Each source outline is measured once even when QT produces many copies.
@@ -84,6 +109,11 @@ export default function ImpositionKonvaCanvas(props: Props) {
   const gap = 24
   const pageWidth = boardWidth * boardScale
   const pageHeight = boardHeight * boardScale
+  const labelX = effectiveX * boardScale / 2
+  const labelY = (holeStart + (holeSize + holePitch) / 2) * boardScale
+  const labelLength = (holePitch - holeSize - 4) * boardScale
+  const labelThickness = (effectiveX - 2) * boardScale
+  const labelFontSize = Math.min(7 * boardScale, labelThickness)
   const columns = 4
   const rows = Math.max(1, Math.ceil(displayGroups.length / columns))
   const stageWidth = columns * pageWidth + (columns - 1) * gap
@@ -193,6 +223,25 @@ export default function ImpositionKonvaCanvas(props: Props) {
       <Rect width={pageWidth} height={pageHeight} fill="#fff" stroke="#cbd5e1" strokeWidth={1}/>
       <Rect x={effectiveX * boardScale} y={effectiveY * boardScale} width={effectiveWidth * boardScale} height={effectiveHeight * boardScale} stroke="#ef4444" dash={[2 * boardScale, 2 * boardScale]} strokeWidth={.8} listening={false}/>
       {holeSize > 0 && Array.from({ length: Math.max(0, holeCount) }).map((_, index) => <Path key={index} data={boardHolePath(holeLeft, holeStart + index * holePitch, holeSize)} scaleX={boardScale} scaleY={boardScale} fillEnabled={false} stroke={BOARD_HOLE_COLOR} strokeWidth={BOARD_HOLE_STROKE_MM} listening={false}/>) }
+      {holeCount >= 2 && holeSize > 0 && labelLength > 0 && labelFontSize > 0 && boardLabels.has(pageIndex) &&
+        <Shape x={labelX} y={labelY} rotation={-90} listening={false} sceneFunc={context => {
+          context.beginPath()
+          context.rect(-labelLength / 2, -labelThickness / 2, labelLength, labelThickness)
+          context.clip()
+          context.setAttr('font', `bold ${labelFontSize}px sans-serif`)
+          context.setAttr('fillStyle', '#111827')
+          context.setAttr('strokeStyle', '#111827')
+          context.setAttr('lineWidth', labelFontSize * 0.06)
+          context.setAttr('lineJoin', 'round')
+          context.setAttr('textAlign', 'center')
+          context.setAttr('textBaseline', 'middle')
+          const label = boardLabels.get(pageIndex)!
+          const maxTextWidth = labelLength - labelFontSize * 0.06
+          if (maxTextWidth <= 0) return
+          context.strokeText(label, 0, 0, maxTextWidth)
+          context.fillText(label, 0, 0, maxTextWidth)
+        }}/>
+      }
     </Group>)}
     {visiblePages.map(({ pageIndex, displayIndex, repeatCount, x: pageX, y: pageY }) => <Text key={`utilization-${pageIndex}`} x={pageX + pageWidth / 2} y={pageY - 18} width={pageWidth} align="center" offsetX={pageWidth / 2} text={`${collapseRepeatedLayouts ? `方案 ${displayIndex + 1} · 需生产 ${repeatCount} 块 · ` : ''}利用率 ${Math.round(pageUtilizations[pageIndex] ?? 0)}%`} fontSize={11} fill="#dc2626" listening={false}/>) }
     {visiblePages.flatMap(({ page, pageIndex, x: pageX, y: pageY }) => page.map(item => <Group key={`page-${pageIndex}-image-${item.image.id}`} x={pageX} y={pageY}><CanvasImage item={{ ...item, polygon: item.polygon ?? polygons[item.image.id] ?? polygons[item.image.sourceImageId ?? ''] }} source={imageSources[item.image.sourceImageId ?? item.image.id]} path={imagePaths[item.image.sourceImageId ?? item.image.id]} imageStore={imageStore} previewEdge={canvasPreviewEdge(Math.max(item.width, item.height) * boardScale * zoom * pixelRatio)} scale={boardScale} editable={!panMode} onSelect={() => onSelectImage(item.image.id)} onDragStart={node => beginTransaction(pageIndex, item, node)} onDragMove={node => moveTransaction(pageIndex, item, node)} onDragEnd={endTransaction} onTransformStart={() => beginTransform(pageIndex, item)} onTransform={node => previewTransform(pageIndex, item, node)} onTransformEnd={node => commitTransform(pageIndex, item, node)} nodeRef={node => { nodeRefs.current[item.image.id] = node }}/></Group>))}

@@ -10,6 +10,7 @@ import {
   collectRuleFieldCatalog,
   hasActivePoolRule,
   hasEnabledPoolRules,
+  hasPoolCategoryRules,
   movePoolPriority,
   summarizePoolRule,
   type PoolClassificationRule,
@@ -18,6 +19,8 @@ import { loadPoolRecords, poolCustomers, poolImages, poolStorageKey, POOL_COLORS
 import type { ImpositionRecord } from './impositionRecords'
 import './impositionPools.css'
 import { invoke, storageMode } from '../../services/backend'
+import usePublicProductConfigs from '../schematic/hooks/usePublicProductConfigs'
+import { loadPublicProductConfigs } from '../schematic/services/publicProductOptionService'
 
 type Props = { active: boolean; revision: number; onBack: () => void; onStart: (records: ImpositionRecord[]) => void }
 const EMPTY_POOL_IMAGES: PoolImage[] = []
@@ -49,6 +52,7 @@ function PoolBasin({ images }: { images: PoolImage[] }) {
 
 export default function ImpositionPools({ active, revision, onBack, onStart }: Props) {
   const [messageApi, messageContext] = message.useMessage()
+  const { products, error: catalogError, refreshing: catalogRefreshing, refresh: refreshCatalog } = usePublicProductConfigs(active)
   const wideLayout = useSyncExternalStore(subscribePoolLayout, isWidePoolLayout, () => false)
   const poolPageSize = wideLayout ? 5 : 3
   const [saved] = useState(() => {
@@ -126,7 +130,9 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
         }
       }
       if (!saved.error && generation === poolSaveGeneration.current && !poolSaveLock.current && hasEnabledPoolRules(activePools)) {
-        const result = autoClassifyPools(activePools, poolImages(next), { mode: 'unassigned' })
+        const ruleProducts = hasPoolCategoryRules(activePools) ? await loadPublicProductConfigs().catch(() => null) : []
+        if (!ruleProducts || controller.signal.aborted || generation !== poolSaveGeneration.current || poolSaveLock.current) return
+        const result = autoClassifyPools(activePools, poolImages(next, ruleProducts), { mode: 'unassigned' })
         if (result.changed && result.assignedCount > 0 && !controller.signal.aborted) {
           const ok = await persistPools(result.pools, mode)
           if (ok && !controller.signal.aborted) {
@@ -140,14 +146,14 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
     return () => controller.abort()
   }, [active, revision, refresh])
 
-  const allImages = useMemo(() => poolImages(records), [records])
+  const allImages = useMemo(() => poolImages(records, products), [records, products])
   const byPool = useMemo(() => {
     const byKey = new Map(allImages.map(item => [item.key, item]))
     return new Map(pools.map(pool => [pool.id, pool.imageKeys.flatMap(key => { const item = byKey.get(key); return item ? [item] : [] })]))
   }, [allImages, pools])
   const owners = useMemo(() => new Map(pools.flatMap(pool => pool.imageKeys.map(key => [key, pool] as const))), [pools])
   const unassigned = useMemo(() => allImages.filter(item => !owners.has(item.key)), [allImages, owners])
-  const catalog = useMemo(() => collectRuleFieldCatalog(allImages), [allImages])
+  const catalog = useMemo(() => collectRuleFieldCatalog(allImages, products), [allImages, products])
   const hasEnabledRules = useMemo(() => hasEnabledPoolRules(pools), [pools])
   const selectedPool = pools.find(pool => pool.id === selectedId)
   const selectedImages = selectedPool ? byPool.get(selectedId) ?? EMPTY_POOL_IMAGES : unassigned
@@ -157,7 +163,7 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
   const selectedName = selectedPool?.name ?? '待分类图片'
   const ready = configReady && !loading && !loadError
   const search = query.trim().toLocaleLowerCase()
-  const visiblePools = pools.filter(pool => `${pool.name} ${summarizePoolRule(pool.rule)} ${(byPool.get(pool.id) ?? []).map(item => item.customer).join(' ')}`.toLocaleLowerCase().includes(search))
+  const visiblePools = pools.filter(pool => `${pool.name} ${summarizePoolRule(pool.rule, catalog)} ${(byPool.get(pool.id) ?? []).map(item => item.customer).join(' ')}`.toLocaleLowerCase().includes(search))
   const currentPoolPage = Math.min(poolPage, Math.max(1, Math.ceil(visiblePools.length / poolPageSize)))
   const previewImages = selectedImages.filter(item => item.customer === previewCustomer)
   const currentPreviewPage = Math.min(previewPage, Math.max(1, Math.ceil(previewImages.length / 6)))
@@ -177,7 +183,7 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
     if (pools.some(pool => pool.id !== editor.id && pool.name === name)) { setEditorError('已有同名池子，请换一个名称'); return }
     const id = editor.id ?? crypto.randomUUID()
     const next = editor.id ? pools.map(pool => pool.id === id ? { ...pool, name, color: editor.color } : pool) : [...pools, { id, name, color: editor.color, imageKeys: [] }]
-    if (await commit(next)) { setEditor(undefined); if (!editor.id) { setQuery(''); setPoolPage(Math.ceil(next.length / poolPageSize)); select(id) } }
+    if (await commit(next)) { setEditor(undefined); if (!editor.id) { setQuery(''); setPoolPage(Math.ceil(next.length / poolPageSize)); select(id); setSettingsId(id) } }
   }
   async function saveRule(poolId: string, rule: PoolClassificationRule | undefined) {
     const withRule = pools.map(pool => pool.id === poolId ? { ...pool, ...(rule ? { rule } : { rule: undefined }) } : pool)
@@ -245,7 +251,7 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
           const images = byPool.get(pool.id) ?? []
           const clients = poolCustomers(images)
           const priorityIndex = pools.findIndex(item => item.id === pool.id)
-          const ruleSummary = summarizePoolRule(pool.rule)
+          const ruleSummary = summarizePoolRule(pool.rule, catalog)
           const ruleActive = hasActivePoolRule(pool.rule)
           return <article className={`pool-card pool-tone-${pool.color} ${selectedId === pool.id ? 'is-selected' : ''}`} key={pool.id}>
             <button className="pool-card-select" aria-label={`查看${pool.name}`} aria-pressed={selectedId === pool.id} onClick={() => select(pool.id)}><span className="pool-card-heading"><span className="pool-symbol"><Layers size={25}/></span><span><strong title={pool.name}>{pool.name}<span className="pool-priority-badge" title={`自动分类匹配优先级第 ${priorityIndex + 1} 位`}>#{priorityIndex + 1}</span></strong><small>{images.length} 张设计 · {clients.length} 位客户</small></span>{selectedId === pool.id && <Check className="pool-selected-check" size={17}/>}</span><PoolBasin images={images}/><span className="pool-card-customers">{clients.slice(0, 3).map((client, index) => <span key={client.name} title={`${client.name} · ${client.count} 张`}><CustomerAvatar name={client.name} index={index}/><span>{client.name}</span></span>)}{clients.length > 3 && <span>+{clients.length - 3}</span>}{!clients.length && <span className="pool-muted">暂无客户，添加图片后显示</span>}</span></button>
@@ -312,6 +318,9 @@ export default function ImpositionPools({ active, revision, onBack, onStart }: P
       allImages={allImages}
       unassignedImages={unassigned}
       catalog={catalog}
+      catalogError={catalogError}
+      catalogRefreshing={catalogRefreshing}
+      onRefreshCatalog={async () => { await refreshCatalog(); setRefresh(value => value + 1) }}
       saving={poolSaving}
       onClose={() => setSettingsId(undefined)}
       onMovePriority={direction => { if (settingsPool) void reorderPriority(settingsPool.id, direction) }}

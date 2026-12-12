@@ -1,7 +1,9 @@
 import { impositionImageId, listPendingImpositions, loadImpositionJob, type ImpositionRecord, type ProductionImage } from './impositionRecords'
 import type { PaymentStatus } from '../schematic-review/reviewRecords'
 import { invoke, storageMode } from '../../services/backend'
-import { autoClassifyPools, hasEnabledPoolRules, normalizePoolRule, type PoolClassificationRule } from './impositionPoolRules'
+import { autoClassifyPools, hasEnabledPoolRules, hasPoolCategoryRules, normalizePoolRule, type PoolClassificationRule } from './impositionPoolRules'
+import { loadPublicProductConfigs } from '../schematic/services/publicProductOptionService'
+import type { ProductConfig } from '../schematic/services/productConfigService'
 
 export const POOL_COLOR_OPTIONS = [
   { value: 'blue', label: '浅蓝' }, { value: 'teal', label: '青绿' }, { value: 'violet', label: '淡紫' },
@@ -21,6 +23,7 @@ export type PoolImage = {
   jobId: string
   customer: string
   paymentStatus: PaymentStatus
+  productCategoryId?: string
   image: ProductionImage
 }
 export const POOL_COLORS = POOL_COLOR_OPTIONS.map(option => option.value)
@@ -103,13 +106,15 @@ export function replacePoolImages(
   })
 }
 
-export function poolImages(records: ImpositionRecord[]): PoolImage[] {
+export function poolImages(records: ImpositionRecord[], products: ProductConfig[] = []): PoolImage[] {
+  const categories = new Map(products.map(product => [product.id, product.category?.id]))
   return records.flatMap(record =>
     record.images.map(image => ({
       key: impositionImageId(record.id, image.id),
       jobId: record.id,
       customer: record.customerName || '未填写客户',
       paymentStatus: record.paymentStatus ?? 'unpaid',
+      productCategoryId: categories.get(image.productId),
       image,
     })),
   )
@@ -174,11 +179,12 @@ export async function autoClassifySubmittedJob(jobId: string): Promise<number> {
       pools = readPools()
     }
     if (!hasEnabledPoolRules(pools)) return 0
+    const products = hasPoolCategoryRules(pools) ? await loadPublicProductConfigs() : []
     const record = await loadImpositionJob(jobId)
     if (!record || (record.status && record.status !== 'pending')) return 0
     const { pools: nextPools, changed, assignedCount } = autoClassifyPools(
       pools,
-      poolImages([record]),
+      poolImages([record], products),
       { mode: 'unassigned' },
     )
     if (!changed || assignedCount === 0) return 0
