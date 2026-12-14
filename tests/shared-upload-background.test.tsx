@@ -19,7 +19,9 @@ vi.mock('../src/modules/schematic/ArrangePage', () => ({ default: ({ pages, asse
   return <div data-testid="arrangement-pages">{pages.length}</div>
 } }))
 
-import SchematicPage from '../src/modules/schematic/SchematicPage'
+import { createRef } from 'react'
+import SchematicPage, { type EditorImport } from '../src/modules/schematic/SchematicPage'
+import { initialBackground, initialOptions } from '../src/modules/image-edit/imageEditSettings'
 import { clearCloudBatchSave, cloudSyncTasks, enqueueCloudBatchSave, flushCloudSyncQueue } from '../src/services/cloudSyncQueue'
 import { clearAssetPreviewCache } from '../src/modules/schematic/services/assetPreviewService'
 
@@ -73,6 +75,35 @@ test('shows parsed assets before shared file storage finishes', async () => {
   expect(screen.getByText('共享测试图')).toBeTruthy()
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('save_batch', expect.objectContaining({ preserveTempAssets: true })))
   expect((screen.getByRole('button', { name: '保存批次' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('the editor creates a batch with the original name, then appends without replacing existing assets', async ({ onTestFinished }) => {
+  // jsdom has no layout engine. Check which row the page asks to reveal.
+  const reveal = vi.fn()
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: reveal })
+  onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView') })
+  const editorImportRef = createRef<EditorImport>()
+  render(<SchematicPage editorImportRef={editorImportRef} active={false} />)
+  const makeRequest = (sourceRevision: number) => ({
+    sourceRevision, options: initialOptions({ widthPx: 800, heightPx: 400 }), background: initialBackground,
+  })
+  const request = { items: [makeRequest(1)], onResult: vi.fn() }
+  mocks.importAssets.mockResolvedValueOnce([{ ...asset, sourceFileName: '订单一.svg' }])
+  await act(async () => { await editorImportRef.current!(request) })
+  expect(mocks.importAssets).toHaveBeenCalledWith(expect.any(Function), expect.any(Function), request)
+  await waitFor(() => expect(pending).toHaveLength(1))
+  expect(pending[0].args.metadata).toMatchObject({ customerName: '订单一' })
+  const batchId = pending[0].args.id
+  pending[0].resolve({ batchId, assets: pending[0].args.assets, metadata: pending[0].args.metadata })
+  await flushCloudSyncQueue()
+  mocks.importAssets.mockResolvedValueOnce([{ ...asset, id: 'second', name: '追加图稿' }, { ...asset, id: 'third', name: '第三张' }])
+  await act(async () => { await editorImportRef.current!({ ...request, items: [makeRequest(2), makeRequest(3)] }) })
+  expect(screen.getByText('共享测试图')).toBeTruthy()
+  expect(screen.getByText('追加图稿')).toBeTruthy()
+  await waitFor(() => expect(pending).toHaveLength(2))
+  expect(pending[1].args.id).toBe(batchId)
+  expect(pending[1].args.assets.map(item => item.id)).toEqual([asset.id, 'second', 'third'])
+  await waitFor(() => expect(reveal.mock.contexts.at(-1)).toBe(document.querySelector('[data-asset-id="second"]')))
 })
 
 test('64-image generation uses metadata without transferring any original SVG', async () => {

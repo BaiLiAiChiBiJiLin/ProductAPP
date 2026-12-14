@@ -52,6 +52,16 @@ test('failed registration keeps business pages blocked and does not remember con
   expect(localStorage.getItem('printflow-cloud-registration-v2:production:production/config.toml')).toBeNull()
 })
 
+test('the order image tab mounts the image editing page after sign-in', async () => {
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: '保存用户名' }))
+  await screen.findByText('业务页面已加载')
+
+  fireEvent.click(screen.getByRole('button', { name: '订单图片编辑', exact: true }))
+  await screen.findByRole('heading', { name: '订单图片编辑' })
+  expect(screen.getByRole('button', { name: '导入图稿' })).toBeTruthy()
+})
+
 test('a startup connection failure still lets the employee export a diagnostic bundle', async () => {
   api.register.mockRejectedValue(new Error('云数据库连接失败'))
   render(<App />)

@@ -1,8 +1,17 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { fileURLToPath } from 'node:url'
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        imageEdit: fileURLToPath(new URL('./image-edit.html', import.meta.url)),
+      },
+    },
+  },
   optimizeDeps: {
     include: ['antd-masonry/es/masonry', 'antd-masonry/es/config-provider', '@ant-design/cssinjs'],
   },

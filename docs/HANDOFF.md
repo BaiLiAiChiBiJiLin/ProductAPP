@@ -3,7 +3,7 @@
 ## 顶部业务模块
 
 - **订单**：订单模块入口，目前保留模块结构和订单类型，页面功能仍在建设。
-- **订单图片编辑**：图片编辑模块入口，目前保留编辑图片数据类型，页面功能仍在建设。
+- **订单图片编辑**：导入本地图稿、生成切割线和白墨蒙版。参见[订单图片编辑模块](../src/modules/image-edit/README.md)。
 - **示意图排列**：当前主要业务模块，负责 SVG 上传、图片属性、图片池、产品分组、自动排版和导出。
 - **示意图审核**：位于生成示意图和生产拼版之间，独立目录为 `src/modules/schematic-review`；成功导出后将完整排列与显示调整保存为本地审核记录，列表支持搜索及编辑恢复；每次导出新增版本。前端记录契约为 `reviewRecords.ts`，原生持久化为 `src-tauri/src/schematic_review.rs`（SQLite `schematic_reviews` 清单及 `schematic_review_resources` 大资源表，同事务独立保存 SVG 内容，分块上传、逐项二进制恢复）。`ArrangePage` 的视觉缩放、配件位置、小数位数和画布缩放由 `SchematicPage` 统一持有；恢复直接使用保存的页面，不调用自动排列。页面、样式和后续审核功能在该目录内维护。
 - **生产拼版**：`src/modules/imposition` 提供待拼版分页表、客户/文件名搜索及按需读取的图片明细；`src-tauri/src/production_imposition.rs` 负责阶段流转和独立 SQLite 存储。尚未实现生产拼版算法。

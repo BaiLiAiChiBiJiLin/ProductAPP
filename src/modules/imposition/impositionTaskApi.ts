@@ -52,6 +52,7 @@ export type ListImpositionTasksResult = {
   page: number
   pageSize: number
   claimedJobIds: string[]
+  partialClaims?: Record<string, string[]>
   runningCount: number
   queuedCount: number
   completedCount: number

@@ -1064,7 +1064,9 @@ pub struct ImpositionGeometry {
 // Bump whenever the extracted outline can change for an unchanged SVG.
 // v3: loose cutting lines survive layer splitting. v4: red/magenta die lines
 // are verified independently of other artwork vectors, allowing normal print bleed.
-const OUTLINE_DISK_CACHE_VERSION: &str = "v4";
+// v5: verify large multi-layer PNG exports without reusing their old bitmap frames.
+// v6: account for renderer clipping in large split SVGs.
+const OUTLINE_DISK_CACHE_VERSION: &str = "v6";
 const OUTLINE_DISK_CACHE_MAX_FILES: usize = 2_048;
 
 fn outline_disk_cache_dir() -> PathBuf {

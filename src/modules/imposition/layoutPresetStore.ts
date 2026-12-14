@@ -22,12 +22,13 @@ export const IMPOSITION_SPACING_STORAGE_KEY = 'printflow.imposition.spacing.v1'
 export const DEFAULT_IMPOSITION_SPACING = 3
 export const DEFAULT_PRESET_ID = 'medium'
 export const DEFAULT_PRESET_NAME = '中版'
-export const DEFAULT_PRESET_LAYOUT: LayoutPresetConfig = { plateHeight: 464, plateWidth: 300, effectiveHeight: 440, effectiveWidth: 277, effectiveRight: 5, holeSize: 3, holeCount: 2, holeGap: 203.468, holeLeft: 4 }
+const LARGE_PRESET_LAYOUT: LayoutPresetConfig = { plateHeight: 464, plateWidth: 300, effectiveHeight: 440, effectiveWidth: 285, effectiveRight: 5, holeSize: 3, holeCount: 2, holeGap: 203.468, holeLeft: 4 }
+export const DEFAULT_PRESET_LAYOUT: LayoutPresetConfig = { ...LARGE_PRESET_LAYOUT, effectiveWidth: 277, effectiveRight: 13 }
 export const DEFAULT_LAYOUT: LayoutConfig = { ...DEFAULT_PRESET_LAYOUT, spacing: DEFAULT_IMPOSITION_SPACING }
 export const DEFAULT_LAYOUT_PRESETS: LayoutPreset[] = [
-  { id: 'large', name: '大版', config: { ...DEFAULT_PRESET_LAYOUT, effectiveHeight: 440, effectiveWidth: 285 }, version: 1 },
+  { id: 'large', name: '大版', config: LARGE_PRESET_LAYOUT, version: 1 },
   { id: 'medium', name: '中版', config: DEFAULT_PRESET_LAYOUT, version: 1 },
-  { id: 'small', name: '小版', config: { ...DEFAULT_PRESET_LAYOUT, effectiveHeight: 380, effectiveWidth: 285 }, version: 1 },
+  { id: 'small', name: '小版', config: { ...LARGE_PRESET_LAYOUT, effectiveHeight: 380 }, version: 1 },
 ]
 
 export function pickDefaultLayoutPreset(presets: LayoutPreset[], preferredId?: string): LayoutPreset | undefined {

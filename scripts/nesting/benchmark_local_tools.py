@@ -488,6 +488,7 @@ def main(argv=None):
                      "src-tauri/src/imposition/local_nesting/nest_repeat_portfolio.py",
                      "src-tauri/src/imposition/local_nesting/nest_order_search.py",
                      "src-tauri/src/imposition/local_nesting/nest_combined.py",
+                     "src-tauri/src/imposition/local_nesting/nest_compact.py",
                      "src-tauri/src/imposition/local_nesting/nest_replan.py",
                      "src-tauri/src/imposition/local_nesting/nesting_rust.py",
                      "src-tauri/src/imposition/local_nesting/rust_core/Cargo.toml",

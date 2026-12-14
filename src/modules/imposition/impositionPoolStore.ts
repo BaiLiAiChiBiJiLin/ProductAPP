@@ -4,6 +4,7 @@ import { invoke, storageMode } from '../../services/backend'
 import { autoClassifyPools, hasEnabledPoolRules, hasPoolCategoryRules, normalizePoolRule, type PoolClassificationRule } from './impositionPoolRules'
 import { loadPublicProductConfigs } from '../schematic/services/publicProductOptionService'
 import type { ProductConfig } from '../schematic/services/productConfigService'
+import { listPersistedImpositionTasks } from './impositionTaskApi'
 
 export const POOL_COLOR_OPTIONS = [
   { value: 'blue', label: '浅蓝' }, { value: 'teal', label: '青绿' }, { value: 'violet', label: '淡紫' },
@@ -67,6 +68,12 @@ export function readPools(): ImpositionPool[] {
   const raw = localStorage.getItem(poolStorageKey())
   if (!raw) return POOL_COLORS.slice(0, 3).map((color, index) => ({ id: `pool-${color}`, name: `生产池 ${String.fromCharCode(65 + index)}`, color, imageKeys: [] }))
   return sanitizePools(JSON.parse(raw))
+}
+
+export async function loadConfiguredPools(shared: boolean): Promise<ImpositionPool[]> {
+  if (!shared) return readPools()
+  const response = await invoke<{ pools: unknown }>('load_cloud_pools')
+  return sanitizePools(response.pools)
 }
 
 // A pool owns references, never copies of production assets. Moving/deleting a
@@ -142,13 +149,26 @@ export async function loadPoolRecords(signal: AbortSignal): Promise<ImpositionRe
     page++
   }
   const pending = [...jobs.values()]
+  if (!pending.length || signal.aborted) return []
+  // Partially claimed orders remain pending until their last image is picked up.
+  const tasks = await listPersistedImpositionTasks({ page: 1, pageSize: 1 })
+  const claimed = new Set(tasks?.claimedJobIds)
   const records: ImpositionRecord[] = []
   let cursor = 0
   await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
     while (!signal.aborted && cursor < pending.length) {
       const job = pending[cursor++]
+      const partial = tasks?.partialClaims?.[job.id]
+      if (!partial && claimed.has(job.id)) continue
       const record = await loadImpositionJob(job.id)
-      if (!signal.aborted && (!record.status || record.status === 'pending')) records.push(record)
+      if (signal.aborted || (record.status && record.status !== 'pending')) continue
+      if (!partial) {
+        records.push(record)
+        continue
+      }
+      const taken = new Set(partial)
+      const images = record.images.filter(image => !taken.has(image.id))
+      if (images.length) records.push({ ...record, images, imageCount: images.length })
     }
   }))
   return records.sort((a, b) => b.submittedAt.localeCompare(a.submittedAt) || a.id.localeCompare(b.id))
@@ -171,13 +191,7 @@ export async function autoClassifySubmittedJob(jobId: string): Promise<number> {
   if (!jobId) return 0
   try {
     const mode = await storageMode()
-    let pools: ImpositionPool[]
-    if (mode?.shared) {
-      const response = await invoke<{ pools?: unknown }>('load_cloud_pools')
-      pools = response && Array.isArray(response.pools) ? sanitizePools(response.pools) : []
-    } else {
-      pools = readPools()
-    }
+    const pools = await loadConfiguredPools(Boolean(mode?.shared))
     if (!hasEnabledPoolRules(pools)) return 0
     const products = hasPoolCategoryRules(pools) ? await loadPublicProductConfigs() : []
     const record = await loadImpositionJob(jobId)

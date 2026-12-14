@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { claimJobs, loadAutoPoolBatches, taskPoolId, unclaimedJobs } from './autoImpositionPools'
+import { loadConfiguredPools } from './impositionPoolStore'
 import { storageMode } from '../../services/backend'
 import {
   cancelImpositionIrregular,
@@ -8,7 +10,6 @@ import {
   getImpositionQuantity,
   impositionImageId,
   isImpositionCancelledError,
-  listPendingImpositions,
   loadImpositionGeometry,
   loadImpositionJob,
   packImpositionIrregular,
@@ -82,6 +83,7 @@ export type AutoImpositionTask = {
   finishedAt?: string
   durationMs?: number
   requestId?: string
+  offPage?: boolean
   jobIds: string[]
   newJobIds?: string[]
   jobs: ImpositionJob[]
@@ -157,8 +159,8 @@ let debounceTimer: ReturnType<typeof setTimeout> | undefined
 let syncInFlight: Promise<void> | undefined
 let pendingResync = false
 let initialized = false
-let persistedClaimedJobIds = new Set<string>()
-let latestPendingJobsById = new Map<string, ImpositionJob>()
+let persistedClaims = new Set<string>()
+let refreshGeneration = 0
 let activeExecutionTaskId: string | undefined
 let activeExecutionRunToken: string | undefined
 const detailCache = new Map<string, Partial<AutoImpositionTask>>()
@@ -276,8 +278,8 @@ export function resetAutoImpositionStore() {
   syncInFlight = undefined
   pendingResync = false
   initialized = false
-  persistedClaimedJobIds = new Set()
-  latestPendingJobsById = new Map()
+  persistedClaims = new Set()
+  refreshGeneration++
   activeExecutionTaskId = undefined
   activeExecutionRunToken = undefined
   detailCache.clear()
@@ -331,11 +333,11 @@ export function getRunningAutoImpositionTask(): AutoImpositionTask | undefined {
   return state.tasks.find(task => task.stage === 'running')
 }
 
-export function getClaimedJobIds(tasks = state.tasks): Set<string> {
-  const claimed = new Set<string>(persistedClaimedJobIds)
+export function getTaskClaims(tasks = state.tasks): Set<string> {
+  const claimed = new Set<string>(persistedClaims)
   for (const task of tasks) {
     if (task.stage === 'queued' || task.stage === 'running' || task.stage === 'completed') {
-      task.jobIds.forEach(id => claimed.add(id))
+      claimJobs(claimed, task.jobs)
     }
   }
   return claimed
@@ -457,29 +459,6 @@ function recomputeLocalPagination(tasks: AutoImpositionTask[], current: AutoImpo
   }
 }
 
-/**
- * Fetches all pending imposition jobs (both paid and unpaid) across every page.
- */
-export async function fetchAllPendingJobs(): Promise<ImpositionJob[]> {
-  const pageSize = 100
-  const byId = new Map<string, ImpositionJob>()
-  let page = 1
-  for (let guard = 0; guard < 100; guard++) {
-    const result = await listPendingImpositions({ page, pageSize })
-    for (const record of result.records) {
-      if (record.status === 'pending') {
-        byId.set(record.id, record)
-      }
-    }
-    const fetchedSoFar = (page - 1) * pageSize + result.records.length
-    if (!result.records.length || fetchedSoFar >= result.total) break
-    page += 1
-  }
-  return [...byId.values()]
-}
-
-export const fetchAllPaidPendingJobs = fetchAllPendingJobs
-
 function sumJobImageCount(jobs: ImpositionJob[]): number {
   return jobs.reduce((sum, job) => sum + Math.max(0, job.imageCount || 0), 0)
 }
@@ -498,7 +477,13 @@ function buildSelectedImages(jobs: ImpositionJob[], records: Record<string, Impo
 function dedupeJobs(jobs: ImpositionJob[]): ImpositionJob[] {
   const map = new Map<string, ImpositionJob>()
   for (const job of jobs) {
-    map.set(job.id, latestPendingJobsById.get(job.id) ?? job)
+    const previous = map.get(job.id)
+    if (previous?.poolImageIds && job.poolImageIds) {
+      const poolImageIds = [...new Set([...previous.poolImageIds, ...job.poolImageIds])]
+      map.set(job.id, { ...job, poolImageIds, imageCount: poolImageIds.length })
+    } else {
+      map.set(job.id, job)
+    }
   }
   return [...map.values()]
 }
@@ -556,7 +541,7 @@ function upsertTaskFromDto(dto: ImpositionTaskSummaryDto) {
       ? current.tasks.map(task => task.id === id ? mapped : task)
       : [mapped, ...current.tasks]
     if (mapped.stage === 'queued' || mapped.stage === 'running' || mapped.stage === 'completed') {
-      mapped.jobIds.forEach(jobId => persistedClaimedJobIds.add(jobId))
+      claimJobs(persistedClaims, mapped.jobs)
     }
     return {
       ...current,
@@ -569,9 +554,9 @@ function upsertTaskFromDto(dto: ImpositionTaskSummaryDto) {
 function refreshPendingAlertTarget() {
   setState(current => {
     if (!current.pendingAlert) return current
-    const running = current.tasks.find(task => task.stage === 'running')
-    const claimed = getClaimedJobIds(current.tasks)
-    const remaining = current.pendingAlert.jobs.filter(job => !claimed.has(job.id))
+    const running = current.tasks.find(task => task.stage === 'running' && task.id === current.pendingAlert?.targetRunningTaskId)
+    const claimed = getTaskClaims(current.tasks)
+    const remaining = unclaimedJobs(current.pendingAlert.jobs, claimed)
     if (!remaining.length) {
       return { ...current, pendingAlert: undefined }
     }
@@ -592,21 +577,42 @@ function refreshPendingAlertTarget() {
  * with the global claimed-job set across all pages.
  */
 export async function refreshImpositionTasksPage(page = state.pagination.page, pageSize = state.pagination.pageSize): Promise<boolean> {
+  const generation = ++refreshGeneration
   setState(current => ({ ...current, loadingTasks: true }))
   try {
     const result = await listPersistedImpositionTasks({ page, pageSize })
+    if (generation !== refreshGeneration) return false
     if (!result || !Array.isArray(result.records)) {
       setState(current => ({ ...current, loadingTasks: false }))
       return false
     }
-    persistedClaimedJobIds = new Set(result.claimedJobIds ?? [])
+    // Queue execution must survive page changes and more pools than one page.
+    const queued = result.records.filter(task => task.stage === 'queued')
+    const extra: ImpositionTaskSummaryDto[] = []
+    for (let index = 1; queued.length < result.queuedCount && index <= Math.ceil(result.total / result.pageSize); index++) {
+      if (index === result.page) continue
+      const other = await listPersistedImpositionTasks({ page: index, pageSize: result.pageSize })
+      if (generation !== refreshGeneration) return false
+      for (const task of other.records) {
+        if (task.stage !== 'queued') continue
+        queued.push(task)
+        if (task.workerId === state.workerId) extra.push(task)
+      }
+    }
+    persistedClaims = new Set(result.claimedJobIds ?? [])
+    for (const [jobId, imageIds] of Object.entries(result.partialClaims ?? {})) {
+      persistedClaims.delete(jobId)
+      for (const id of imageIds) persistedClaims.add(impositionImageId(jobId, id))
+    }
     setState(current => {
       const existingById = new Map(current.tasks.map(task => [task.id, task]))
       const mapped = result.records.map(dto => dtoToTask(dto, existingById.get(taskIdFromDb(dto.id))))
-      // Keep any in-flight local running task visible even if pagination moved past page 1.
+      for (const dto of extra) {
+        if (!mapped.some(task => task.dbId === dto.id)) mapped.push({ ...dtoToTask(dto), offPage: true })
+      }
       const localRunning = activeExecutionTaskId ? existingById.get(activeExecutionTaskId) : undefined
-      if (localRunning && !mapped.some(item => item.id === localRunning.id) && page === 1) {
-        mapped.unshift(localRunning)
+      if (localRunning && !mapped.some(item => item.id === localRunning.id)) {
+        mapped.unshift({ ...localRunning, offPage: true })
       }
       return {
         ...current,
@@ -626,6 +632,7 @@ export async function refreshImpositionTasksPage(page = state.pagination.page, p
     refreshPendingAlertTarget()
     return true
   } catch (reason) {
+    if (generation !== refreshGeneration) return false
     const message = reason instanceof Error ? reason.message : String(reason)
     setState(current => ({
       ...current,
@@ -708,7 +715,7 @@ async function extractGeometries(
 }
 
 function pumpQueue() {
-  if (activeExecutionTaskId) return
+  if (activeExecutionTaskId || !state.autoEnabled) return
   const ownWorker = state.workerId
   const candidates = state.tasks.filter(
     task => task.stage === 'queued' && (!task.workerId || task.workerId === ownWorker),
@@ -717,6 +724,12 @@ function pumpQueue() {
     ?? [...candidates].sort((a, b) => a.queueNumber - b.queueNumber)[0]
   if (!nextTask) {
     refreshPendingAlertTarget()
+    return
+  }
+  if (!taskPoolId(nextTask.jobs)) {
+    // Release legacy queued whole-order claims without ever sending them to the solver.
+    cancelAutoImpositionTask(nextTask.id)
+    queueMicrotask(pumpQueue)
     return
   }
   void executeTask(nextTask.id)
@@ -780,8 +793,8 @@ async function executeTask(taskId: string) {
           clearError: true,
         })
         if (updated) upsertTaskFromDto(updated)
-      } catch {
-        // Continue if persistence is mocked out in tests.
+      } catch (reason) {
+        if (isTauri()) throw reason
       }
     }
     refreshPendingAlertTarget()
@@ -822,12 +835,18 @@ async function executeTask(taskId: string) {
       ? await loadParentHydratedTask(runningSnapshot.sourceTaskId)
       : undefined
     const parentBasePlan = parentTask?.plansByObjective?.[AUTO_IMPOSITION_DEFAULT_OBJECTIVE] ?? parentTask?.plan
-    const canAppendFromParent = Boolean(parentTask && parentTask.stage === 'completed' && parentBasePlan)
+    const canAppendFromParent = Boolean(parentTask && parentTask.stage === 'completed' && parentBasePlan
+      && taskPoolId(parentTask.jobs) === taskPoolId(runningSnapshot.jobs))
 
     const targetJobsToLoad = canAppendFromParent && runningSnapshot.newJobIds?.length
       ? runningSnapshot.jobs.filter(job => runningSnapshot.newJobIds!.includes(job.id))
       : runningSnapshot.jobs
 
+    // Pool membership can change while this task waits behind another pool.
+    const pools = await loadConfiguredPools((await storageMode()).shared)
+    const poolId = taskPoolId(runningSnapshot.jobs)
+    const pool = pools.find(item => item.id === poolId)
+    const currentKeys = new Set(pool?.imageKeys)
     const loadedRecords: Record<string, ImpositionRecord> = {}
     const validNewJobs: ImpositionJob[] = []
     for (const job of targetJobsToLoad) {
@@ -835,29 +854,34 @@ async function executeTask(taskId: string) {
       try {
         const record = await loadImpositionJob(job.id)
         if (record.status === 'pending' || record.status === 'imposing') {
-          loadedRecords[job.id] = record
+          const ids = new Set(job.poolImageIds)
+          const images = record.images.filter(image =>
+            ids.has(image.id) && currentKeys.has(impositionImageId(job.id, image.id)),
+          )
+          if (!images.length) continue
+          const { images: allImages, ...summary } = record
+          loadedRecords[job.id] = { ...summary, images, imageCount: images.length }
           validNewJobs.push({
-            id: record.id,
-            sourceReviewId: record.sourceReviewId,
-            customerName: record.customerName,
-            output: record.output,
-            submittedAt: record.submittedAt,
-            paymentStatus: record.paymentStatus,
-            status: record.status,
-            imageCount: record.images.length,
+            ...summary,
+            poolId: job.poolId,
+            poolName: job.poolName,
+            poolImageIds: images.map(image => image.id),
+            sourceImageCount: allImages.length,
+            imageCount: images.length,
           })
         }
-      } catch {
-        // Order may have been returned to review or deleted while queued; skip gracefully.
+      } catch (reason) {
+        // A read failure must not turn an incomplete selection into a successful task.
+        throw new Error(`读取池内订单 ${job.id} 失败：${String(reason)}`)
       }
     }
 
     if (isStaleOrCancelled()) return
 
-    if (!validNewJobs.length && !canAppendFromParent) {
+    if (!validNewJobs.length) {
       const finishedAt = new Date().toISOString()
       const durationMs = Math.max(0, Date.now() - startedAtMs)
-      const notice = '排队期间订单已被退回或移除，任务自动取消'
+      const notice = '原拼版池已无本次可用图片，任务自动取消'
       updateTask(taskId, task => ({
         ...task,
         stage: 'cancelled',
@@ -895,7 +919,10 @@ async function executeTask(taskId: string) {
       const mergedJobs = dedupeJobs([...parentTask.jobs, ...validNewJobs])
       const mergedSelectedByJob: Record<string, string[]> = { ...parentTask.selectedByJob }
       for (const job of validNewJobs) {
-        mergedSelectedByJob[job.id] = (loadedRecords[job.id]?.images ?? []).map(image => image.id)
+        const previous = parentTask.records[job.id]?.images ?? []
+        const images = [...previous, ...loadedRecords[job.id].images]
+        mergedRecords[job.id] = { ...loadedRecords[job.id], images, imageCount: images.length }
+        mergedSelectedByJob[job.id] = images.map(image => image.id)
       }
 
       const combinedBaseImages = buildSelectedImages(mergedJobs, mergedRecords, mergedSelectedByJob)
@@ -1410,6 +1437,7 @@ async function createAndEnqueueTask(params: {
   cancelTaskIds?: number[]
   cancelNotice?: string
 }): Promise<AutoImpositionTask | undefined> {
+  if (!taskPoolId(params.jobs)) return undefined
   const deduped = dedupeJobs(params.jobs)
   const jobIds = deduped.map(job => job.id)
   try {
@@ -1462,64 +1490,42 @@ async function createAndEnqueueTask(params: {
   return localTask
 }
 
-function handleDebouncedUnclaimedJobs() {
-  debounceTimer = undefined
+async function dispatchPoolBatches(batches: ImpositionJob[][]) {
   if (!state.autoEnabled) return
-  const claimed = getClaimedJobIds()
-  const unclaimed = [...latestPendingJobsById.values()].filter(job => !claimed.has(job.id))
-  if (!unclaimed.length) {
-    setState(current => current.pendingAlert ? { ...current, pendingAlert: undefined } : current)
-    return
-  }
-
-  const runningTask = state.tasks.find(task => task.stage === 'running')
-  const hasQueued = state.tasks.some(task => task.stage === 'queued' && (!task.workerId || task.workerId === state.workerId))
-
-  if (runningTask) {
-    setState(current => {
-      const previousIds = new Set(current.pendingAlert?.jobs.map(job => job.id) ?? [])
-      const hasBrandNewOrder = unclaimed.some(job => !previousIds.has(job.id))
-      return {
-        ...current,
-        pendingAlert: {
-          jobs: unclaimed,
-          detectedAt: current.pendingAlert?.detectedAt ?? Date.now(),
-          dismissed: hasBrandNewOrder ? false : (current.pendingAlert?.dismissed ?? false),
-          targetRunningTaskId: runningTask.id,
-          targetRunningQueueNumber: runningTask.queueNumber,
-        },
+  pumpQueue()
+  const running = state.tasks.find(task => task.id === activeExecutionTaskId && task.stage === 'running')
+  const previous = state.pendingAlert
+  let alert: PendingNewOrdersAlert | undefined
+  for (const batch of batches) {
+    if (!state.autoEnabled) return
+    const jobs = unclaimedJobs(batch, getTaskClaims())
+    if (!jobs.length) continue
+    const samePool = running && taskPoolId(running.jobs) === jobs[0].poolId
+    const existing = previous?.jobs[0]?.poolId === jobs[0].poolId ? previous : undefined
+    // A second slice of the same order must queue separately from its parent.
+    const overlaps = running?.jobs.some(parent => jobs.some(job => job.id === parent.id))
+    if ((samePool && !overlaps) || (existing && !running)) {
+      alert = {
+        jobs,
+        detectedAt: existing?.detectedAt ?? Date.now(),
+        dismissed: Boolean(existing?.dismissed && jobs.every(job => existing.jobs.some(old => old.id === job.id))),
+        targetRunningTaskId: running?.id,
+        targetRunningQueueNumber: running?.queueNumber,
       }
-    })
-    return
-  }
-
-  if (state.pendingAlert) {
-    setState(current => ({
-      ...current,
-      pendingAlert: current.pendingAlert ? {
-        ...current.pendingAlert,
-        jobs: unclaimed,
-        targetRunningTaskId: undefined,
-        targetRunningQueueNumber: undefined,
-      } : undefined,
-    }))
-    return
-  }
-
-  if (hasQueued) {
-    pumpQueue()
-    return
-  }
-
-  void createAndEnqueueTask({ mode: 'normal', jobs: unclaimed }).then(task => {
-    if (!task) return
-    pushNotification({
+      continue
+    }
+    const task = await createAndEnqueueTask({ mode: 'normal', jobs })
+    if (task) pushNotification({
       kind: 'info',
-      title: `已自动启动拼版任务 #${task.queueNumber}`,
-      detail: `检测到 ${unclaimed.length} 个新的待拼版订单（共 ${task.baseImageCount} 张图片）`,
+      title: `已加入拼版任务 #${task.queueNumber}`,
+      detail: `${jobs[0].poolName} · ${task.baseImageCount} 张图片`,
       taskId: task.id,
     })
-  })
+  }
+  if (state.autoEnabled) {
+    setState(current => ({ ...current, pendingAlert: alert }))
+    refreshPendingAlertTarget()
+  }
 }
 
 export async function syncAutoImpositionOrders(options?: { immediate?: boolean }): Promise<void> {
@@ -1527,49 +1533,22 @@ export async function syncAutoImpositionOrders(options?: { immediate?: boolean }
     pendingResync = true
     return syncInFlight
   }
+  if (debounceTimer !== undefined) clearTimeout(debounceTimer)
+  if (state.autoEnabled && !options?.immediate && debounceMs > 0) {
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined
+      void syncAutoImpositionOrders({ immediate: true })
+    }, debounceMs)
+    return
+  }
   syncInFlight = (async () => {
     try {
-      // Refresh persisted task summaries & claimed jobs from DB first so we stay in sync across PCs.
-      await refreshImpositionTasksPage(state.pagination.page, state.pagination.pageSize)
-      if (!state.autoEnabled) return
-
-      const pendingJobs = await fetchAllPendingJobs()
-      latestPendingJobsById = new Map(pendingJobs.map(job => [job.id, job]))
-      const claimed = getClaimedJobIds()
-      const unclaimed = pendingJobs.filter(job => !claimed.has(job.id))
-
-      if (!unclaimed.length) {
-        if (debounceTimer !== undefined) {
-          clearTimeout(debounceTimer)
-          debounceTimer = undefined
-        }
-        if (state.pendingAlert) {
-          setState(current => ({ ...current, pendingAlert: undefined }))
-        }
-        return
-      }
-
-      const runningTask = state.tasks.find(task => task.stage === 'running')
-      if (runningTask && state.pendingAlert) {
-        handleDebouncedUnclaimedJobs()
-        return
-      }
-
-      if (options?.immediate || debounceMs <= 0) {
-        if (debounceTimer !== undefined) {
-          clearTimeout(debounceTimer)
-          debounceTimer = undefined
-        }
-        handleDebouncedUnclaimedJobs()
-        return
-      }
-
-      if (debounceTimer !== undefined) clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(() => {
-        handleDebouncedUnclaimedJobs()
-      }, debounceMs)
-    } catch {
-      // Ignore transient poll errors; next sync cycle will retry.
+      const refreshed = await refreshImpositionTasksPage(state.pagination.page, state.pagination.pageSize)
+      if (!state.autoEnabled || (!refreshed && isTauri())) return
+      const batches = await loadAutoPoolBatches(getTaskClaims())
+      await dispatchPoolBatches(batches)
+    } catch (reason) {
+      setState(current => ({ ...current, storageError: `读取拼版池失败：${String(reason)}` }))
     } finally {
       syncInFlight = undefined
       if (pendingResync) {
@@ -1585,8 +1564,10 @@ export function resolvePendingAlert(action: PendingAlertAction) {
   const alert = state.pendingAlert
   if (!alert || !alert.jobs.length) return
 
-  const runningTask = state.tasks.find(task => task.stage === 'running')
-  const incomingJobs = dedupeJobs(alert.jobs)
+  const runningTask = state.tasks.find(task => task.stage === 'running' && task.id === alert.targetRunningTaskId
+    && taskPoolId(task.jobs) === taskPoolId(alert.jobs))
+  const incomingJobs = unclaimedJobs(alert.jobs, getTaskClaims())
+  if (!incomingJobs.length || !state.autoEnabled) return
 
   if (action === 'start' || (!runningTask && action === 'continue')) {
     setState(current => ({ ...current, pendingAlert: undefined }))
@@ -1631,25 +1612,24 @@ export function resolvePendingAlert(action: PendingAlertAction) {
       const mergedJobs = dedupeJobs([...existingWaitingAppend.jobs, ...incomingJobs])
       const mergedIds = mergedJobs.map(job => job.id)
       const mergedBaseCount = sumJobImageCount(mergedJobs)
-      setState(current => ({
-        ...current,
-        pendingAlert: undefined,
-        tasks: current.tasks.map(task => task.id === existingWaitingAppend.id ? {
-          ...task,
-          jobs: mergedJobs,
-          jobIds: mergedIds,
-          newJobIds: mergedIds,
-          baseImageCount: mergedBaseCount,
-        } : task),
-      }))
+      setState(current => ({ ...current, pendingAlert: undefined }))
       if (existingWaitingAppend.dbId != null) {
         void mergePersistedAppendTask({
           taskId: existingWaitingAppend.dbId,
           jobs: mergedJobs,
           newJobIds: mergedIds,
           baseImageCount: mergedBaseCount,
-        }).then(dto => { if (dto) upsertTaskFromDto(dto) }).catch(() => {})
+        }).then(dto => {
+          if (dto) upsertTaskFromDto(dto)
+        }).catch(reason => {
+          pushNotification({ kind: 'error', title: '追加拼版池图片失败', detail: String(reason) })
+          void syncAutoImpositionOrders()
+        })
+        return
       }
+      updateTask(existingWaitingAppend.id, task => ({
+        ...task, jobs: mergedJobs, jobIds: mergedIds, newJobIds: mergedIds, baseImageCount: mergedBaseCount,
+      }))
       pushNotification({
         kind: 'info',
         title: `已合并入等待追加任务 #${existingWaitingAppend.queueNumber}`,
@@ -1709,7 +1689,7 @@ export function resolvePendingAlert(action: PendingAlertAction) {
 
   // Optimistically mark cancelled locally and release their jobIds immediately.
   for (const job of [...runningTask.jobs, ...dependentAppends.flatMap(t => t.jobs)]) {
-    persistedClaimedJobIds.delete(job.id)
+    for (const id of job.poolImageIds ?? []) persistedClaims.delete(impositionImageId(job.id, id))
   }
   setState(current => ({
     ...current,
@@ -1755,7 +1735,9 @@ export function cancelAutoImpositionTask(taskId: string) {
     activeExecutionTaskId = undefined
     activeExecutionRunToken = undefined
   }
-  target.jobIds.forEach(jobId => persistedClaimedJobIds.delete(jobId))
+  const released = new Set<string>()
+  claimJobs(released, target.jobs)
+  released.forEach(key => persistedClaims.delete(key))
 
   updateTask(taskId, task => ({
     ...task,
@@ -1780,7 +1762,23 @@ export function cancelAutoImpositionTask(taskId: string) {
 
 export function retryAutoImpositionTask(taskId: string) {
   const target = state.tasks.find(task => task.id === taskId)
-  if (!target || target.stage !== 'failed') return
+  if (!target || target.stage !== 'failed' || !taskPoolId(target.jobs)) return
+  if (target.dbId != null) {
+    void updatePersistedTaskStatus({
+      taskId: target.dbId,
+      stage: 'queued',
+      workerId: state.workerId,
+      clearError: true,
+      clearTiming: true,
+    }).then(dto => {
+      if (dto) upsertTaskFromDto(dto)
+      pumpQueue()
+    }).catch(reason => {
+      pushNotification({ kind: 'error', title: '重试拼版任务失败', detail: String(reason) })
+      void refreshImpositionTasksPage()
+    })
+    return
+  }
   updateTask(taskId, task => ({
     ...task,
     workerId: state.workerId,
@@ -1791,16 +1789,6 @@ export function retryAutoImpositionTask(taskId: string) {
     error: undefined,
     progress: undefined,
   }))
-  if (target.dbId != null) {
-    void updatePersistedTaskStatus({
-      taskId: target.dbId,
-      stage: 'queued',
-      workerId: state.workerId,
-      clearError: true,
-      clearTiming: true,
-    }).then(dto => { if (dto) upsertTaskFromDto(dto); pumpQueue() }).catch(() => { pumpQueue() })
-    return
-  }
   pumpQueue()
 }
 

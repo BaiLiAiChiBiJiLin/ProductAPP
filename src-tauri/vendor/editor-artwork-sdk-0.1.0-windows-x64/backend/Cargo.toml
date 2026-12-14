@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/cdr-domain", "crates/cdr-raster", "crates/cdr-processing"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"

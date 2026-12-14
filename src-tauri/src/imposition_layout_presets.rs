@@ -82,6 +82,7 @@ fn medium_preset() -> LayoutPreset {
         config: LayoutConfig {
             effective_height: 440.0,
             effective_width: 277.0,
+            effective_right: 13.0,
             ..large_config()
         },
         version: 1,
@@ -125,6 +126,22 @@ fn ensure_medium_preset(presets: &mut Vec<LayoutPreset>) -> bool {
         .map(|index| index + 1)
         .unwrap_or(0);
     presets.insert(position, medium_preset());
+    true
+}
+
+fn align_legacy_medium_preset(presets: &mut [LayoutPreset]) -> bool {
+    let Some(preset) = presets.iter_mut().find(|preset| preset.id == "medium") else {
+        return false;
+    };
+    let corrected = medium_preset();
+    let mut legacy = corrected.clone();
+    legacy.config.effective_right = 5.0;
+    legacy.config._legacy_spacing = preset.config._legacy_spacing;
+    if *preset != legacy {
+        return false;
+    }
+    preset.config = corrected.config;
+    preset.version += 1;
     true
 }
 
@@ -305,7 +322,7 @@ fn execute_local(
         )
         .map_err(error)?
         > 0;
-    let mut dirty = false;
+    let mut dirty = align_legacy_medium_preset(&mut presets);
     if !migrated {
         if ensure_medium_preset(&mut presets) {
             dirty = true;
@@ -408,7 +425,9 @@ fn execute_cloud(
         None
     };
     let mut presets = decode(&payload)?;
-    if update_catalog(&mut presets, operation, fresh_id)? {
+    let aligned = align_legacy_medium_preset(&mut presets);
+    let updated = update_catalog(&mut presets, operation, fresh_id)?;
+    if aligned || updated {
         tx.exec_drop(
             "UPDATE pf_imposition_layout_presets SET payload=? WHERE id=1",
             (serde_json::to_string(&presets).map_err(error)?,),
@@ -484,6 +503,7 @@ mod tests {
         assert_eq!(first.presets, defaults());
         let mut expected_medium = first.presets[0].config.clone();
         expected_medium.effective_width = 277.0;
+        expected_medium.effective_right = 13.0;
         assert_eq!(first.presets[1].config, expected_medium);
         let mut expected_small = first.presets[0].config.clone();
         expected_small.effective_height = 380.0;
@@ -564,6 +584,37 @@ mod tests {
                 .unwrap()
                 .presets,
             legacy
+        );
+    }
+
+    #[test]
+    fn legacy_medium_alignment_preserves_customized_presets() {
+        let mut legacy = defaults();
+        legacy[1].config.effective_right = 5.0;
+        let mut customized = legacy.clone();
+        customized[1].version += 1;
+        assert!(!align_legacy_medium_preset(&mut customized));
+        assert_eq!(customized[1].config.effective_right, 5.0);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        execute_local(&mut conn, Operation::List, true).unwrap();
+        conn.execute(
+            "UPDATE imposition_layout_presets SET payload=?1 WHERE id=1",
+            [serde_json::to_string(&legacy).unwrap()],
+        )
+        .unwrap();
+        let aligned = execute_local(&mut conn, Operation::List, false)
+            .unwrap()
+            .presets;
+        assert_eq!(aligned[0], legacy[0]);
+        assert_eq!(aligned[1].config, medium_preset().config);
+        assert_eq!(aligned[1].version, 2);
+        assert_eq!(aligned[2], legacy[2]);
+        assert_eq!(
+            execute_local(&mut conn, Operation::List, false)
+                .unwrap()
+                .presets,
+            aligned
         );
     }
 

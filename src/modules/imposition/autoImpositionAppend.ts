@@ -379,12 +379,35 @@ async function repackSplitGroup(
   if (!newCopies.length) return { pages, result: undefined, tail: undefined }
   const lastBoard = pages[tailIndex]
   const oldCopies = lastBoard && utilization(lastBoard) < threshold ? lastBoard : []
-  const result = await solveTailPool(request, getTailRepackCopies(oldCopies, newCopies), polygons, solve)
+  const pools = getTailRepackCopies(oldCopies, newCopies)
+  let result = await solveTailPool(request, pools, polygons, solve)
   if (!result) return { pages, result, tail: undefined }
   const placed = new Set(result.pages.flatMap(page => page.map(item => item.image.id)))
   if (oldCopies.some(item => !placed.has(item.image.id))) throw new Error('追加重排未保留原有图元')
 
   const newIds = new Set(newCopies.map(image => image.id))
+  const oldIds = new Set(oldCopies.map(item => item.image.id))
+  const hasMixedPage = result.pages.some(page => page.some(item => oldIds.has(item.image.id))
+    && page.some(item => newIds.has(item.image.id)))
+  if (oldCopies.length && result.pages.length > 1) {
+    // Probe the occupied board even when the joint solve already mixed the artwork.
+    const seed = hasMixedPage ? orderRepackedPages(result.pages, utilization)[0] : oldCopies
+    const fixed = seed.map(item => ({
+      sourceId: item.image.sourceImageId ?? baseImageId(item.image.id),
+      xMm: item.x, yMm: item.y, rotationDeg: item.rotation ?? 0,
+    }))
+    try {
+      const filled = await solveTailPool({ ...request, appendBoards: [fixed] }, pools, polygons, solve)
+      const filledIds = new Set(filled?.pages.flatMap(page => page.map(item => item.image.id)))
+      if (filled && filled.pages.length <= result.pages.length
+        && result.pages.every(page => page.every(item => filledIds.has(item.image.id)))
+        && (filled.pages[0]?.length ?? 0) > seed.length) {
+        result = filled
+      }
+    } catch {
+      // Seeded search is optional. Keep the validated joint plan on failure.
+    }
+  }
   const ordered = orderRepackedPages(result.pages, utilization)
   const repacked = oldCopies.length > 0
   const updated = [...pages]

@@ -30,6 +30,7 @@ mod imposition_layout_presets;
 mod imposition_tasks;
 mod local_api;
 mod local_sync_state;
+mod order_image_edit;
 mod product_config_cache;
 mod production_imposition;
 mod public_product_options;
@@ -906,6 +907,17 @@ async fn import_assets(
     mode: String,
     request_id: String,
 ) -> Result<Vec<Asset>, String> {
+    import_assets_from_path(app, path, product_id, mode, request_id, false).await
+}
+
+async fn import_assets_from_path(
+    app: tauri::AppHandle,
+    path: String,
+    product_id: String,
+    mode: String,
+    request_id: String,
+    metadata_only: bool,
+) -> Result<Vec<Asset>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source_path = PathBuf::from(&path);
         let compact_events = fs::metadata(&source_path)
@@ -919,6 +931,7 @@ async fn import_assets(
         let pending_for_callback = Arc::clone(&pending_assets);
         let delivery_error = Mutex::new(None::<String>);
         let assets = assets::import_with_stage(&source_path, &product_id, &mode, &request_id, |phase, completed, total| {
+            if metadata_only { return; }
             let _ = app.emit("import-progress", ImportProgress { request_id: request_id.clone(), phase: phase.to_owned(), completed, total });
         }, |asset| {
             let temp_path = temp_dir.join(format!("{}.svg", safe_asset_file_name(&asset.id)));
@@ -926,6 +939,8 @@ async fn import_assets(
                 *delivery_error.lock().unwrap() = Some(format!("临时图片写入失败：{error}"));
                 return;
             }
+            // Editor batches consume the returned manifest directly, without another IPC copy.
+            if metadata_only { return; }
             // For large imports the complete artwork is already on disk. Build
             // the event payload from a compact clone directly instead of
             // cloning the large SVG and then clearing it, which briefly doubles
@@ -1622,6 +1637,20 @@ async fn export_pdf_sources(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let image_edit_only = order_image_edit::standalone_requested();
+    let mut context = tauri::generate_context!();
+    if image_edit_only {
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            window.url = tauri::WebviewUrl::App("image-edit.html".into());
+            window.title = "订单图片编辑 · PrintFlow".into();
+        }
+    }
     // Keep development logs beside the executable; the managed Windows profile
     // may deny writes to the OS log directory even when app data is readable.
     let log_dir = std::env::current_dir()
@@ -1630,6 +1659,7 @@ pub fn run() {
     let _ = fs::create_dir_all(&log_dir);
     tauri::Builder::default()
         .manage(local_sync_state::SyncWrites::default())
+        .manage(order_image_edit::Workspace::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1644,7 +1674,10 @@ pub fn run() {
                 ])
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
+            if image_edit_only {
+                return Ok(());
+            }
             let diagnostic_root = project_data_dir();
             let diagnostic_version = app.package_info().version.to_string();
             tauri::async_runtime::spawn_blocking(move || {
@@ -1691,6 +1724,12 @@ pub fn run() {
             local_sync_state::append_local_sync_write,
             local_sync_state::commit_local_sync_write,
             local_sync_state::abort_local_sync_write,
+            order_image_edit::import_order_artwork,
+            order_image_edit::load_order_artwork_preview,
+            order_image_edit::remove_order_artworks,
+            order_image_edit::process_order_artwork,
+            order_image_edit::export_order_artwork,
+            order_image_edit::import_order_artwork_svg,
             staged_artwork::write_export_resource_chunk,
             schematic_review::load_schematic_review_resource,
             schematic_review::save_schematic_review,
@@ -1767,6 +1806,11 @@ pub fn run() {
             acrylic_cam_io::read_acrylic_cam_file,
             coreldraw::open_with_coreldraw
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                order_image_edit::close_workspace(app);
+            }
+        });
 }

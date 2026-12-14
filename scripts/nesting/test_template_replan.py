@@ -81,6 +81,18 @@ class TemplateReplanTests(unittest.TestCase):
         self.assertAlmostEqual(repacked['utilization'], 29 / 32)
         self.assertAlmostEqual(fixed['utilization'], 29 / 64)
 
+    def test_fixed_mixed_board_can_receive_more_copies_of_an_already_placed_artwork(self):
+        request = job(40, 40)
+        request.pop('templateRepack')
+        request['items'] = [item('anchor', 1, 17, 17), item('shared', 2, 17, 17)]
+        request['appendBoards'] = [[placed('anchor', 0, 0), placed('shared', 21, 0)]]
+        result = self.solve(request)
+        self.assertEqual(result['sheetsUsed'], 1)
+        self.assertEqual(result['unplaced'], [])
+        self.assertEqual(Counter(source_id(p) for p in result['placements']), {'anchor': 1, 'shared': 2})
+        added = next(p for p in result['placements'] if p['id'] == 'shared#qt-2')
+        self.assertGreaterEqual(added['yMm'], 20)
+
     def verify(self, request, result):
         expected = {entry['id']: entry['quantity'] for entry in request['items']}
         self.assertEqual(Counter(source_id(p) for p in result['placements']), expected)

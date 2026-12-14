@@ -2,11 +2,31 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import type { Asset } from '../../../model'
+import type { ArtworkBatch } from '../../image-edit/types'
 export type ImportPhase = 'parse' | 'generate'
 export type ImportProgress = { phase: ImportPhase; completed: number; total: number }
 
-export async function importAssets(onProgress?: (progress: ImportProgress) => void, onAssets?: (assets: Asset[]) => void, selectedPath?: string): Promise<Asset[]> {
+export async function importAssets(onProgress?: (progress: ImportProgress) => void, onAssets?: (assets: Asset[]) => void, selectedPath?: string | ArtworkBatch): Promise<Asset[]> {
   if (!isTauri()) throw new Error('请在 Tauri 桌面窗口中导入文件')
+  if (typeof selectedPath === 'object') {
+    const { items, onResult } = selectedPath
+    const assets: Asset[] = []
+    // Serialize full-size jobs to bound peak memory. The batch owner persists once.
+    onProgress?.({ phase: 'generate', completed: 0, total: items.length })
+    for (const [index, request] of items.entries()) {
+      let failure: string | undefined
+      try {
+        const batch = await invoke<Asset[]>('import_order_artwork_svg', { ...request, requestId: crypto.randomUUID() })
+        if (!batch.length) throw new Error('图稿中没有可导入的内容')
+        assets.push(...batch)
+      } catch (error) {
+        failure = String(error) || '原图处理失败'
+      }
+      onResult(request.sourceRevision, failure)
+      onProgress?.({ phase: 'generate', completed: index + 1, total: items.length })
+    }
+    return assets
+  }
   const path = selectedPath ?? await open({ multiple: false, filters: [{ name: 'SVG 图片', extensions: ['svg'] }] })
   if (!path || Array.isArray(path)) return []
   if (!/\.svg$/i.test(path)) throw new Error('仅支持 SVG 文件')

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Image as KonvaImage, Layer, Path, Rect, Shape, Stage, Text, Transformer } from 'react-konva'
 import type Konva from 'konva'
-import { bounds, isValidPlacement, polygonArea, SpatialIndex, type PackedImpositionItem, type Point } from './impositionGeometry'
+import { bounds, isValidPlacement, polygonArea, sourcePolygon, SpatialIndex, type PackedImpositionItem, type Point } from './impositionGeometry'
 export type { PackedImpositionItem } from './impositionGeometry'
 import { groupRepeatedPackingPages } from './packingAlgorithms'
 import { constrainRotation } from './impositionRotation'
@@ -22,13 +22,34 @@ function useSourceImage(store: ImpositionCanvasImages, path: string | undefined,
 type ResolvedMove = { valid: boolean; pageIndex: number; item: PackedImpositionItem; stagePosition: Point }
 type DragTransaction = { itemId: string; sourcePageIndex: number; original: PackedImpositionItem; lastValid: ResolvedMove; lastStagePosition: Point }
 
-function CanvasImage({ item, source, path, imageStore, previewEdge, scale, editable, onSelect, onDragStart, onDragMove, onDragEnd, onTransformStart, onTransform, onTransformEnd, nodeRef }: { item: PackedImpositionItem; source?: string; path?: string; imageStore: ImpositionCanvasImages; previewEdge: number; scale: number; editable: boolean; onSelect: () => void; onDragStart: (node: Konva.Image) => void; onDragMove: (node: Konva.Image) => ResolvedMove; onDragEnd: (node: Konva.Image) => void; onTransformStart: (node: Konva.Image) => void; onTransform: (node: Konva.Image) => void; onTransformEnd: (node: Konva.Image) => void; nodeRef: (node: Konva.Image | null) => void }) {
+function CanvasImage({ item, selected, source, path, imageStore, previewEdge, scale, editable, onSelect, onDragStart, onDragMove, onDragEnd, onTransformStart, onTransform, onTransformEnd, nodeRef }: { item: PackedImpositionItem; selected: boolean; source?: string; path?: string; imageStore: ImpositionCanvasImages; previewEdge: number; scale: number; editable: boolean; onSelect: () => void; onDragStart: (node: Konva.Image) => void; onDragMove: (node: Konva.Image) => ResolvedMove; onDragEnd: (node: Konva.Image) => void; onTransformStart: (node: Konva.Image) => void; onTransform: (node: Konva.Image) => void; onTransformEnd: (node: Konva.Image) => void; nodeRef: (node: Konva.Image | null) => void }) {
   const image = useSourceImage(imageStore, path, source, previewEdge)
   const rotation = item.rotation ?? 0
   const visual = bounds(item, rotation, 0, 0)
   const lastValidPosition = useRef<Point>({ x: 0, y: 0 })
   const restore = (node: Konva.Image) => node.absolutePosition(lastValidPosition.current)
+  // Use the same local coordinates as collision detection. Konva applies the
+  // node's translation and rotation to both paths, including during a drag.
+  const traceOutline = (context: Konva.Context) => {
+    const points = sourcePolygon(item)
+    context.beginPath()
+    context.moveTo(points[0][0] * scale, points[0][1] * scale)
+    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0] * scale, points[i][1] * scale)
+    context.closePath()
+  }
   return <KonvaImage ref={nodeRef} id={item.image.id} image={image} x={(item.x + (visual.right - visual.left) / 2) * scale} y={(item.y + (visual.bottom - visual.top) / 2) * scale} width={item.width * scale} height={item.height * scale} offsetX={item.width * scale / 2} offsetY={item.height * scale / 2} rotation={rotation} perfectDrawEnabled={false} draggable={editable}
+    hitFunc={(item.polygon?.length ?? 0) >= 3 ? (context, shape) => {
+      traceOutline(context)
+      context.fillStrokeShape(shape)
+    } : undefined}
+    sceneFunc={selected ? (context, shape) => {
+      if (image) context.drawImage(image, 0, 0, shape.width(), shape.height())
+      traceOutline(context)
+      context.setAttr('lineJoin', 'round')
+      context.setAttr('strokeStyle', '#2563eb')
+      context.setAttr('lineWidth', 1)
+      context.stroke()
+    } : undefined}
     onClick={event => { event.cancelBubble = true; onSelect() }}
     onDragStart={editable ? event => { const node = event.target as Konva.Image; node.getParent()?.moveToTop(); lastValidPosition.current = node.absolutePosition(); onDragStart(node) } : undefined}
     onDragMove={editable ? event => { const node = event.target as Konva.Image; const result = onDragMove(node); if (result.valid) { node.absolutePosition(result.stagePosition); lastValidPosition.current = result.stagePosition } else restore(node) } : undefined}
@@ -107,11 +128,12 @@ export default function ImpositionKonvaCanvas(props: Props & BoardLabelProps) {
   const gap = 24
   const pageWidth = boardWidth * boardScale
   const pageHeight = boardHeight * boardScale
-  const labelX = effectiveX * boardScale / 2
+  const labelCenterX = holeLeft + holeSize / 2
+  const labelX = labelCenterX * boardScale
   const labelY = (holeStart + (holeSize + holePitch) / 2) * boardScale
   const labelLength = (holePitch - holeSize - 4) * boardScale
-  const labelThickness = (effectiveX - 2) * boardScale
-  const labelFontSize = Math.min(7 * boardScale, labelThickness)
+  const labelThickness = 2 * (Math.min(labelCenterX, effectiveX - labelCenterX) - 1) * boardScale
+  const labelFontSize = Math.min(5 * boardScale, labelThickness * 0.75)
   const columns = 4
   const rows = Math.max(1, Math.ceil(displayGroups.length / columns))
   const stageWidth = columns * pageWidth + (columns - 1) * gap
@@ -226,23 +248,25 @@ export default function ImpositionKonvaCanvas(props: Props & BoardLabelProps) {
           context.beginPath()
           context.rect(-labelLength / 2, -labelThickness / 2, labelLength, labelThickness)
           context.clip()
+          const label = boardLabels.get(pageIndex)!
           context.setAttr('font', `bold ${labelFontSize}px sans-serif`)
+          const textLength = context.measureText(label).width + labelFontSize * 0.06
+          const fittedFontSize = labelFontSize * Math.min(1, labelLength / textLength)
+          const strokeWidth = fittedFontSize * 0.06
+          context.setAttr('font', `bold ${fittedFontSize}px sans-serif`)
           context.setAttr('fillStyle', '#111827')
           context.setAttr('strokeStyle', '#111827')
-          context.setAttr('lineWidth', labelFontSize * 0.06)
+          context.setAttr('lineWidth', strokeWidth)
           context.setAttr('lineJoin', 'round')
           context.setAttr('textAlign', 'center')
           context.setAttr('textBaseline', 'middle')
-          const label = boardLabels.get(pageIndex)!
-          const maxTextWidth = labelLength - labelFontSize * 0.06
-          if (maxTextWidth <= 0) return
-          context.strokeText(label, 0, 0, maxTextWidth)
-          context.fillText(label, 0, 0, maxTextWidth)
+          context.strokeText(label, 0, 0, labelLength - strokeWidth)
+          context.fillText(label, 0, 0, labelLength - strokeWidth)
         }}/>
       }
     </Group>)}
     {visiblePages.map(({ pageIndex, displayIndex, repeatCount, x: pageX, y: pageY }) => <Text key={`utilization-${pageIndex}`} x={pageX + pageWidth / 2} y={pageY - 18} width={pageWidth} align="center" offsetX={pageWidth / 2} text={`${collapseRepeatedLayouts ? `方案 ${displayIndex + 1} · 需生产 ${repeatCount} 块 · ` : ''}利用率 ${Math.round(pageUtilizations[pageIndex] ?? 0)}%`} fontSize={11} fill="#dc2626" listening={false}/>) }
-    {visiblePages.flatMap(({ page, pageIndex, x: pageX, y: pageY }) => page.map(item => <Group key={`page-${pageIndex}-image-${item.image.id}`} x={pageX} y={pageY}><CanvasImage item={{ ...item, polygon: item.polygon ?? polygons[item.image.id] ?? polygons[item.image.sourceImageId ?? ''] }} source={imageSources[item.image.sourceImageId ?? item.image.id]} path={imagePaths[item.image.sourceImageId ?? item.image.id]} imageStore={imageStore} previewEdge={canvasPreviewEdge(Math.max(item.width, item.height) * boardScale * zoom * pixelRatio)} scale={boardScale} editable={!panMode} onSelect={() => onSelectImage(item.image.id)} onDragStart={node => beginTransaction(pageIndex, item, node)} onDragMove={node => moveTransaction(pageIndex, item, node)} onDragEnd={endTransaction} onTransformStart={() => beginTransform(pageIndex, item)} onTransform={node => previewTransform(pageIndex, item, node)} onTransformEnd={node => commitTransform(pageIndex, item, node)} nodeRef={node => { nodeRefs.current[item.image.id] = node }}/></Group>))}
-    <Transformer ref={transformerRef} resizeEnabled={false} rotateEnabled={!panMode} rotateAnchorOffset={22} borderStroke="#2563eb" visible={Boolean(selectedNode)} />
+    {visiblePages.flatMap(({ page, pageIndex, x: pageX, y: pageY }) => page.map(item => <Group key={`page-${pageIndex}-image-${item.image.id}`} x={pageX} y={pageY}><CanvasImage selected={selectedImageId === item.image.id} item={{ ...item, polygon: item.polygon ?? polygons[item.image.id] ?? polygons[item.image.sourceImageId ?? ''] }} source={imageSources[item.image.sourceImageId ?? item.image.id]} path={imagePaths[item.image.sourceImageId ?? item.image.id]} imageStore={imageStore} previewEdge={canvasPreviewEdge(Math.max(item.width, item.height) * boardScale * zoom * pixelRatio)} scale={boardScale} editable={!panMode} onSelect={() => onSelectImage(item.image.id)} onDragStart={node => beginTransaction(pageIndex, item, node)} onDragMove={node => moveTransaction(pageIndex, item, node)} onDragEnd={endTransaction} onTransformStart={() => beginTransform(pageIndex, item)} onTransform={node => previewTransform(pageIndex, item, node)} onTransformEnd={node => commitTransform(pageIndex, item, node)} nodeRef={node => { nodeRefs.current[item.image.id] = node }}/></Group>))}
+    <Transformer ref={transformerRef} resizeEnabled={false} rotateEnabled={!panMode} rotateAnchorOffset={22} borderEnabled={false} visible={Boolean(selectedNode)} />
   </Group></Layer></Stage></div>
 }

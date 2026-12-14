@@ -115,7 +115,8 @@ cargo check --manifest-path src-tauri/Cargo.toml
 | `src/modules/schematic/services/` | 导入、尺寸、工艺、导出等服务 |
 | `src/modules/schematic/ArtworkCanvas.tsx` | Konva 画布 |
 | `src/modules/imposition/`、`src-tauri/src/production_imposition.rs` | 生产待拼版列表、明细及独立持久化 |
-| `src/modules/order/`、`image-edit/`、`progress/` | 预留业务模块 |
+| [`src/modules/image-edit/`](src/modules/image-edit/README.md) | 订单图片导入、巡边、白墨和导出 |
+| `src/modules/order/`、`src/modules/progress/` | 预留业务模块 |
 | `src/modules/schematic-review/` | 导出记录列表、查询和恢复编辑 |
 | `src/modules/update/` | 桌面更新 |
 | `src-tauri/` | Rust 后端、资源及打包配置 |

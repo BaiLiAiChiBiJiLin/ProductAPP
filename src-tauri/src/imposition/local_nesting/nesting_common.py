@@ -146,8 +146,15 @@ def make_masks(srcs, out, res, angles, gap, progress=None):
             if isinstance(exc, MemoryError):
                 raise
     profile_inc("mask_cache_miss")
+    masks = build_masks(srcs, res, angles, gap, _guard_buffer_radius(gap, res), progress)
+    with cache.open('wb') as f:
+        pickle.dump(dict(masks), f, protocol=pickle.HIGHEST_PROTOCOL)
+    return masks
+
+
+def build_masks(srcs, res, angles, gap, guard_radius, progress=None):
+    """Build in memory so trial-only guards never enter the production mask cache."""
     all_masks = {}
-    guard_radius = _guard_buffer_radius(gap, res)
     padding = gap / 2 + MASK_EXTRA_PAD
     with profile_measure("make_masks_build"):
         for s in srcs:
@@ -173,8 +180,6 @@ def make_masks(srcs, out, res, angles, gap, progress=None):
                 if progress:
                     progress(s['i'], angle_index + 1, len(angles))
             all_masks[s['i']] = items
-        with cache.open('wb') as f:
-            pickle.dump(all_masks, f, protocol=pickle.HIGHEST_PROTOCOL)
     return MaskBank(all_masks)
 
 

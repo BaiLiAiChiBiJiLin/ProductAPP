@@ -160,6 +160,100 @@ class CombinedNestingTests(unittest.TestCase):
         self.assertEqual(Counter(p['i'] for board in after for p in board), {0: 3, 1: 3, 2: 3})
         validate(after)
 
+    def test_material_strategy_can_merge_two_boards_with_different_sizes(self):
+        job, args, validate = self.setup_core(
+            [item('large', 1, 14, 10), item('small', 1, 7, 10)], width=25, height=10)
+        before = [[dict(i=i, angle=0, tx=0, ty=0)] for i in range(2)]
+        validate(before)
+        after = nest_combined.tighten_strategy_baseline(job, args, before, 'material', validate, (0., 0.))
+        self.assertEqual(len(after), 1)
+        self.assertEqual(Counter(p['i'] for p in after[0]), {0: 1, 1: 1})
+        validate(after)
+
+    def test_material_strategy_tries_another_partner_after_sparsest_pair_fails(self):
+        job, args, validate = self.setup_core(
+            [item('upright', 1, 2, 10), item('wide', 1, 12, 2), item('block', 1, 6, 6)],
+            width=12, height=10)
+        before = [[dict(i=i, angle=0, tx=0, ty=0)] for i in range(3)]
+        validate(before)
+        pack = nest_combined.pack_material_boards
+
+        def bounded_pack(srcs, bank, quantities, args, *, max_sheets):
+            if quantities in ([1, 1, 1], [1, 1, 0]):
+                return None
+            return pack(srcs, bank, quantities, args, max_sheets=max_sheets)
+
+        with patch.object(nest_combined, 'pack_material_boards', side_effect=bounded_pack):
+            after = nest_combined.tighten_strategy_baseline(job, args, before, 'material', validate, (0., 0.))
+        self.assertEqual(len(after), 2)
+        self.assertIn({0, 2}, [{p['i'] for p in board} for board in after])
+        validate(after)
+
+    def test_mixed_plan_can_replace_repeated_boards_and_rejects_tight_spacing(self):
+        job, args, validate = self.setup_core([item('large', 4, 14, 10), item('small', 4, 7, 10)],
+                                              width=25, height=10)
+        large = dict(i=0, angle=0, tx=0, ty=0)
+        small = dict(i=1, angle=0, tx=0, ty=0)
+        before = [[large]] * 4 + [[small, dict(small, tx=10)]] * 2
+        original = copy.deepcopy(before)
+        validate(before)
+        too_close = [large, dict(small, tx=16.99)]
+        valid = [large, dict(small, tx=17)]
+        rank = lambda boards: len(boards)
+        with patch.object(nest_combined, 'core_status', return_value={'current_backend': 'rust'}), \
+                patch.object(nest_combined, 'pack_batch') as search:
+            search.return_value = [(too_close, [1, 1])]
+            self.assertIs(nest_combined.improve_mixed_repeats(job, args, before, validate, rank), before)
+            search.return_value = [(too_close, [1, 1]), (valid, [1, 1])]
+            after = nest_combined.improve_mixed_repeats(job, args, before, validate, rank)
+        self.assertEqual(before, original)
+        self.assertEqual(after, [valid] * 4)
+        validate(after)
+
+    def test_pooling_templates_keeps_dense_run_and_decreases_repetition(self):
+        job, args, validate = self.setup_core(
+            [item('full', 6), item('a', 6), item('b', 4)], width=40, height=10)
+        def row(*ids):
+            return [dict(i=i, angle=0, tx=x * 14, ty=0) for x, i in enumerate(ids)]
+
+        full = row(0, 0, 0)
+        before = [row(1, 1)] * 3 + [full] * 2 + [row(2, 2), row(2), [dict(row(2)[0], tx=12)]]
+        validate(before)
+        original = copy.deepcopy(before)
+        after = nest_combined._repack_after_dense_run(job, args, before, job['bank'], validate)
+        self.assertEqual(before, original)
+        self.assertEqual(after[:2], [full, full])
+        self.assertEqual(after[2], after[3])
+        self.assertEqual(after[3], after[4])
+        self.assertEqual(len(after), 6)
+        nest_combined._validate_complete(job['srcs'], job['quantities'], after, validate)
+
+    def test_pooled_search_rejects_insufficient_stock_for_repeated_slot(self):
+        job, args, validate = self.setup_core([item('a', 6), item('b', 1)], width=40, height=10)
+        with patch.object(nest_combined, 'pack_batch', return_value=[
+                ([dict(i=1, angle=0, tx=0, ty=0)], [6, 0])]):
+            self.assertIsNone(nest_combined._mixed_repeat_plan(
+                job, args, 5, job['bank'], validate, taper=True))
+
+    def test_alternate_batch_sizes_follow_the_shorter_validated_tail(self):
+        job, args, validate = self.setup_core(
+            [item('full', 6), item('a', 9), item('b', 9)], width=40, height=10)
+        def row(i, j):
+            return [dict(i=i, angle=0, tx=0, ty=0), dict(i=j, angle=0, tx=14, ty=0)]
+
+        full = row(0, 0) + [dict(i=0, angle=0, tx=28, ty=0)]
+        before = [full] * 2 + [row(1, 1)] * 4 + [row(2, 2)] * 3 + [
+            [dict(i=i, angle=0, tx=x, ty=0)] for i, x in [(1, 0), (2, 0), (2, 10), (2, 20)]]
+        nest_combined._validate_complete(job['srcs'], job['quantities'], before, validate)
+        first = [row(1, 1)] * 4 + [row(2, 2)] * 4 + [row(1, 2)]
+        better = [row(1, 2)] * 9
+        with patch.object(nest_combined, 'core_status', return_value={'current_backend': 'rust'}), \
+                patch.object(nest_combined, '_mixed_repeat_plan', side_effect=[first, None, None, better]) as search:
+            result = nest_combined._repack_after_dense_run(job, args, before, job['bank'], validate)
+        self.assertEqual(search.call_args.kwargs['batches'], (4, 2, 2, 1))
+        self.assertEqual(result, [full, full] + better)
+        nest_combined._validate_complete(job['srcs'], job['quantities'], result, validate)
+
     def test_initial_tail_backtracks_across_a_full_board_without_moving_it(self):
         job, args, validate = self.setup_core([item(name, qty, 7, 10) for name, qty in [('low', 3), ('full', 5), ('tail', 2)]], width=50, height=10)
         part = lambda source, x: dict(i=source, angle=0, tx=x, ty=0)
@@ -172,16 +266,82 @@ class CombinedNestingTests(unittest.TestCase):
         validate(after)
         self.assertEqual(Counter(p['i'] for board in after for p in board), {0: 3, 1: 5, 2: 2})
 
-    def test_initial_tail_adopts_same_count_only_for_clear_minimum_gain(self):
+    def test_initial_tail_fills_the_front_sheet_instead_of_balancing_the_two(self):
         job, args, validate = self.setup_core([item('a', 4), item('b', 1)], width=52, height=10)
         part = lambda source, x: dict(i=source, angle=0, tx=x, ty=0)
         before = [[part(0, x) for x in (0, 13, 26, 39)], [part(1, 0)]]
         balanced = [[part(0, 0), part(0, 13), part(0, 26)], [part(0, 0), part(1, 13)]]
         with patch.object(nest_combined, 'pack_material_boards', return_value=balanced):
-            after = nest_combined.backtrack_initial_tail(job, args, before, validate, .7)
-        self.assertEqual(after, balanced)
-        with patch.object(nest_combined, 'pack_material_boards', return_value=before):
             self.assertIs(nest_combined.backtrack_initial_tail(job, args, before, validate, .7), before)
+        with patch.object(nest_combined, 'pack_material_boards', return_value=before):
+            self.assertEqual(nest_combined.backtrack_initial_tail(job, args, balanced, validate, .7), before)
+            self.assertIs(nest_combined.backtrack_initial_tail(job, args, before, validate, .7), before)
+
+    def test_partial_transfer_is_kept_when_two_sheets_are_still_needed(self):
+        job, args, validate = self.setup_core([item('a', 3, 7, 10), item('b', 3, 7, 10)], width=48, height=10)
+        before = [[dict(i=i, angle=0, tx=x + i, ty=0) for x in (0, 16, 32)] for i in range(2)]
+        validate(before)
+        after = nest_combined.backtrack_initial_tail(job, args, before, validate, .6)
+        self.assertEqual([len(page) for page in after], [5, 1])
+        validate(after)
+        self.assertEqual(Counter(p['i'] for b in after for p in b), {0: 3, 1: 3})
+
+    def test_rebuilding_repeated_front_uses_the_same_extra_slot_in_every_copy(self):
+        job, args, validate = self.setup_core([item('a', 6, 7, 10), item('b', 2, 7, 10)], width=42, height=10)
+        base = [dict(i=0, angle=0, tx=x, ty=0) for x in (0, 16, 32)]
+        before = [base, base, [dict(i=1, angle=0, tx=x, ty=0) for x in (0, 10)]]
+        validate(before)
+        after = nest_combined.rebuild_repeat_tail(job, args, before, validate, len)
+        self.assertEqual([len(page) for page in after], [4, 4])
+        self.assertEqual(after[0], after[1])
+        self.assertEqual(Counter(p['i'] for b in after for p in b), {0: 6, 1: 2})
+        validate(after)
+
+    def test_joint_motion_opens_a_slot_across_both_copies(self):
+        large = dict(item('a', 8, 45, 45), polygon=[
+            [0, 0], [45, 0], [45, 35], [35, 35], [35, 45], [0, 45]])
+        job, args, validate = self.setup_core([large, item('b', 2, 40, 40)], 150, 100)
+        # The middle gap is only 32 mm before moving the four neighbours.
+        board = [dict(i=0, angle=0, tx=x, ty=y) for x in (13, 90) for y in (1, 52)]
+        tail = [dict(i=1, angle=0, tx=x, ty=1) for x in (1, 46)]
+        before = [board, board, tail]
+        original = copy.deepcopy(before)
+        validate(before)
+        after = nest_combined.tighten_contours(job, args, before, validate, (10., 12.))
+        self.assertEqual(before, original)
+        self.assertEqual(len(after), 2)
+        self.assertEqual(after[0], after[1])
+        self.assertEqual(Counter(p['i'] for p in after[0]), {0: 4, 1: 1})
+        nest_combined._validate_complete(job['srcs'], job['quantities'], after, validate)
+
+        # Even plausible provisional slots cannot escape failed validation.
+        def reject(_):
+            raise ValueError('invalid contour clearance')
+
+        self.assertEqual(nest_combined.tighten_contours(job, args, before, reject, (0., 0.)), original)
+
+    def test_slot_transfer_takes_identical_positions_from_repeated_donors(self):
+        part = dict(i=0, angle=0, tx=0, ty=0)
+        pair = [part, dict(part, tx=50)]
+        pages = [pair, pair, [part]]
+        groups = nest_combined._template_groups(pages)
+        self.assertEqual(list(nest_combined._slot_donors(pages, groups, 3)),
+                         [(0, {0: 1, 1: 1, 2: 1})])
+        self.assertEqual(list(nest_combined._slot_donors(pages, groups, 2)), [])
+
+    def test_fill_in_order_pulls_forward_from_distinct_later_sheets(self):
+        job, args, validate = self.setup_core([item('a', 2), item('b', 3), item('c', 1)], width=42, height=10)
+        part = lambda i, x: dict(i=i, angle=0, tx=x, ty=0)
+        repeated = [part(0, 0)]
+        before = [repeated, repeated, [part(1, 0), part(1, 14), part(2, 28)], [part(1, 5)]]
+        original = copy.deepcopy(before)
+        validate(before)
+        after = nest_combined.fill_in_order(job, args, before, validate, (0., 0.))
+        self.assertEqual(before, original)
+        self.assertEqual(after[0], after[1])
+        self.assertEqual([len(b) for b in after], [2, 2, 2])
+        self.assertEqual(Counter(p['i'] for b in after for p in b), {0: 2, 1: 3, 2: 1})
+        validate(after)
 
     def test_template_repair_reallocates_repeats_without_mixing_artwork_quantities(self):
         job, args, validate = self.setup_core([item('red', 6), item('blue', 6)], width=25, height=20)

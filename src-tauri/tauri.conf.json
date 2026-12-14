@@ -36,7 +36,8 @@
       "../printflow-data/cache/finish.json": "printflow-data/cache/finish.json",
       "resources/custom-clear-acrylic.json": "presets/custom-clear-acrylic.json",
       "resources/custom-products.json": "presets/custom-products.json",
-      "resources/imposition-runtime/": "imposition-runtime/"
+      "resources/imposition-runtime/": "imposition-runtime/",
+      "vendor/editor-artwork-sdk-0.1.0-windows-x64/desktop-artwork-sdk/runtime/editor-artwork-converter/": "order-image-editor/converter/"
     },
     "icon": [
       "icons/32x32.png",

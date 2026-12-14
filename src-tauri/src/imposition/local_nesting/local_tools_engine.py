@@ -30,7 +30,8 @@ from nesting_profile import (
 from nesting_common import make_masks, pack_material_boards
 from nest_uniform import pack_uniform_boards
 from nest_replan import append_to_fixed_boards, pack_template_replan, _placement
-from nest_combined import backtrack_initial_tail, pack_combined_boards, tighten_strategy_baseline
+from nest_combined import (CuttingScore, backtrack_initial_tail, fill_in_order,
+                           pack_combined_boards, tighten_contours, tighten_strategy_baseline)
 from nesting_rust import MaskBank, core_status, native_validate_board
 from shapely import affinity
 from shapely.geometry import Polygon, box
@@ -512,7 +513,21 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                 validate_group(group_boards)
                 group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
                 _save_baseline_cache(cache, group_key, "material", group_boards, core_status(bank))
-            group_start = len(boards)
+            if initial_threshold is not None and not append_boards:
+                group_progress('回溯合并尾板', group_total, group_total)
+                group_boards = backtrack_initial_tail(
+                    group_job, args, group_boards, validate_group,
+                    max(0., min(100., initial_threshold)) / 100,
+                )
+            if group_boards:
+                group_progress('按顺序压紧轮廓，优先补满前板', group_total, group_total)
+                group_boards = fill_in_order(group_job, args, group_boards, validate_group, (left, top))
+                if not append_boards:
+                    group_progress('按实际刀线挪动相邻图案，补排前板并收拢尾板', group_total, group_total)
+                    with profile_stage('search.tighten_contours'):
+                        group_boards = tighten_contours(group_job, args, group_boards, validate_group, (left, top))
+                if strategy == "combined":
+                    group_job['combinedDiagnostics']['final'] = CuttingScore(srcs, (left, top)).metrics(group_boards)
             boards.extend(group_boards)
             placed = Counter(p['i'] for board in group_boards for p in board)
             for source, qty in zip(srcs, quantities):
@@ -525,12 +540,6 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                     if placement is None:
                         raise ValueError(f'图片 {source["id"]} 未通过独立开板校验')
                     boards.extend([[placement]] * remaining)
-            if initial_threshold is not None and not append_boards:
-                group_progress('回溯合并尾板', group_total, group_total)
-                boards[group_start:] = backtrack_initial_tail(
-                    group_job, args, boards[group_start:], validate_group,
-                    max(0., min(100., initial_threshold)) / 100,
-                )
             completed += group_total
     progress.emit("validation", "验证真实轮廓间距、完整图片边界和 QT 数量", total, total, 93, True)
     validate_all(boards)

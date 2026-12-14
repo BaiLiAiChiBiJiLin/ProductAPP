@@ -13,7 +13,7 @@ import { updateSelectedRulers } from './services/canvasSelectionService'
 import { rulerDimensionLabel } from './services/imageDimensionService'
 import type { RulerChange } from './components/ImageDimensionMarkers'
 import type { EditImageGroupText } from './components/ImageGroupDetails'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { invoke, storageMode } from '../../services/backend'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -24,6 +24,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { save } from '@tauri-apps/plugin-dialog'
 import { constrainHeaderBlock, normalizeLayoutBounds, type Asset, type HeaderBlock, type Item, type LayoutBounds, type Page } from '../../model'
 import { loadLayoutBounds, saveLayoutBounds } from './services/layoutBoundsPreferences'
+import type { ArtworkBatch } from '../image-edit/types'
 import { importAssets, type ImportProgress } from './services/uploadService'
 import { importReplacementAsset, replaceAssetArtwork, replaceSelectedAssetId } from './services/assetReplacementService'
 import { replaceCanvasItemArtwork, replaceCanvasItemFromPool } from './services/canvasArtworkService'
@@ -110,8 +111,9 @@ const arrangementSignature = (pages: Page[], displayState: ArrangementDisplaySta
   arrangementSort,
   defaultArrangementIds,
 })
-type Props = { active?: boolean; initialRecord?: SchematicReviewRecord; onRecordSaved?: () => void; onWorkingChange?: (working: boolean) => void; userName?: string; isAdmin?: boolean; onSharedRecordsChanged?: () => void }
-export default function SchematicPage({ active = true, initialRecord, onRecordSaved, onWorkingChange, userName = currentSharedUser(), isAdmin = false, onSharedRecordsChanged }: Props = {}) { const [toast, context] = message.useMessage(); const [assets, setAssets] = useState<Asset[]>(initialRecord?.assets ?? []); const [batchOpen, setBatchOpen] = useState(Boolean(initialRecord)); const [loadingBatchId, setLoadingBatchId] = useState<string | null>(null); const [busy, setBusy] = useState(false); const [dropActive, setDropActive] = useState(false); const [progress, setProgress] = useState<{ parse: ImportProgress; generate: ImportProgress }>({ parse: { phase: 'parse', completed: 0, total: 0 }, generate: { phase: 'generate', completed: 0, total: 0 } }); const [reviewOpen, setReviewOpen] = useState(false); const [confirmingReview, setConfirmingReview] = useState(false); const [externalImportPath, setExternalImportPath] = useState<string | null>(null); const [screen, setScreen] = useState<'upload' | 'arrange'>(initialRecord ? 'arrange' : 'upload'); const [uploadFromArrange, setUploadFromArrange] = useState(false); const [pages, setPages] = useState<Page[]>(initialRecord?.pages ?? []); const [activePage, setActivePage] = useState(initialRecord?.activePage ?? 1); const [selectedItem, setSelectedItem] = useState<string | null>(null); const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([])
+export type EditorImport = (request: ArtworkBatch) => Promise<void>
+type Props = { editorImportRef?: Ref<EditorImport>; active?: boolean; initialRecord?: SchematicReviewRecord; onRecordSaved?: () => void; onWorkingChange?: (working: boolean) => void; userName?: string; isAdmin?: boolean; onSharedRecordsChanged?: () => void }
+export default function SchematicPage({ editorImportRef, active = true, initialRecord, onRecordSaved, onWorkingChange, userName = currentSharedUser(), isAdmin = false, onSharedRecordsChanged }: Props = {}) { const [toast, context] = message.useMessage(); const [assets, setAssets] = useState<Asset[]>(initialRecord?.assets ?? []); const [batchOpen, setBatchOpen] = useState(Boolean(initialRecord)); const [loadingBatchId, setLoadingBatchId] = useState<string | null>(null); const [busy, setBusy] = useState(false); const [dropActive, setDropActive] = useState(false); const [progress, setProgress] = useState<{ parse: ImportProgress; generate: ImportProgress }>({ parse: { phase: 'parse', completed: 0, total: 0 }, generate: { phase: 'generate', completed: 0, total: 0 } }); const [reviewOpen, setReviewOpen] = useState(false); const [confirmingReview, setConfirmingReview] = useState(false); const [externalImportPath, setExternalImportPath] = useState<string | null>(null); const [screen, setScreen] = useState<'upload' | 'arrange'>(initialRecord ? 'arrange' : 'upload'); const [uploadFromArrange, setUploadFromArrange] = useState(false); const [pages, setPages] = useState<Page[]>(initialRecord?.pages ?? []); const [activePage, setActivePage] = useState(initialRecord?.activePage ?? 1); const [selectedItem, setSelectedItem] = useState<string | null>(null); const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([])
   const assetsRef = useRef<Asset[]>(assets)
   const [arrangementSort, setArrangementSort] = useState<'default' | 'upload'>(initialRecord?.arrangementSort ?? 'default')
   const [defaultArrangementIds, setDefaultArrangementIds] = useState<string[]>(initialRecord?.defaultArrangementIds ?? [])
@@ -534,7 +536,7 @@ export default function SchematicPage({ active = true, initialRecord, onRecordSa
     }
     finally { batchLoadLock.current = false; setLoadingBatchId(null) }
   }
-  const upload = useCallback(async (droppedPath?: string, forceNewBatch = false) => {
+  const upload = useCallback(async (source?: string | ArtworkBatch, forceNewBatch = false) => {
     if (uploadLock.current || replacementLock.current || transferring || busy || savingBatch) return
     uploadLock.current = true
     const wasOpen = !forceNewBatch && batchOpen
@@ -556,12 +558,27 @@ export default function SchematicPage({ active = true, initialRecord, onRecordSa
       initializedName = true; setBatchMetadata(metadata)
     }
     try {
-      const imported = await importAssets(next => setProgress(current => ({ ...current, [next.phase]: next })), batch => {
+      const imported = await importAssets(next => {
+        setProgress(current => ({ ...current, [next.phase]: next }))
+        if (typeof source === 'object') {
+          void toast.loading({ key: 'editor-import', content: `正在处理原图 ${next.completed} / ${next.total}`, duration: 0 })
+        }
+      }, batch => {
         initializeBatchName(batch); batch.forEach(asset => streamedIds.add(asset.id))
         if (screen === 'arrange' && batch.length) setArrangementPoolFocusId(batch.at(-1)!.id)
         setAssets(current => { const existing = new Set(current.map(asset => asset.id)); return [...current, ...batch.filter(asset => !existing.has(asset.id))] })
         setBatchOpen(true)
-      }, droppedPath)
+      }, source)
+      if (typeof source === 'object') {
+        if (!imported.length) throw new Error('图稿导入失败，请返回订单图片编辑查看原因并重试')
+        const failed = source.items.length - imported.length
+        if (failed) void toast.warning(`已导入 ${imported.length} 张，${failed} 张失败，请返回订单图片编辑重试`, 6)
+        if (screen === 'upload') {
+          setCategory(UNASSIGNED_PRODUCT_CATEGORY)
+          setSelectedAssetIds(new Set())
+          setScrollToAssetId(imported[0].id)
+        }
+      }
       initializeBatchName(imported)
       if (imported.length && streamedIds.size === 0) { if (screen === 'arrange') setArrangementPoolFocusId(imported.at(-1)!.id); setAssets(current => [...current, ...imported]); setBatchOpen(true) }
       if (!imported.length) return
@@ -581,8 +598,24 @@ export default function SchematicPage({ active = true, initialRecord, onRecordSa
         if (!wasOpen) { setBatchOpen(false); currentBatchIdRef.current = null; setCurrentBatchId(null); setBatchMetadata(initializeBatchMetadata(userName)) }
       }
       toast.error(String(error))
-    } finally { uploadLock.current = false; setBusy(false) }
+    } finally {
+      if (typeof source === 'object') toast.destroy('editor-import')
+      uploadLock.current = false
+      setBusy(false)
+    }
   }, [assets, batchMetadata, batchOpen, currentBatchId, transferring, busy, savingBatch, screen, toast, userName])
+  // The retained page owns the live batch, including unsaved changes and the arrangement pool.
+  useImperativeHandle(editorImportRef, () => (request: ArtworkBatch) => {
+    if (guideActive || reviewOpen || externalImportPath || pdfRecordChoice) {
+      throw new Error('请先在生成示意图中完成当前操作，再导入图稿')
+    }
+    if (uploadLock.current || replacementLock.current || batchLoadLock.current || saveLock.current ||
+      busy || savingBatch || savingReview || exporting || reflowing || loadingBatchId ||
+      transferring || confirmingReview || classifying || grouping.saving) {
+      throw new Error('示意图正在处理，请稍后再导入')
+    }
+    return upload(request)
+  })
   // Tauri drops are window-wide: hidden, retained modules must not consume them.
   useEffect(() => {
     if (!active) { setDropActive(false); return }

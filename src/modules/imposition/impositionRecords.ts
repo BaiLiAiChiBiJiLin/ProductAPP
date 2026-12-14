@@ -17,6 +17,11 @@ export type ProductionImage = {
 }
 export type ImpositionJobStatus = 'pending' | 'imposing' | 'completed'
 export type ImpositionJob = {
+  /** Immutable image selection persisted with an automatic pool task. */
+  poolId?: string
+  poolName?: string
+  poolImageIds?: string[]
+  sourceImageCount?: number
   id: string; sourceReviewId: string; customerName: string; output: string
   submittedAt: string; paymentStatus: PaymentStatus; status: ImpositionJobStatus; imageCount: number; temporary?: boolean
 }

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -88,6 +88,7 @@ pub struct ListTasksResult {
     pub page: usize,
     pub page_size: usize,
     pub claimed_job_ids: Vec<String>,
+    pub partial_claims: HashMap<String, Vec<String>>,
     pub running_count: usize,
     pub queued_count: usize,
     pub completed_count: usize,
@@ -440,6 +441,90 @@ fn ensure_sqlite_tables(conn: &Connection) -> Result<()> {
     .map_err(|e| format!("初始化本地拼版任务表失败：{e}"))
 }
 
+// Each task stores the exact selection in jobs_json. Historical tasks without a
+// selection own the whole order. Union image IDs because append snapshots also
+// contain their parent's images.
+#[derive(Default)]
+struct JobClaims {
+    whole_order: bool,
+    completed_order: bool,
+    image_ids: HashSet<String>,
+    completed_ids: HashSet<String>,
+    total: usize,
+}
+
+impl JobClaims {
+    fn include(&mut self, id: &str, stage: &str, raw: &str) -> Result<()> {
+        let jobs: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let job = jobs.iter().find(|job| job["id"].as_str() == Some(id));
+        if let Some(ids) = job.and_then(|job| job["poolImageIds"].as_array()) {
+            let total = job.and_then(|job| job["sourceImageCount"].as_u64())
+                .ok_or("池任务缺少原始图片数")? as usize;
+            self.total = self.total.max(total);
+            for image in ids {
+                let image = image.as_str().ok_or("池任务图片编号无效")?;
+                self.image_ids.insert(image.to_owned());
+                if stage == "completed" {
+                    self.completed_ids.insert(image.to_owned());
+                }
+            }
+        } else {
+            self.whole_order = true;
+            self.completed_order |= stage == "completed";
+        }
+        Ok(())
+    }
+
+    fn status(&self) -> &'static str {
+        if self.completed_order || (self.total > 0 && self.completed_ids.len() >= self.total) {
+            "completed"
+        } else if self.whole_order || (self.total > 0 && self.image_ids.len() >= self.total) {
+            "imposing"
+        } else {
+            "pending"
+        }
+    }
+
+    fn overlaps(&self, job: Option<&Value>) -> bool {
+        if self.whole_order {
+            return true;
+        }
+        match job.and_then(|value| value["poolImageIds"].as_array()) {
+            Some(ids) => ids.is_empty() || ids.iter().any(|id| {
+                id.as_str().map_or(true, |id| self.image_ids.contains(id))
+            }),
+            None => !self.image_ids.is_empty(),
+        }
+    }
+}
+
+const JOB_CLAIMS_SQL: &str =
+    "SELECT t.stage, t.jobs_json FROM pf_imposition_task_jobs j
+     INNER JOIN pf_imposition_tasks t ON t.id = j.task_id
+     WHERE j.job_id = ? AND t.stage IN ('queued', 'running', 'completed')";
+
+fn sqlite_job_claims(conn: &Connection, id: &str) -> Result<JobClaims> {
+    let mut stmt = conn.prepare(JOB_CLAIMS_SQL).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([id]).map_err(|e| e.to_string())?;
+    let mut claims = JobClaims::default();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let stage: String = row.get(0).map_err(|e| e.to_string())?;
+        let raw: String = row.get(1).map_err(|e| e.to_string())?;
+        claims.include(id, &stage, &raw)?;
+    }
+    Ok(claims)
+}
+
+fn mysql_job_claims(conn: &mut impl Queryable, id: &str) -> Result<JobClaims> {
+    let rows: Vec<(String, String)> = conn.exec(JOB_CLAIMS_SQL, (id,))
+        .map_err(crate::cloud::store::error)?;
+    let mut claims = JobClaims::default();
+    for (stage, raw) in rows {
+        claims.include(id, &stage, &raw)?;
+    }
+    Ok(claims)
+}
+
 fn sqlite_recompute_job_statuses(conn: &Connection, job_ids: &[String]) -> Result<()> {
     if job_ids.is_empty() {
         return Ok(());
@@ -456,25 +541,7 @@ fn sqlite_recompute_job_statuses(conn: &Connection, job_ids: &[String]) -> Resul
     }
     let unique: HashSet<&str> = job_ids.iter().map(String::as_str).collect();
     for job_id in unique {
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.stage FROM pf_imposition_task_jobs j
-                 INNER JOIN pf_imposition_tasks t ON t.id = j.task_id
-                 WHERE j.job_id = ?1 AND t.stage IN ('queued', 'running', 'completed')",
-            )
-            .map_err(|e| e.to_string())?;
-        let stages: Vec<String> = stmt
-            .query_map([job_id], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let next_status = if stages.iter().any(|s| s == "completed") {
-            "completed"
-        } else if stages.iter().any(|s| s == "running" || s == "queued") {
-            "imposing"
-        } else {
-            "pending"
-        };
+        let next_status = sqlite_job_claims(conn, job_id)?.status();
         conn.execute(
             "UPDATE production_imposition_jobs SET status = ?1 WHERE id = ?2 AND status != 'returned'",
             params![next_status, job_id],
@@ -605,6 +672,23 @@ fn sqlite_list_tasks(conn: &Connection, query: &ListTasksQuery) -> Result<ListTa
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
+    crate::production_imposition::ensure_store(conn)?;
+    let mut partial_claims = HashMap::new();
+    let mut pending = conn.prepare(
+        "SELECT DISTINCT j.job_id FROM pf_imposition_task_jobs j
+         JOIN production_imposition_jobs p ON p.id = j.job_id AND p.status = 'pending'
+         JOIN pf_imposition_tasks t ON t.id = j.task_id
+         WHERE t.stage IN ('queued', 'running', 'completed')",
+    ).map_err(|e| e.to_string())?;
+    let ids = pending.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    for id in ids {
+        let id = id.map_err(|e| e.to_string())?;
+        let claims = sqlite_job_claims(conn, &id)?;
+        if !claims.whole_order {
+            partial_claims.insert(id, claims.image_ids.into_iter().collect());
+        }
+    }
+
     let count_stage = |stage: &str| -> Result<usize> {
         Ok(conn
             .query_row(
@@ -621,6 +705,7 @@ fn sqlite_list_tasks(conn: &Connection, query: &ListTasksQuery) -> Result<ListTa
         page,
         page_size,
         claimed_job_ids,
+        partial_claims,
         running_count: count_stage("running")?,
         queued_count: count_stage("queued")?,
         completed_count: count_stage("completed")?,
@@ -653,28 +738,11 @@ fn sqlite_create_task(conn: &mut Connection, input: CreateTaskInput) -> Result<C
         }
     }
 
-    let claimed: HashSet<String> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT DISTINCT j.job_id FROM pf_imposition_task_jobs j
-                 INNER JOIN pf_imposition_tasks t ON t.id = j.task_id
-                 WHERE t.stage IN ('queued', 'running', 'completed')",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        let mut set = HashSet::new();
-        for item in rows {
-            set.insert(item.map_err(|e| e.to_string())?);
-        }
-        set
-    };
-
     let mut accepted_ids = Vec::new();
     let mut seen = HashSet::new();
     for job_id in &input.job_ids {
-        if seen.insert(job_id.clone()) && !claimed.contains(job_id) {
+        let job = input.jobs.iter().find(|job| job["id"].as_str() == Some(job_id.as_str()));
+        if seen.insert(job_id) && !sqlite_job_claims(&tx, job_id)?.overlaps(job) {
             accepted_ids.push(job_id.clone());
         }
     }
@@ -753,6 +821,18 @@ fn sqlite_merge_append(conn: &mut Connection, input: MergeAppendInput) -> Result
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    let existing = sqlite_read_task(&tx, input.task_id)?.ok_or("追加任务不存在")?;
+    if existing.stage != "queued" || existing.mode != "append" {
+        return Err("追加任务已开始或已取消，请刷新".into());
+    }
+    for job in &input.jobs {
+        let id = job["id"].as_str().ok_or("追加订单编号无效")?;
+        if !existing.job_ids.iter().any(|old| old == id)
+            && sqlite_job_claims(&tx, id)?.overlaps(Some(job))
+        {
+            return Err("追加图片已经被其他任务认领，请刷新".into());
+        }
+    }
     let customer_count = count_distinct_customers(&input.jobs);
     let jobs_json = serde_json::to_string(&input.jobs).map_err(|e| e.to_string())?;
     tx.execute(
@@ -791,6 +871,14 @@ fn sqlite_update_status(
         .map_err(|e| e.to_string())?;
 
     let mut existing = sqlite_read_task(&tx, input.task_id)?.ok_or_else(|| "拼版任务不存在".to_string())?;
+    if input.stage == "queued" && existing.stage == "failed" {
+        for job in &existing.jobs {
+            let id = job["id"].as_str().ok_or("任务订单编号无效")?;
+            if sqlite_job_claims(&tx, id)?.overlaps(Some(job)) {
+                return Err("图片已经被其他任务认领，请刷新".into());
+            }
+        }
+    }
     let next_jobs = input.jobs.unwrap_or(existing.jobs);
     let customer_count = count_distinct_customers(&next_jobs);
     let jobs_json = serde_json::to_string(&next_jobs).map_err(|e| e.to_string())?;
@@ -889,14 +977,14 @@ fn sqlite_complete_task(
     let jobs_json = serde_json::to_string(&input.jobs).map_err(|e| e.to_string())?;
     let choices_json = serde_json::to_string(&input.choices).map_err(|e| e.to_string())?;
 
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE pf_imposition_tasks
          SET stage = 'completed', finished_at = ?2, duration_ms = ?3,
              customer_count = ?4, job_count = ?5, base_image_count = ?6, total_quantity = ?7,
              sheets_used = ?8, cutting_lines = ?9, active_objective = ?10, choices_json = ?11,
              jobs_json = ?12, detail_relative_path = ?13, detail_sha256 = ?14,
              error_message = NULL, notice = COALESCE(?15, notice), version = ?16
-         WHERE id = ?1",
+         WHERE id = ?1 AND version = ?17 AND stage IN ('queued', 'running')",
         params![
             input.task_id as i64,
             input.finished_at,
@@ -914,6 +1002,7 @@ fn sqlite_complete_task(
             sha256,
             input.notice,
             next_version as i64,
+            existing.version as i64,
         ],
     )
     .map_err(|e| {
@@ -921,6 +1010,10 @@ fn sqlite_complete_task(
         e.to_string()
     })?;
 
+    if changed != 1 {
+        remove_snapshot_best_effort(base_dir, Some(&relative_path));
+        return Err("任务已被修改或取消，请刷新拼版任务".into());
+    }
     let old_new_set: HashSet<String> = existing.new_job_ids.into_iter().collect();
     tx.execute(
         "DELETE FROM pf_imposition_task_jobs WHERE task_id = ?1",
@@ -1188,21 +1281,7 @@ fn mysql_recompute_job_statuses(conn: &mut impl Queryable, job_ids: &[String]) -
     }
     let unique: HashSet<&str> = job_ids.iter().map(String::as_str).collect();
     for job_id in unique {
-        let stages: Vec<String> = conn
-            .exec(
-                "SELECT t.stage FROM pf_imposition_task_jobs j
-                 INNER JOIN pf_imposition_tasks t ON t.id = j.task_id
-                 WHERE j.job_id = ? AND t.stage IN ('queued', 'running', 'completed')",
-                (job_id,),
-            )
-            .map_err(crate::cloud::store::error)?;
-        let next_status = if stages.iter().any(|s| s == "completed") {
-            "completed"
-        } else if stages.iter().any(|s| s == "running" || s == "queued") {
-            "imposing"
-        } else {
-            "pending"
-        };
+        let next_status = mysql_job_claims(conn, job_id)?.status();
         conn.exec_drop(
             "UPDATE pf_records
              SET status = ?,
@@ -1306,6 +1385,20 @@ fn mysql_list_tasks(conn: &mut PooledConn, query: &ListTasksQuery) -> Result<Lis
         )
         .map_err(crate::cloud::store::error)?;
 
+    let mut partial_claims = HashMap::new();
+    let pending: Vec<String> = conn.query(
+        "SELECT DISTINCT j.job_id FROM pf_imposition_task_jobs j
+         JOIN pf_records p ON p.kind = 'job' AND p.record_key = j.job_id AND p.status = 'pending'
+         JOIN pf_imposition_tasks t ON t.id = j.task_id
+         WHERE t.stage IN ('queued', 'running', 'completed')",
+    ).map_err(crate::cloud::store::error)?;
+    for id in pending {
+        let claims = mysql_job_claims(conn, &id)?;
+        if !claims.whole_order {
+            partial_claims.insert(id, claims.image_ids.into_iter().collect());
+        }
+    }
+
     let count_stage = |c: &mut PooledConn, stage: &str| -> Result<usize> {
         Ok(c.exec_first("SELECT COUNT(*) FROM pf_imposition_tasks WHERE stage = ?", (stage,))
             .map_err(crate::cloud::store::error)?
@@ -1321,6 +1414,7 @@ fn mysql_list_tasks(conn: &mut PooledConn, query: &ListTasksQuery) -> Result<Lis
         page,
         page_size,
         claimed_job_ids,
+        partial_claims,
         running_count,
         queued_count,
         completed_count,
@@ -1331,15 +1425,7 @@ fn mysql_create_task(conn: &mut PooledConn, input: CreateTaskInput) -> Result<Cr
     ensure_mysql_tables(conn)?;
     valid_mode(&input.mode)?;
 
-    // Serialize order claiming across concurrent PCs using an InnoDB named lock.
-    let acquired: Option<i64> = conn
-        .exec_first("SELECT GET_LOCK('pf_imposition_task_claim', 10)", ())
-        .map_err(crate::cloud::store::error)?;
-    if acquired != Some(1) {
-        return Err("其他工作站正在创建拼版任务，请稍后重试".into());
-    }
-
-    let run = (|| -> Result<CreateTaskResult> {
+    mysql_with_claim_lock(conn, |conn| {
         let mut tx = conn
             .start_transaction(TxOpts::default())
             .map_err(crate::cloud::store::error)?;
@@ -1362,19 +1448,11 @@ fn mysql_create_task(conn: &mut PooledConn, input: CreateTaskInput) -> Result<Cr
             }
         }
 
-        let claimed_vec: Vec<String> = tx
-            .query(
-                "SELECT DISTINCT j.job_id FROM pf_imposition_task_jobs j
-                 INNER JOIN pf_imposition_tasks t ON t.id = j.task_id
-                 WHERE t.stage IN ('queued', 'running', 'completed')",
-            )
-            .map_err(crate::cloud::store::error)?;
-        let claimed: HashSet<String> = claimed_vec.into_iter().collect();
-
         let mut accepted_ids = Vec::new();
         let mut seen = HashSet::new();
         for job_id in &input.job_ids {
-            if seen.insert(job_id.clone()) && !claimed.contains(job_id) {
+            let job = input.jobs.iter().find(|job| job["id"].as_str() == Some(job_id.as_str()));
+            if seen.insert(job_id) && !mysql_job_claims(&mut tx, job_id)?.overlaps(job) {
                 accepted_ids.push(job_id.clone());
             }
         }
@@ -1446,10 +1524,25 @@ fn mysql_create_task(conn: &mut PooledConn, input: CreateTaskInput) -> Result<Cr
             task,
             cancelled_task_ids,
         })
-    })();
+    })
+}
 
+// Serialize changes to image claims and the resulting order status across PCs.
+// Different pools can finish different parts of the same order concurrently.
+fn mysql_with_claim_lock<T>(
+    conn: &mut PooledConn,
+    action: impl FnOnce(&mut PooledConn) -> Result<T>,
+) -> Result<T> {
+    let acquired: Option<i64> = conn
+        .exec_first("SELECT GET_LOCK('pf_imposition_task_claim', 10)", ())
+        .map_err(crate::cloud::store::error)?;
+    if acquired != Some(1) {
+        return Err("其他工作站正在创建拼版任务，请稍后重试".into());
+    }
+
+    let result = action(conn);
     let _ = conn.exec_drop("SELECT RELEASE_LOCK('pf_imposition_task_claim')", ());
-    run
+    result
 }
 
 fn mysql_merge_append(conn: &mut PooledConn, input: MergeAppendInput) -> Result<ImpositionTaskSummary> {
@@ -1457,6 +1550,18 @@ fn mysql_merge_append(conn: &mut PooledConn, input: MergeAppendInput) -> Result<
     let mut tx = conn
         .start_transaction(TxOpts::default())
         .map_err(crate::cloud::store::error)?;
+    let existing = mysql_read_task(&mut tx, input.task_id)?.ok_or("追加任务不存在")?;
+    if existing.stage != "queued" || existing.mode != "append" {
+        return Err("追加任务已开始或已取消，请刷新".into());
+    }
+    for job in &input.jobs {
+        let id = job["id"].as_str().ok_or("追加订单编号无效")?;
+        if !existing.job_ids.iter().any(|old| old == id)
+            && mysql_job_claims(&mut tx, id)?.overlaps(Some(job))
+        {
+            return Err("追加图片已经被其他任务认领，请刷新".into());
+        }
+    }
     let customer_count = count_distinct_customers(&input.jobs);
     let jobs_json = serde_json::to_string(&input.jobs).map_err(|e| e.to_string())?;
     tx.exec_drop(
@@ -1495,6 +1600,14 @@ fn mysql_update_status(
         .start_transaction(TxOpts::default())
         .map_err(crate::cloud::store::error)?;
     let mut existing = mysql_read_task(&mut tx, input.task_id)?.ok_or_else(|| "拼版任务不存在".to_string())?;
+    if input.stage == "queued" && existing.stage == "failed" {
+        for job in &existing.jobs {
+            let id = job["id"].as_str().ok_or("任务订单编号无效")?;
+            if mysql_job_claims(&mut tx, id)?.overlaps(Some(job)) {
+                return Err("图片已经被其他任务认领，请刷新".into());
+            }
+        }
+    }
     let next_jobs = input.jobs.unwrap_or(existing.jobs);
     let customer_count = count_distinct_customers(&next_jobs);
     let jobs_json = serde_json::to_string(&next_jobs).map_err(|e| e.to_string())?;
@@ -1583,11 +1696,25 @@ fn mysql_complete_task(
     let (relative_path, sha256) =
         write_gzip_snapshot(base_dir, input.task_id, next_version, &input.snapshot)?;
 
-    let mut tx = conn.start_transaction(TxOpts::default()).map_err(|e| {
+    // Keep SMB writes outside the database claim lock.
+    let result = mysql_with_claim_lock(conn, |conn| {
+        mysql_commit_pool_result(conn, existing, input, &relative_path, &sha256)
+    });
+    if result.is_err() {
         remove_snapshot_best_effort(base_dir, Some(&relative_path));
-        crate::cloud::store::error(e)
-    })?;
+    }
+    result
+}
 
+fn mysql_commit_pool_result(
+    conn: &mut PooledConn,
+    existing: ImpositionTaskSummary,
+    input: CompleteTaskInput,
+    relative_path: &str,
+    sha256: &str,
+) -> Result<ImpositionTaskSummary> {
+    let next_version = existing.version + 1;
+    let mut tx = conn.start_transaction(TxOpts::default()).map_err(crate::cloud::store::error)?;
     let customer_count = count_distinct_customers(&input.jobs);
     let jobs_json = serde_json::to_string(&input.jobs).map_err(|e| e.to_string())?;
     let choices_json = serde_json::to_string(&input.choices).map_err(|e| e.to_string())?;
@@ -1599,7 +1726,7 @@ fn mysql_complete_task(
              sheets_used = ?, cutting_lines = ?, active_objective = ?, choices_json = ?,
              jobs_json = ?, detail_relative_path = ?, detail_sha256 = ?,
              error_message = NULL, notice = COALESCE(?, notice), version = ?
-         WHERE id = ?",
+         WHERE id = ? AND version = ? AND stage IN ('queued', 'running')",
         Params::Positional(vec![
             MysqlValue::from(&input.finished_at),
             MysqlValue::from(input.duration_ms),
@@ -1612,17 +1739,18 @@ fn mysql_complete_task(
             MysqlValue::from(&input.active_objective),
             MysqlValue::from(&choices_json),
             MysqlValue::from(&jobs_json),
-            MysqlValue::from(&relative_path),
-            MysqlValue::from(&sha256),
+            MysqlValue::from(relative_path),
+            MysqlValue::from(sha256),
             MysqlValue::from(&input.notice),
             MysqlValue::from(next_version),
             MysqlValue::from(input.task_id),
+            MysqlValue::from(existing.version),
         ]),
     )
-    .map_err(|e| {
-        remove_snapshot_best_effort(base_dir, Some(&relative_path));
-        crate::cloud::store::error(e)
-    })?;
+    .map_err(crate::cloud::store::error)?;
+    if tx.affected_rows() != 1 {
+        return Err("任务已被修改或取消，请刷新拼版任务".into());
+    }
 
     let old_new_set: HashSet<String> = existing.new_job_ids.into_iter().collect();
     tx.exec_drop(
@@ -1794,7 +1922,9 @@ pub async fn merge_append_imposition_task(
     input: MergeAppendInput,
 ) -> Result<ImpositionTaskSummary> {
     tauri::async_runtime::spawn_blocking(move || match crate::cloud::config::load()? {
-        Some(env) => mysql_merge_append(&mut crate::cloud::store::connect(&env)?, input),
+        Some(env) => mysql_with_claim_lock(&mut crate::cloud::store::connect(&env)?, |conn| {
+            mysql_merge_append(conn, input)
+        }),
         None => sqlite_merge_append(&mut crate::database(&app)?, input),
     })
     .await
@@ -1807,7 +1937,11 @@ pub async fn update_imposition_task_status(
     input: UpdateTaskStatusInput,
 ) -> Result<ImpositionTaskSummary> {
     tauri::async_runtime::spawn_blocking(move || match crate::cloud::config::load()? {
-        Some(env) => mysql_update_status(&mut crate::cloud::store::connect(&env)?, input),
+        Some(env) => {
+            mysql_with_claim_lock(&mut crate::cloud::store::connect(&env)?, |conn| {
+                mysql_update_status(conn, input)
+            })
+        }
         None => sqlite_update_status(&mut crate::database(&app)?, input),
     })
     .await
@@ -1903,6 +2037,43 @@ mod tests {
             prod,
             PathBuf::from(r"\\192.168.0.66\电商文件\printFlow\production")
         );
+    }
+
+    #[test]
+    fn sqlite_splits_pool_claims_and_completes_only_after_all_images() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::production_imposition::ensure_store(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO production_imposition_jobs VALUES
+             ('shared-job', 'review', 'customer', '', 'now', 'paid', 'pending', 2, '[]')",
+            [],
+        ).unwrap();
+        let create = |conn: &mut Connection, pool: &str, image: &str| {
+            let input = serde_json::from_value(json!({
+                "mode": "normal", "jobIds": ["shared-job"], "baseImageCount": 1,
+                "jobs": [{
+                    "id": "shared-job", "poolId": pool,
+                    "poolImageIds": [image], "sourceImageCount": 2
+                }]
+            })).unwrap();
+            sqlite_create_task(conn, input).unwrap()
+        };
+        let first = create(&mut conn, "clear", "a").task.unwrap();
+        assert!(!create(&mut conn, "other", "a").created);
+        let list = sqlite_list_tasks(&conn, ListTasksQuery { page: None, page_size: None }).unwrap();
+        assert_eq!(list.partial_claims["shared-job"], vec!["a"]);
+        let second = create(&mut conn, "glue", "b").task.unwrap();
+        let set_stage = |conn: &mut Connection, id: u64, stage: &str| {
+            let input = serde_json::from_value(json!({ "taskId": id, "stage": stage })).unwrap();
+            sqlite_update_status(conn, input).unwrap();
+            conn.query_row("SELECT status FROM production_imposition_jobs", [], |row| {
+                row.get::<_, String>(0)
+            }).unwrap()
+        };
+        assert_eq!(set_stage(&mut conn, first.id, "completed"), "imposing");
+        assert_eq!(set_stage(&mut conn, second.id, "failed"), "pending");
+        assert_eq!(set_stage(&mut conn, second.id, "queued"), "imposing");
+        assert_eq!(set_stage(&mut conn, second.id, "completed"), "completed");
     }
 
     #[test]

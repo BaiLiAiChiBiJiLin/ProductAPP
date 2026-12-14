@@ -70,8 +70,8 @@ def append_to_fixed_boards(srcs, bank, quantities, seeds, args, origin, allow_ba
     boards = [[_placement(slot, by_id, origin) for slot in seed] for seed in seeds]
     validate(boards)
     fixed_counts = Counter(p['i'] for board in boards for p in board)
-    if any(fixed_counts[i] != quantities[i] for i in fixed_counts):
-        raise ValueError('追加拼版的固定图片数量与原版面不一致')
+    if any(fixed_counts[i] > quantities[i] for i in fixed_counts):
+        raise ValueError('追加拼版的固定图片数量超过求解数量')
     remaining = [quantity - fixed_counts[i] for i, quantity in enumerate(quantities)]
     for index, board in enumerate(boards):
         if not any(remaining):

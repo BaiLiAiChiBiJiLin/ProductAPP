@@ -461,7 +461,10 @@ fn clip_to_frame(mut ring: Ring, width: f64, height: f64) -> Ring {
 
 const VERIFY_PIXELS_PER_MM: f64 = 8.0;
 const MAX_VERIFY_PIXELS: f64 = 4_194_304.0;
-const MAX_DECODE_PIXELS: f64 = 16_777_216.0;
+// A multi-layer Corel export can contain several large PNGs. Bound live
+// decoded buffers independently from the total work of visiting those layers.
+const MAX_LIVE_PNG_PIXELS: f64 = 16_777_216.0;
+const MAX_TOTAL_PNG_PIXELS: f64 = 4.0 * MAX_LIVE_PNG_PIXELS;
 // Covers curve sampling (0.03 mm) and thin cut-line antialiasing.
 const VERIFY_EDGE_TOLERANCE_MM: f64 = 0.1;
 // Customer art commonly includes several millimetres of print bleed beyond
@@ -484,10 +487,26 @@ struct DecodedVerifyImage<'a> {
 struct RenderBudget {
     decoded_pixels: f64,
     layer_pixels: f64,
+    max_layer_size: [f64; 2],
     nodes: usize,
     images: usize,
     can_direct_render: bool,
     has_visible_path: bool,
+}
+
+impl RenderBudget {
+    fn reserve_png(&mut self, pixels: f64) -> bool {
+        if pixels > MAX_LIVE_PNG_PIXELS || self.decoded_pixels + pixels > MAX_TOTAL_PNG_PIXELS {
+            return false;
+        }
+        self.decoded_pixels += pixels;
+        self.images += 1;
+        if self.decoded_pixels > MAX_LIVE_PNG_PIXELS {
+            // resvg decodes and releases each layer as it paints it.
+            self.can_direct_render = false;
+        }
+        true
+    }
 }
 
 fn simple_clip_tree(group: &Group, budget: &mut RenderBudget) -> bool {
@@ -580,8 +599,11 @@ fn can_verify_render<'a>(
             }
             clip = value.clip_path();
         }
-        budget.layer_pixels += (bounds.width().ceil() as f64 + 4.0)
-            * (bounds.height().ceil() as f64 + 4.0)
+        // Imported groups can retain distant, clipped-away paths from the
+        // original sheet. resvg 0.45 bounds every isolated surface to its
+        // max_bbox (five canvas widths/heights), even for nested groups.
+        budget.layer_pixels += (bounds.width().ceil() as f64 + 4.0).min(budget.max_layer_size[0])
+            * (bounds.height().ceil() as f64 + 4.0).min(budget.max_layer_size[1])
             * (1.0 + clips as f64 * 2.0);
         if budget.layer_pixels > MAX_VERIFY_PIXELS * 4.0 {
             return false;
@@ -657,13 +679,15 @@ fn can_verify_render<'a>(
                 }
             }
             Node::Image(image) if image.is_visible() => {
-                budget.images += 1;
-                budget.decoded_pixels += image.size().width() as f64 * image.size().height() as f64;
-                if budget.decoded_pixels > MAX_DECODE_PIXELS {
+                let pixels = image.size().width() as f64 * image.size().height() as f64;
+                if !budget.reserve_png(pixels) {
                     return false;
                 }
-                // PNG is the alpha-bearing format used by imported SVGs. Decode once
-                // here and retain the pixmap so we do not decode the same PNG twice.
+                if !budget.can_direct_render {
+                    decoded_images.clear();
+                }
+                // Validate every PNG, even when rendering one layer at a time:
+                // resvg alone could silently omit a corrupt layer.
                 let usvg::ImageKind::PNG(data) = image.kind() else {
                     return false;
                 };
@@ -715,6 +739,7 @@ fn rendered_artwork_fits(
     );
     let mut budget = RenderBudget {
         can_direct_render: true,
+        max_layer_size: [width * 5.0, height * 5.0],
         ..Default::default()
     };
     let mut decoded_images = Vec::new();
@@ -1027,6 +1052,36 @@ mod tests {
             r#"<image width="30" height="30" href="data:image/png;base64,{}"/>"#,
             base64::engine::general_purpose::STANDARD.encode(pixmap.encode_png().unwrap())
         )
+    }
+
+    #[test]
+    fn layered_pngs_switch_to_sequential_rendering_without_exceeding_the_live_limit() {
+        let mut budget = RenderBudget {
+            can_direct_render: true,
+            ..Default::default()
+        };
+        assert!(!budget.reserve_png(MAX_LIVE_PNG_PIXELS + 1.0));
+        assert!(budget.reserve_png(1885.0 * 2267.0));
+        assert!(budget.can_direct_render);
+        assert!(budget.reserve_png(3576.0 * 4301.0));
+        assert!(!budget.can_direct_render);
+        assert_eq!(budget.images, 2);
+        budget.decoded_pixels = MAX_TOTAL_PNG_PIXELS;
+        assert!(!budget.reserve_png(1.0));
+    }
+
+    #[test]
+    fn offscreen_geometry_in_a_clipped_import_does_not_inflate_the_bitmap_frame() {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30">
+            <defs><clipPath id="frame"><rect width="30" height="30"/></clipPath></defs>
+            <g clip-path="url(#frame)">{}<path d="M800 800h10v10z"/></g>
+            <path d="M2 2H24V10H10V24H2Z" fill="none" stroke="red" stroke-width=".05"/></svg>"##,
+            transparent_artwork(true)
+        );
+        let ring = footprint(&svg);
+        assert!(!contains(&ring, [20., 20.]));
+        assert!(contains(&ring, [5., 20.]));
     }
 
     #[test]

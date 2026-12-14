@@ -29,11 +29,13 @@ function item(id: string, x: number, y: number, width = 10, height = 10, polygon
   return { image, x, y, width, height, polygon }
 }
 
-function mount(pages: PackedImpositionItem[][], polygons: Record<string, Array<[number, number]>> = {}, collapseRepeatedLayouts = false) {
+const labelProps = { customerNamesBySource: new Map<string, string>(), numberRepeatedLayouts: true }
+
+function mount(pages: PackedImpositionItem[][], polygons: Record<string, Array<[number, number]>> = {}, collapseRepeatedLayouts = false, selectedImageId?: string) {
   const onSelect = vi.fn()
   const onPagesChange = vi.fn()
   const onEdit = vi.fn()
-  const canvas = (collapsed: boolean) => <ImpositionKonvaCanvas pages={pages} imageSources={{}} polygons={polygons} collapseRepeatedLayouts={collapsed} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={onSelect} onPagesChange={onPagesChange} onEdit={onEdit}/>
+  const canvas = (collapsed: boolean) => <ImpositionKonvaCanvas {...labelProps} pages={pages} imageSources={{}} polygons={polygons} selectedImageId={selectedImageId} collapseRepeatedLayouts={collapsed} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={onSelect} onPagesChange={onPagesChange} onEdit={onEdit}/>
   const view = render(canvas(collapseRepeatedLayouts))
   const stage = Konva.stages.at(-1)!
   const image = stage.find<Konva.Image>('Image')[0]
@@ -44,6 +46,33 @@ function mount(pages: PackedImpositionItem[][], polygons: Record<string, Array<[
 function begin(node: Konva.Image) { act(() => { node.fire('dragstart') }) }
 function move(node: Konva.Image, x: number, y: number) { act(() => { node.absolutePosition({ x, y }); node.fire('dragmove') }) }
 function end(node: Konva.Image) { act(() => { node.fire('dragend') }) }
+
+it('uses the source die line for both the selection and hit area, including the hanging tab', () => {
+  const polygon: Array<[number, number]> = [[1, 3], [4, 3], [5, 0], [6, 3], [9, 3], [7, 9], [1, 8]]
+  const copy = item('copy', 20, 20)
+  copy.image.sourceImageId = 'original'
+  const { stage, image } = mount([[copy]], { original: polygon }, false, 'copy')
+  const transformer = stage.findOne<Konva.Transformer>('Transformer')!
+  expect(transformer.borderEnabled()).toBe(false)
+  expect(transformer.rotateEnabled()).toBe(true)
+  const context = image.getLayer()!.getContext()
+  const moveTo = vi.spyOn(context, 'moveTo')
+  const lineTo = vi.spyOn(context, 'lineTo')
+  const closePath = vi.spyOn(context, 'closePath')
+  const stroke = vi.spyOn(context, 'stroke')
+  const fill = vi.spyOn(context, 'fillStrokeShape')
+  for (const draw of [image.sceneFunc(), image.hitFunc()]) {
+    moveTo.mockClear()
+    lineTo.mockClear()
+    closePath.mockClear()
+    draw.call(image, context, image)
+    expect(moveTo.mock.calls).toEqual([polygon[0]])
+    expect(lineTo.mock.calls).toEqual(polygon.slice(1))
+    expect(closePath).toHaveBeenCalledOnce()
+  }
+  expect(stroke).toHaveBeenCalledOnce()
+  expect(fill).toHaveBeenCalledWith(image)
+})
 
 it.each(Array.from({ length: 24 }, (_, index) => index * 15))('matches rendered contour coordinates to collision coordinates at %s degrees', rotation => {
   const polygon: Array<[number, number]> = [[1, 2], [19, 3], [14, 27], [4, 22]]
@@ -75,7 +104,7 @@ it('checks the committed sibling position when moving a second image after the f
 })
 
 it('draws centered unfilled holes with an outer-edge span independent of diameter and canvas scaling', () => {
-  const canvas = (diameter: number) => <ImpositionKonvaCanvas pages={[[item('art', 20, 20)]]} imageSources={{}} boardWidth={100} boardHeight={100} boardScale={2} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={2} holeSize={diameter} holeLeft={4} holeGap={20} zoom={1.5} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={() => {}}/>
+  const canvas = (diameter: number) => <ImpositionKonvaCanvas {...labelProps} pages={[[item('art', 20, 20)]]} imageSources={{}} boardWidth={100} boardHeight={100} boardScale={2} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={2} holeSize={diameter} holeLeft={4} holeGap={20} zoom={1.5} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={() => {}}/>
   const view = render(canvas(3))
   const stage = Konva.stages.at(-1)!
   for (const diameter of [3, 5]) {
@@ -345,7 +374,7 @@ it('decodes one shared image for 200 QT copies while the source is still loading
     packed.image.sourceImageId = 'shared-memory-source'
     return packed
   })]
-  const view = render(<ImpositionKonvaCanvas pages={pages} imageSources={{ 'shared-memory-source': 'data:image/png;base64,c2hhcmVkLW1lbW9yeS1zb3VyY2U=' }} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={() => {}}/>)
+  const view = render(<ImpositionKonvaCanvas {...labelProps} pages={pages} imageSources={{ 'shared-memory-source': 'data:image/png;base64,c2hhcmVkLW1lbW9yeS1zb3VyY2U=' }} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: 0 }} panMode={false} onSelectImage={() => {}}/>)
   expect(decoded).toHaveLength(1)
   act(() => decoded[0].dispatchEvent(new Event('load')))
   const nodes = Konva.stages.at(-1)!.find<Konva.Image>('Image')
@@ -414,7 +443,7 @@ it('keeps native image loading restricted to visible boards and survives StrictM
   native.invoke.mockResolvedValue('data:image/png;base64,AQ==')
   const pages = Array.from({ length: 80 }, (_, index) => [item(`visible-memory-${index}`, 10, 10)])
   const paths = Object.fromEntries(pages.map(([piece]) => [piece.image.id, piece.image.filePath]))
-  const canvas = (panY: number) => <StrictMode><ImpositionKonvaCanvas pages={pages} imagePaths={paths} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: panY }} panMode={false} onSelectImage={() => {}}/></StrictMode>
+  const canvas = (panY: number) => <StrictMode><ImpositionKonvaCanvas {...labelProps} pages={pages} imagePaths={paths} boardWidth={100} boardHeight={100} boardScale={1} effectiveX={5} effectiveY={5} effectiveWidth={90} effectiveHeight={90} spacing={3} holeCount={0} holeSize={3} holeLeft={2} holeGap={20} zoom={1} panOffset={{ x: 0, y: panY }} panMode={false} onSelectImage={() => {}}/></StrictMode>
   const view = render(canvas(0))
   await act(settlePreviews)
   for (let index = 0; index < 20; index++) {

@@ -42,7 +42,7 @@ export default function AutoImpositionOverlay({ onOpenTasks, onOpenTaskDetail }:
           <div className="auto-imposition-card-header">
             <div className="auto-imposition-card-title">
               <Bell size={16} color="#2563eb" />
-              <span>新增 {pendingAlert.jobs.length} 个待拼版订单</span>
+              <span>{pendingAlert.jobs[0]?.poolName} · 新增 {pendingAlert.jobs.length} 个订单</span>
             </div>
             <button
               type="button"

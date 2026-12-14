@@ -1185,12 +1185,18 @@ pub fn import_with_stage_workers(
             // temporary pixel validation and export; importing every split
             // asset as a raster preview wastes time and duplicates SQLite data.
             let mut source_images = asset_images::collect(&tree, &source_doc);
+            // The editor paints a background bitmap underneath the front artwork.
+            // Treat both as one face instead of guessing front/back by paint order.
+            let editor_front = matches!(svg_kind, svg_modes::classifier::SvgKind::Whole)
+                && source_images.len() == 2
+                && source_images[0].node_id == "order-image-background-bitmap"
+                && source_images[1].node_id == "source_image";
             annotate_source_image_roles(
                 svg_kind,
                 &mut source_images,
-                group_roles[index],
+                if editor_front { "front" } else { group_roles[index] },
             );
-            let asset_layer_role = if source_images.len() == 1 {
+            let asset_layer_role = if source_images.len() == 1 || editor_front {
                 let group_role = group_roles[index];
                 if group_role.is_empty() { "front" } else { group_role }
             } else {
@@ -1412,6 +1418,30 @@ mod tests {
         super::import_with_stage_workers(
             file.path(), "", "auto", "role-fixture", 1, |_, _, _| {}, |_| {},
         ).unwrap()
+    }
+
+    #[test]
+    fn order_editor_background_and_artwork_share_the_front_face() {
+        let file = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64mm" height="44mm" viewBox="-2 -2 64 44">
+          <g id="order-image-background"><image id="order-image-background-bitmap" width="64" height="44" href="data:image/png;base64,@PNG@"/></g>
+          <image id="source_image" width="60" height="40" href="data:image/png;base64,@PNG@"/>
+          <path id="cutline" fill="none" stroke="#ff0000" d="M-2 -2 H62 V42 H-2 Z"/>
+        </svg>"##.replace("@PNG@", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        std::fs::write(file.path(), svg).unwrap();
+        for mode in ["auto", "whole"] {
+            let assets = super::import_with_stage_workers(
+                file.path(), "a", mode, "order-editor", 1, |_, _, _| {}, |_| {},
+            ).unwrap();
+            assert_eq!(assets.len(), 1);
+            let asset = &assets[0];
+            assert_eq!(asset.source_layer_role, "front");
+            assert!((asset.source_group_width_mm - 64.0).abs() < 0.001);
+            assert!(asset.svg.contains("cutline"));
+            let images = asset.source_images.as_ref().unwrap();
+            assert_eq!(images.len(), 2);
+            assert!(images.iter().all(|image| image.layer_role == "front"));
+        }
     }
 
     #[test]

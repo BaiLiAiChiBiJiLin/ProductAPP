@@ -1,0 +1,7 @@
+# Install into a private converter virtual environment, never system Python.
+# PDFium's ordinary wheels do not enable V8/JavaScript or XFA.
+pypdfium2==5.14.0
+Pillow==12.3.0
+psd-tools==1.27.0
+attrs==26.1.0
+numpy==2.3.5

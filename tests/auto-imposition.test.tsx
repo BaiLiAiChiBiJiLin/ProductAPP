@@ -38,6 +38,7 @@ import {
   type NestResult,
   type ProductionImage,
 } from '../src/modules/imposition/impositionRecords'
+import { poolStorageKey } from '../src/modules/imposition/impositionPoolStore'
 import { DEFAULT_LAYOUT, DEFAULT_LAYOUT_PRESETS } from '../src/modules/imposition/layoutPresetStore'
 import type { PackedImpositionItem } from '../src/modules/imposition/ImpositionKonvaCanvas'
 import type { PackingEdit } from '../src/modules/imposition/packingEdits'
@@ -127,8 +128,9 @@ describe('autoImpositionAppend', () => {
 
   it('puts full repeat boards ahead of the sparse rebuilt subject tail and reuses that tail next time', async () => {
     const [old, repeat, base, next] = [makeImage('old', 26, 100), makeImage('repeat', 70, 100, 3),
-      makeImage('base', 80, 100), makeImage('next', 10, 100)]
+      makeImage('base', 80, 100), makeImage('next', 10, 100, 2)]
     const repeats = expandImpositionImages([repeat])
+    const nextCopies = expandImpositionImages([next])
     const layout = { ...DEFAULT_LAYOUT, plateWidth: 100, plateHeight: 100, effectiveRight: 0, effectiveWidth: 100, effectiveHeight: 100 }
     const items = [old, repeat, base, next].map(image => ({ id: image.id, widthMm: image.widthMm, heightMm: image.heightMm, lineOnly: image === base }))
     const lineOnlyBySource = new Map(items.map(item => [item.id, item.lineOnly]))
@@ -143,11 +145,14 @@ describe('autoImpositionAppend', () => {
     expect(first.plan.pages.map(page => page[0].image.id)).toEqual([...repeats.map(image => image.id), old.id, base.id])
     expect(first.tails[0]).toMatchObject({ index: 3, utilization: .26 })
 
-    solve.mockResolvedValueOnce(resultFor([place(old.id, 0, 26), place(next.id, 0, 10, 30)], 1))
-    const second = await repackAppendTail({ parent: first.plan, request, lineOnlyBySource, newCopies: [next], allCopies: [old, ...repeats, base, next], polygons, layout, threshold: .6, solve })
-    expect(solve.mock.calls[1][0].items.map(item => item.id)).toEqual([old.id, next.id])
+    const mixed = [place(old.id, 0, 26), place(next.id, 0, 10, 30)]
+    solve.mockResolvedValueOnce(resultFor([...mixed, place(nextCopies[1].id, 1, 10)], 2))
+    solve.mockResolvedValueOnce(resultFor([...mixed, place(nextCopies[1].id, 0, 10, 44)], 1))
+    const second = await repackAppendTail({ parent: first.plan, request, lineOnlyBySource, newCopies: nextCopies, allCopies: [old, ...repeats, base, ...nextCopies], polygons, layout, threshold: .6, solve })
+    expect(solve.mock.calls[2][0].items.map(item => item.id)).toEqual([old.id, next.id])
+    expect(solve.mock.calls[3][0].appendBoards?.[0].map(slot => slot.sourceId)).toEqual([old.id, next.id])
     expect(second.plan.pages[0]).toBe(first.plan.pages[0])
-    expect(second.plan.pages[3].map(item => item.image.id)).toEqual([old.id, next.id])
+    expect(second.plan.pages[3].map(item => item.image.id)).toEqual([old.id, ...nextCopies.map(image => image.id)])
     expect(second.plan.pages[4]).toBe(parent.pages[1])
   })
 
@@ -158,7 +163,7 @@ describe('autoImpositionAppend', () => {
     { label: '缺少同类板时新开主体板', mix: false, parentIds: ['base-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['new-subject'], ['base-first'], ['base-tail']] },
     { label: '缺少同类板时新开底座板', mix: false, parentIds: ['subject-first', 'subject-tail'], newIds: ['new-base'], calls: [['new-base']], order: [['subject-first'], ['subject-tail'], ['new-base']] },
     { label: '最后的主体板达标时直接开新板，前方稀疏主体板保持锁定', mix: false, parentIds: ['subject-tail', 'subject-first', 'base-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['subject-tail'], ['subject-first'], ['new-subject'], ['base-first'], ['base-tail']] },
-    { label: '有多块稀疏主体板时只重排最后一块，溢出新板排在底座前', mix: false, overflow: true, parentIds: ['subject-early', 'subject-tail', 'base-tail'], newIds: ['new-subject'], calls: [['subject-tail', 'new-subject']], order: [['subject-early'], ['subject-tail'], ['new-subject'], ['base-tail']] },
+    { label: '有多块稀疏主体板时只重排最后一块，溢出新板排在底座前', mix: false, overflow: true, parentIds: ['subject-early', 'subject-tail', 'base-tail'], newIds: ['new-subject'], calls: [['subject-tail', 'new-subject'], ['subject-tail', 'new-subject']], order: [['subject-early'], ['subject-tail'], ['new-subject'], ['base-tail']] },
     { label: '全部主体板达标时只为新增图元开板', mix: false, parentIds: ['subject-first', 'base-tail'], newIds: ['new-subject'], calls: [['new-subject']], order: [['subject-first'], ['new-subject'], ['base-tail']] },
     { label: '混排只重排全局尾板', mix: true, parentIds: ['subject-tail', 'base-first', 'base-tail'], newIds: ['new-subject'], calls: [['base-tail', 'new-subject']], order: [['subject-tail'], ['base-first'], ['base-tail', 'new-subject']] },
   ])('$label', async ({ mix, overflow, parentIds, newIds, calls, order }) => {
@@ -176,7 +181,7 @@ describe('autoImpositionAppend', () => {
       unplaced: [], sheetsUsed: overflow ? request.items.length : 1, utilization: .3, algorithm: 'test',
     }))
     const result = await repackAppendTail({ parent, request: {
-      plateWidthMm: 300, plateHeightMm: 464, effectiveWidthMm: 277, effectiveHeightMm: 440, effectiveRightMm: 5,
+      plateWidthMm: 300, plateHeightMm: 464, effectiveWidthMm: 277, effectiveHeightMm: 440, effectiveRightMm: 13,
       spacingMm: 3, objective: 'combined', allowBaseMixing: mix,
       items: allCopies.map(image => ({ id: image.id, widthMm: 20, heightMm: 20, lineOnly: lineOnlyBySource.get(image.id) })),
     }, lineOnlyBySource, newCopies, allCopies, polygons, layout: DEFAULT_LAYOUT, threshold: .6, solve })
@@ -285,6 +290,16 @@ describe('autoImpositionAppend', () => {
   })
 })
 
+function setTestPools(...groups: string[][]) {
+  localStorage.setItem(poolStorageKey(), JSON.stringify(groups.map((imageKeys, index) => ({
+    id: 'pool-' + index, name: '测试池' + index, color: 'blue', imageKeys,
+  }))))
+}
+
+function assignJobs(jobs: ImpositionJob[], records: Record<string, ImpositionRecord>) {
+  setTestPools(jobs.flatMap(job => records[job.id].images.map(image => job.id + '::' + image.id)))
+}
+
 describe('autoImpositionStore and UI workflow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -318,7 +333,85 @@ describe('autoImpositionStore and UI workflow', () => {
     resetAutoImpositionStore()
   })
 
-  it('fetches all pages including paid and unpaid pending jobs, ignores non-pending jobs, preserves paymentStatus, and echoes detail workspace with edit write-back', async () => {
+  it('only queues pool members, splits one order across pools and skips unassigned images', async () => {
+    const job = makeJob('split', '同一客户', 'unpaid', 3)
+    const record = { ...job, images: ['clear', 'glue', 'unassigned'].map(id => makeImage(id, 30, 30)) }
+    const solves: string[][] = []
+    mocks.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+      if (command === 'load_imposition_job') return record
+      if (command === 'load_imposition_geometry') return { polygon: rectPolygon(30, 30), lineOnly: false }
+      if (command === 'pack_imposition_irregular') {
+        const ids = (args.request as NestRequest).items.map(image => image.id)
+        solves.push(ids)
+        return {
+          placements: ids.map(id => ({ id, sheetIndex: 0, xMm: 10, yMm: 10, widthMm: 30, heightMm: 30, rotationDeg: 0 })),
+          unplaced: [], sheetsUsed: 1, utilization: 0.01, algorithm: 'tools/local',
+        }
+      }
+    })
+    await syncAutoImpositionOrders({ immediate: true })
+    expect(getAutoImpositionSnapshot().tasks).toHaveLength(0)
+    setTestPools(['split::glue'], [], ['split::clear'])
+    await syncAutoImpositionOrders({ immediate: true })
+    await waitFor(() => expect(getAutoImpositionSnapshot().tasks.map(task => task.stage)).toEqual(['completed', 'completed']))
+    expect(solves).toEqual([['split::glue'], ['split::glue'], ['split::glue'], ['split::clear'], ['split::clear'], ['split::clear']])
+    const tasks = getAutoImpositionSnapshot().tasks
+    expect(tasks.map(task => task.jobs[0].poolName)).toEqual(['测试池0', '测试池2'])
+    expect(tasks.map(task => task.records.split.images.map(image => image.id))).toEqual([['glue'], ['clear']])
+    await syncAutoImpositionOrders({ immediate: true })
+    expect(getAutoImpositionSnapshot().tasks).toHaveLength(2)
+    expect(mocks.invoke.mock.calls.some(([command]) => command === 'list_pending_impositions')).toBe(false)
+  })
+
+  it('resumes a partially claimed order after reload and only admits its newly pooled image', async () => {
+    const job = makeJob('partial', '分池客户', 'paid', 3)
+    const created: ImpositionJob[][] = []
+    setTestPools(['partial::done'], ['partial::new'])
+    mocks.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+      if (command === 'list_imposition_tasks') return {
+        records: [], total: 0, page: 1, pageSize: 20, runningCount: 0, queuedCount: 0, completedCount: 0,
+        claimedJobIds: [job.id], partialClaims: { partial: ['done'] },
+      }
+      if (command === 'load_imposition_job') return { ...job, images: ['done', 'new', 'outside'].map(id => makeImage(id, 30, 30)) }
+      if (command === 'create_imposition_task') {
+        created.push((args.input as { jobs: ImpositionJob[] }).jobs)
+        return { created: false, cancelledTaskIds: [] }
+      }
+    })
+    await syncAutoImpositionOrders({ immediate: true })
+    expect(created).toEqual([[expect.objectContaining({
+      id: 'partial', poolId: 'pool-1', poolImageIds: ['new'], sourceImageCount: 3, imageCount: 1,
+    })]])
+  })
+
+  it('queues a different pool without offering cross-pool append and rechecks membership before solving', async () => {
+    const job = makeJob('moved', '分池客户', 'paid', 2)
+    const solves: Array<(result: NestResult) => void> = []
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'load_imposition_job') return { ...job, images: ['a', 'b'].map(id => makeImage(id, 30, 30)) }
+      if (command === 'load_imposition_geometry') return { polygon: rectPolygon(30, 30), lineOnly: false }
+      if (command === 'pack_imposition_irregular') return new Promise<NestResult>(resolve => solves.push(resolve))
+    })
+    setTestPools(['moved::a'])
+    await syncAutoImpositionOrders({ immediate: true })
+    await waitFor(() => expect(solves).toHaveLength(1))
+    setTestPools(['moved::a'], ['moved::b'])
+    await syncAutoImpositionOrders({ immediate: true })
+    expect(getAutoImpositionSnapshot().pendingAlert).toBeUndefined()
+    expect(getAutoImpositionSnapshot().tasks[1].stage).toBe('queued')
+    setTestPools(['moved::a'], [])
+    for (let i = 0; i < 3; i++) {
+      await waitFor(() => expect(solves).toHaveLength(i + 1))
+      solves[i]({
+        placements: [{ id: 'moved::a', sheetIndex: 0, xMm: 10, yMm: 10, widthMm: 30, heightMm: 30, rotationDeg: 0 }],
+        unplaced: [], sheetsUsed: 1, utilization: 0.01, algorithm: 'tools/local',
+      })
+    }
+    await waitFor(() => expect(getAutoImpositionSnapshot().tasks[1].stage).toBe('cancelled'))
+    expect(solves).toHaveLength(3)
+  })
+
+  it('uses pooled paid and unpaid images, ignores non-pending jobs, preserves paymentStatus, and echoes detail workspace with edit write-back', async () => {
     const paidJob1 = makeJob('job-1', '客户甲', 'paid', 1)
     const completedJob: ImpositionJob = { ...makeJob('job-done', '已完成客户', 'paid', 1), status: 'completed' }
     const unpaidJob2 = makeJob('job-2', '客户乙', 'unpaid', 1)
@@ -327,6 +420,8 @@ describe('autoImpositionStore and UI workflow', () => {
       'job-1': { ...paidJob1, images: [makeImage('img-a', 80, 80, 2)] },
       'job-2': { ...unpaidJob2, images: [makeImage('img-b', 60, 60, 1)] },
     }
+    setTestPools(['job-1::img-a', 'job-2::img-b', 'job-done::old'])
+    records['job-done'] = { ...completedJob, images: [makeImage('old', 50, 50)] }
     const solverCalls: NestRequest[] = []
 
     mocks.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
@@ -470,17 +565,19 @@ describe('autoImpositionStore and UI workflow', () => {
     })
 
     // 1) Start task #1 with job1 (running)
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     await waitFor(() => expect(deferredSolves).toHaveLength(1))
     expect(getAutoImpositionSnapshot().tasks[0].stage).toBe('running')
 
     // 2) While #1 is running, job2 arrives -> pending alert opens (overlay displays 3 decisions)
     availableJobs = [job1, job2]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     expect(getAutoImpositionSnapshot().pendingAlert?.jobs.map(j => j.id)).toEqual(['j2'])
 
     render(<AutoImpositionOverlay onOpenTasks={() => {}} onOpenTaskDetail={() => {}} />)
-    expect(screen.getByText('新增 1 个待拼版订单')).toBeTruthy()
+    expect(screen.getByText('测试池0 · 新增 1 个订单')).toBeTruthy()
     expect(screen.getByRole('button', { name: '重新开始' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '继续排队' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '追加到 #1' })).toBeTruthy()
@@ -494,6 +591,7 @@ describe('autoImpositionStore and UI workflow', () => {
 
     // 4) While #1 is STILL running, job3 arrives and user clicks APPEND again -> merges into #2!
     availableJobs = [job1, job2, job3]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     act(() => resolvePendingAlert('append'))
     expect(getAutoImpositionSnapshot().tasks).toHaveLength(2)
@@ -549,10 +647,12 @@ describe('autoImpositionStore and UI workflow', () => {
     records.j4 = { ...job4, images: [makeImage('img4', 70, 70, 1)] }
     records.j5 = { ...job5, images: [makeImage('img5', 70, 70, 1)] }
     availableJobs = [job1, job2, job3, job4]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     await waitFor(() => expect(deferredSolves).toHaveLength(7))
 
     availableJobs = [job1, job2, job3, job4, job5]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     act(() => resolvePendingAlert('restart'))
 
@@ -586,11 +686,13 @@ describe('autoImpositionStore and UI workflow', () => {
     })
 
     // Start #1
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     await waitFor(() => expect(solves).toHaveLength(1))
 
     // Arrive c2 -> continue (serial queue)
     availableJobs = [job1, job2]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     act(() => resolvePendingAlert('continue'))
     await waitFor(() => expect(getAutoImpositionSnapshot().tasks).toHaveLength(2))
@@ -612,6 +714,7 @@ describe('autoImpositionStore and UI workflow', () => {
 
     // Arrive c3 while #2 running -> pending alert opens; then #2 finishes right before user clicks 'append'
     availableJobs = [job1, job2, job3]
+    assignJobs(availableJobs, records)
     await syncAutoImpositionOrders({ immediate: true })
     expect(getAutoImpositionSnapshot().pendingAlert?.targetRunningQueueNumber).toBe(2)
 

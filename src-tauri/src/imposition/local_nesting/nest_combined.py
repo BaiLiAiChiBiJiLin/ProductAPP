@@ -7,6 +7,7 @@ job or throws away its last validated complete result.
 """
 from collections import Counter
 import math
+import random
 
 from shapely import affinity
 
@@ -14,17 +15,21 @@ from nesting_common import (
     ORTHO_ALL,
     ORTHO_HORIZONTAL,
     ORTHO_VERTICAL,
+    build_masks,
     compact_and_refill,
     compact_board,
     non_orthogonal_count,
     orthogonalize_boards,
     pack_material_boards,
+    pack_batch,
     pack_one,
     pack_one_columns,
 )
 from nest_uniform import pack_uniform_boards
+from nest_compact import GEOMETRY_ERRORS, eligible, exchange_neighbours, gather_tail, insertion_seeds, relax, squeeze
 from nest_replan import occupied_grid
 from nesting_profile import profile_stage
+from nesting_rust import MaskBank, core_status
 
 MAX_REPAIR_SEARCHES = 32
 MAX_DONORS = 6
@@ -32,6 +37,10 @@ MAX_RECEIVERS = 8
 MAX_REPAIR_ROUNDS = 2
 MAX_TEMPLATE_SEARCHES = 96
 MAX_TEMPLATE_NEIGHBORHOODS = 12
+MAX_MIXED_TEMPLATES = 8
+MAX_MIXED_TRIALS = 96
+MAX_TAPER_TRIALS = 64
+MAX_MIXED_MASK_BYTES = 64 * 1024 * 1024
 # Integer costs are equivalent to 60% sheets / 40% cutting programs. Do not
 # normalize each cost against its baseline: that changes the user's tradeoff.
 SHEET_WEIGHT = 3
@@ -582,6 +591,22 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     return best
 
 
+def _take_from_donors(boards, donors, needed):
+    """Remove the exact transferred inventory, keeping physical indices stable."""
+    for index in donors:
+        if not any(needed.values()):
+            return
+        keep = []
+        for p in boards[index]:
+            if needed[p['i']] > 0:
+                needed[p['i']] -= 1
+            else:
+                keep.append(p)
+        boards[index] = keep
+    if any(needed.values()):
+        raise ValueError("补排数量超过后续板材的可用数量")
+
+
 def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
     """Pool demand from later templates, then fill every copy of a receiver equally."""
     if len(boards) < 3:
@@ -627,17 +652,7 @@ def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
                 candidate = list(best)
                 for index in receivers:
                     candidate[index] = refilled
-                for index in donors:
-                    if not any(to_remove.values()):
-                        break
-                    remaining = []
-                    for placement in best[index]:
-                        i = placement['i']
-                        if to_remove[i] > 0:
-                            to_remove[i] -= 1
-                        else:
-                            remaining.append(placement)
-                    candidate[index] = remaining
+                _take_from_donors(candidate, donors, to_remove)
                 candidate = [board for board in candidate if board]
                 _validate_complete(srcs, quantities, candidate, validate)
                 if best_rank is None:
@@ -656,8 +671,159 @@ def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
     return best
 
 
+def _mixed_trials(active, quota, args, rng):
+    """Alternate row and column searches with different artwork priorities."""
+    specs = []
+    for trial in range(MAX_MIXED_TRIALS):
+        ordered = active.copy()
+        if trial % 3 == 0:
+            ordered.sort(key=lambda s: -s['area'] * (.7 + .6 * rng.random()))
+        elif trial % 3 == 1:
+            rng.shuffle(ordered)
+        else:
+            ordered.sort(key=lambda s: -s['width'] * s['height'] * (.6 + .8 * rng.random()))
+        specs.append(dict(
+            srcs=ordered, remaining=quota, board_w=args.board_width, board_h=args.board_height,
+            gap=args.gap, margin=args.margin, res=args.resolution, seed=rng.randrange(100000),
+            mode=('top', 'low', 'bl')[trial % 3], order_mode='input',
+            lookahead=1 + (trial // 2) % 2, columns=trial % 2 == 0))
+    return specs
+
+
+def _mixed_repeat_plan(job, args, limit, trial_bank, validate, *, taper=False, batches=(), seed_offset=0):
+    """Repartition the whole demand, including copies locked in earlier templates."""
+    srcs = job['srcs']
+    remaining = list(job['quantities'])
+    # Split average demand between copies per template and copies per design.
+    # Leave the last partial lot free to mix all outstanding quantities.
+    types = sum(q > 0 for q in remaining)
+    repeat = max(2, math.isqrt(sum(remaining) // types))
+    if taper:
+        repeat = math.ceil(math.sqrt(sum(remaining) / types))
+    rng = random.Random(args.seed + seed_offset)
+    # Reserve room for spacing and some of each concavity: selecting by area
+    # alone leaves all the awkward, hard-to-interlock shapes for the tail.
+    weight = [s['area'] + args.gap / 2 * s['poly'].length
+              + .6 * (s['poly'].convex_hull.area - s['area']) for s in srcs]
+    boards = []
+    for step in range(MAX_MIXED_TEMPLATES):
+        slots = limit - len(boards)
+        if slots <= 0:
+            return None
+        # For a partially rebuilt run, decrease the batch size on each pass.
+        # Reserve the last few sheets for the exact per-design remainders.
+        if step < len(batches):
+            repeat = batches[step]
+        elif taper and slots <= repeat:
+            repeat = 1
+        quota = [q // repeat for q in remaining] if slots >= repeat else remaining
+        if not any(quota):
+            quota = remaining
+            if taper:
+                repeat = 1
+        active = [s for s in srcs if quota[s['i']]]
+        specs = _mixed_trials(active, quota, args, rng)
+        trials = pack_batch(trial_bank, specs[:MAX_TAPER_TRIALS] if taper else specs)
+        trials.sort(key=lambda pair: sum(weight[p['i']] for p in pair[0]), reverse=True)
+        for board, _unused in trials:
+            if not board:
+                continue
+            try:
+                validate([board])
+            except ValueError:
+                continue
+            counts = Counter(p['i'] for p in board)
+            available = min(remaining[i] // n for i, n in counts.items())
+            copies = repeat if taper else available
+            if not 1 <= copies <= min(slots, available):
+                continue
+            boards.extend([board] * copies)
+            for i, count in counts.items():
+                remaining[i] -= copies * count
+            if taper:
+                repeat = max(1, repeat - 1)
+            break
+        else:
+            return None
+        if not any(remaining):
+            return boards
+    return None
+
+
+def _repack_after_dense_run(job, args, baseline, trial_bank, validate):
+    """Keep the densest repeat intact, pooling all other templates into one demand."""
+    srcs = job['srcs']
+    groups = _template_groups(baseline)
+    if len(groups) < 4:
+        return None
+    runs = [g for g in groups if len(g) > 1]
+    if not runs:
+        return None
+    run = max(runs, key=lambda g: (_area(baseline[g[0]], srcs), len(g)))
+    prefix = [baseline[i] for i in run]
+    remaining = list(job['quantities'])
+    for board in prefix:
+        for p in board:
+            remaining[p['i']] -= 1
+    if sum(q > 0 for q in remaining) < 2:
+        return None
+    tail_job = dict(srcs=srcs, quantities=remaining)
+    limit = len(baseline) - len(prefix) - 1
+    best = _mixed_repeat_plan(tail_job, args, limit, trial_bank, validate, taper=True)
+    # Reserve one sheet for odd quantities. Splitting the rest into a half
+    # and two quarters lets the larger runs share multiples of the same lot.
+    # Vary the source order before discarding a feasible repetition schedule.
+    target = len(best) if best else limit
+    if 9 <= target <= 32 and core_status(trial_bank).get('current_backend') == 'rust':
+        bulk = target - 1
+        half = bulk // 2
+        quarter = (bulk - half) // 2
+        batches = (half, bulk - half - quarter, quarter, 1)
+        for seed_offset in range(3):
+            alternative = _mixed_repeat_plan(tail_job, args, target, trial_bank, validate,
+                                             taper=True, batches=batches, seed_offset=seed_offset)
+            if alternative and (not best or (len(alternative), len(_template_groups(alternative)))
+                                < (len(best), len(_template_groups(best)))):
+                best = alternative
+    return prefix + best if best else None
+
+
+def improve_mixed_repeats(job, args, baseline, validate, rank):
+    srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
+    active = [s for s in srcs if quantities[s['i']]]
+    if (len(baseline) < 4 or not 2 <= len(active) <= 48 or sum(quantities) < 2 * len(active)
+            or sum(quantities) > 64 * len(baseline) or args.resolution > .5
+            or core_status(bank).get('current_backend') != 'rust'):
+        return baseline
+    # Bound the extra memory and work. These masks use only a small raster
+    # allowance beyond half the requested gap. Exact contour checks are mandatory.
+    if sum(mask['mask'].nbytes for s in active for mask in bank[s['i']]) > MAX_MIXED_MASK_BYTES:
+        return baseline
+    try:
+        with MaskBank() as trial_bank:
+            for source in active:
+                i = source['i']
+                angles = [mask['angle'] for mask in bank[i]]
+                trial_bank[i] = build_masks([source], args.resolution, angles, args.gap,
+                                            args.gap / 2 + args.resolution / 10)[i]
+            # Keep a validated improvement even if the other search runs out of memory.
+            original = baseline
+            for rebuild in (False, True):
+                if rebuild:
+                    plan = _repack_after_dense_run(job, args, original, trial_bank, validate)
+                else:
+                    plan = _mixed_repeat_plan(job, args, len(baseline) - 1, trial_bank, validate)
+                if plan and rank(plan) < rank(baseline):
+                    _validate_complete(srcs, quantities, plan, validate)
+                    baseline = plan
+            bank._child_core_status = [*getattr(bank, '_child_core_status', []), core_status(trial_bank)]
+    except (ValueError, RuntimeError, MemoryError, SystemExit):
+        pass
+    return baseline
+
+
 def tighten_strategy_baseline(job, args, boards, strategy, validate, origin):
-    if len(boards) < 3:
+    if len(boards) < 2:
         return boards
     scorer = CuttingScore(job['srcs'], origin)
 
@@ -666,9 +832,65 @@ def tighten_strategy_baseline(job, args, boards, strategy, validate, origin):
         return (layouts, sheets) if strategy == 'uniform' else (sheets, layouts)
 
     best = tighten_repeated_from_later_boards(job, args, boards, validate, rank=rank)
-    if strategy == 'material':
-        best = consolidate_sparse_boards(job, args, best, validate, rank)
-    return best
+    best = consolidate_sparse_boards(job, args, best, validate, rank)
+    best = improve_mixed_repeats(job, args, best, validate, rank)
+    return rebuild_repeat_tail(job, args, best, validate, rank)
+
+
+def rebuild_repeat_tail(job, args, boards, validate, rank):
+    """Rebuild the last repeated layout together with its single-copy remainder.
+
+    One extra piece in every copy can empty an entire later sheet, even when
+    none of those pieces fit into the fixed positions of the original layout.
+    """
+    groups = _template_groups(boards)
+    last = next((j for j in reversed(range(len(groups))) if len(groups[j]) > 1), None)
+    if last is None or not 1 <= len(groups) - last - 1 <= MAX_DONORS:
+        return boards
+    srcs, bank = job['srcs'], job['bank']
+    receivers = groups[last]
+    repeat = len(receivers)
+    tail = [g[0] for g in groups[last + 1:]]
+    current = boards[receivers[0]]
+    demand = Counter(p['i'] for idx in receivers + tail for p in boards[idx])
+    quota = [demand[i] // repeat for i in range(len(srcs))]
+    if sum(quota) <= len(current):
+        return boards
+    active = [s for s in srcs if quota[s['i']]]
+    if len(active) > 48 or len(current) > 64:
+        return boards
+    try:
+        specs = _mixed_trials(active, quota, args, random.Random(args.seed))
+        if core_status(bank).get('current_backend') != 'rust':
+            specs = specs[:3]
+        trials = pack_batch(bank, specs)
+        trials.sort(key=lambda pair: (_area(pair[0], srcs), len(pair[0])), reverse=True)
+        tried = set()
+        for layout, _ in trials:
+            if len(layout) <= len(current) or _area(layout, srcs) <= _area(current, srcs):
+                continue
+            counts = Counter(p['i'] for p in layout)
+            remaining = tuple(demand[i] - repeat * counts[i] for i in range(len(srcs)))
+            if min(remaining) < 0 or remaining in tried:
+                continue
+            if len(tried) >= 3:
+                break
+            tried.add(remaining)
+            remainder = pack_material_boards(srcs, bank, remaining, args, max_sheets=len(tail) - 1)
+            if remainder is None:
+                continue
+            candidate = list(boards)
+            for idx in receivers:
+                candidate[idx] = layout
+            for offset, idx in enumerate(tail):
+                candidate[idx] = remainder[offset] if offset < len(remainder) else []
+            candidate = [board for board in candidate if board]
+            _validate_complete(srcs, job['quantities'], candidate, validate)
+            if rank(candidate) < rank(boards):
+                return candidate
+    except (ValueError, RuntimeError, MemoryError, SystemExit):
+        pass
+    return boards
 
 
 def consolidate_sparse_boards(job, args, boards, validate, rank):
@@ -686,8 +908,16 @@ def consolidate_sparse_boards(job, args, boards, validate, rank):
         sparse = sorted(singles, key=lambda index: (areas[index], index))[:6]
         best_candidate = best
         best_rank = rank(best)
-        for count in range(len(sparse), 1, -1):
-            indices = sorted(sparse[:count])
+        neighborhoods = [sparse[:count] for count in range(len(sparse), 1, -1)]
+        primary_searches = len(neighborhoods)
+        # The emptiest pair can have incompatible contours even when another
+        # sparse board has enough room after the artwork is reoriented.
+        neighborhoods.extend([sparse[0], partner] for partner in sparse[2:])
+        for attempt, neighborhood in enumerate(neighborhoods):
+            if attempt >= primary_searches and best_candidate is not best:
+                break
+            indices = sorted(neighborhood)
+            count = len(indices)
             if sum(areas[index] for index in indices) > (count - 1) * board_area + 1e-6:
                 continue
             demand = Counter(p['i'] for index in indices for p in best[index])
@@ -712,6 +942,166 @@ def consolidate_sparse_boards(job, args, boards, validate, rank):
     return best
 
 
+def fill_in_order(job, args, boards, validate, origin):
+    """Close raster gaps and move later pieces forward, even for a partial transfer."""
+    srcs, bank = job['srcs'], job['bank']
+    scorer = CuttingScore(srcs, origin)
+    result = list(boards)
+    groups = _template_groups(boards)
+    # Never punch holes in a repeated program. A receiver repeated N times
+    # may take a slot only if there are N copies available on later singles.
+    singles = [g[0] for g in groups if len(g) == 1]
+    for group in groups[:MAX_REPAIR_SEARCHES]:
+        board = result[group[0]]
+        if not board:
+            continue
+        donors = [idx for idx in reversed(singles) if idx > group[-1] and result[idx]]
+        counts = Counter(p['i'] for idx in donors for p in result[idx])
+        quota = [counts[i] // len(group) for i in range(len(srcs))]
+        try:
+            packed, moved = compact_board(srcs, board, args.board_width, args.board_height,
+                                          args.gap, args.margin, passes=4)
+            if moved < .1:
+                packed = board
+            additions = []
+            if any(quota):
+                additions = pack_one(srcs, bank, quota, args.board_width, args.board_height,
+                                     args.gap, args.margin, args.resolution, args.seed,
+                                     'top', 'large', args.lookahead,
+                                     initial_occupancy=occupied_grid(srcs, packed, args, bank))
+            if not additions and packed is board:
+                continue
+            candidate = list(result)
+            updated = packed + additions
+            for idx in group:
+                candidate[idx] = updated
+            if additions:
+                added = Counter(p['i'] for p in additions)
+                needed = Counter({i: count * len(group) for i, count in added.items()})
+                _take_from_donors(candidate, donors, needed)
+            pages = [b for b in candidate if b]
+            if scorer.score(pages)[2] > scorer.score([b for b in result if b])[2]:
+                continue
+            _validate_complete(srcs, job['quantities'], pages, validate)
+            result = candidate
+        except (ValueError, RuntimeError, MemoryError, SystemExit):
+            continue
+    return [b for b in result if b]
+
+
+def _slot_donors(boards, later, repeat):
+    """Take matching positions from all copies or none. Always reduce a single."""
+    singles = [g[0] for g in reversed(later) if len(g) == 1][:MAX_DONORS]
+    available = dict.fromkeys(p['i'] for idx in singles for p in boards[idx])
+    for i in available:
+        remaining = repeat
+        donors = {}
+        for idx in singles:
+            count = min(remaining, sum(p['i'] == i for p in boards[idx]))
+            if count:
+                donors[idx] = count
+                remaining -= count
+        for group in reversed(later):
+            if not remaining:
+                break
+            if len(group) == 1 or len(group) > remaining:
+                continue
+            count = min(remaining // len(group), sum(p['i'] == i for p in boards[group[0]]))
+            if count:
+                donors.update(dict.fromkeys(group, count))
+                remaining -= count * len(group)
+        if not remaining:
+            yield i, donors
+
+
+def _open_slot(job, args, boards, group, later, budget, validate, scorer):
+    srcs = job['srcs']
+    receiver = boards[group[0]]
+    candidates = sorted(_slot_donors(boards, later, len(group)), key=lambda pair: -srcs[pair[0]]['area'])
+    for i, donors in candidates[:3]:
+        if srcs[i].get('line_only') or srcs[i].get('excluded_black_ref'):
+            continue
+        for seed in insertion_seeds(srcs, receiver, srcs[i], args):
+            if not budget:
+                return boards
+            budget.pop()
+            packed = relax(srcs, receiver + [seed], args, args.board_height - 2 * args.margin, spread=False)
+            if packed is None:
+                continue
+            candidate = list(boards)
+            for index in group:
+                candidate[index] = packed
+            for index, count in donors.items():
+                _take_from_donors(candidate, [index], Counter({i: count}))
+            pages = [b for b in candidate if b]
+            if scorer.score(pages)[2] > scorer.score([b for b in boards if b])[2]:
+                continue
+            _validate_complete(srcs, job['quantities'], pages, validate)
+            return candidate
+    return boards
+
+
+def tighten_contours(job, args, boards, validate, origin):
+    """Fit extra copies by shifting neighbours, then gather the tail at the top."""
+    srcs = job['srcs']
+    groups = _template_groups(boards)
+    scorer = CuttingScore(srcs, origin)
+    result = boards
+    budget = list(range(24))
+    for offset, group in enumerate(groups[:MAX_RECEIVERS]):
+        index = group[0]
+        if not eligible(srcs, result[index], args):
+            continue
+        try:
+            for _ in range(2):
+                if not budget or len(result[index]) >= 32:
+                    break
+                updated = _open_slot(job, args, result, group, groups[offset + 1:], budget, validate, scorer)
+                if updated is result:
+                    break
+                result = updated
+        except GEOMETRY_ERRORS:
+            continue
+
+    targets = groups[:MAX_RECEIVERS]
+    exchanges_left = 2
+    if len(groups) > MAX_RECEIVERS:
+        targets.append(groups[-1])
+    for group in targets:
+        index = group[0]
+        board = result[index]
+        if not board:
+            continue
+        try:
+            packed = board
+            if (len(board) < len(boards[index]) and len(board) <= 32
+                    and not any(srcs[p['i']].get('line_only') or srcs[p['i']].get('excluded_black_ref')
+                                for p in board)):
+                counts = Counter(p['i'] for p in board)
+                remaining = [counts[i] for i in range(len(srcs))]
+                active = [s for s in srcs if counts[s['i']]]
+                specs = _mixed_trials(active, remaining, args, random.Random(args.seed))
+                limit = 16 if core_status(job['bank']).get('current_backend') == 'rust' else 2
+                packed = gather_tail(srcs, job['bank'], board, args, specs[:limit], validate)
+            elif eligible(srcs, packed, args) and non_orthogonal_count(packed) > len(packed) / 10:
+                packed = squeeze(srcs, packed, args, validate)
+                if exchanges_left and len(board) > len(boards[index]):
+                    exchanges_left -= 1
+                    packed = exchange_neighbours(srcs, packed, args, validate)
+            if packed is board:
+                continue
+            candidate = list(result)
+            for idx in group:
+                candidate[idx] = packed
+            pages = [b for b in candidate if b]
+            if scorer.score(pages)[2] <= scorer.score([b for b in result if b])[2]:
+                _validate_complete(srcs, job['quantities'], pages, validate)
+                result = candidate
+        except GEOMETRY_ERRORS:
+            continue
+    return [b for b in result if b]
+
+
 def backtrack_initial_tail(job, args, boards, validate, threshold):
     if len(boards) < 2:
         return boards
@@ -729,8 +1119,15 @@ def backtrack_initial_tail(job, args, boards, validate, threshold):
                  if utilization[i] < threshold and all(bank[p['i']] for p in boards[i])][:2]
     if not preceding:
         return boards
-    minimum = min(utilization)
-    best, best_score = boards, (len(boards), -minimum)
+    # Compare in production order. Maximizing minimum utilization used to
+    # take pieces off a nearly full sheet just to even out two partial sheets.
+    scorer = CuttingScore(srcs)
+
+    def score(pages):
+        return (len(pages), scorer.score(pages)[2],
+                tuple(-round(_area(board, srcs), 5) for board in pages))
+
+    best, best_score = boards, score(boards)
     trials = [[i] for i in preceding]
     if len(preceding) == 2:
         trials.append(preceding)
@@ -744,17 +1141,12 @@ def backtrack_initial_tail(job, args, boards, validate, threshold):
             if not replacement:
                 continue
             _validate_complete(srcs, quantities, replacement, validate)
-            untouched = [value for index, value in enumerate(utilization) if index not in indices]
-            candidate_minimum = min(untouched + [_area(board, srcs) / area for board in replacement])
-            count = len(boards) - len(indices) + len(replacement)
-            score = (count, -candidate_minimum)
-            if count == len(boards) and candidate_minimum - minimum < .05 - 1e-9:
-                continue
-            if score < best_score:
-                pages = dict(zip(indices, replacement))
-                best = [pages.get(i, board) for i, board in enumerate(boards)
-                        if i not in indices or i in pages]
-                best_score = score
+            pages = dict(zip(indices, replacement))
+            candidate = [pages.get(i, board) for i, board in enumerate(boards)
+                         if i not in indices or i in pages]
+            candidate_score = score(candidate)
+            if candidate_score < best_score:
+                best, best_score = candidate, candidate_score
         except (ValueError, RuntimeError, MemoryError, SystemExit):
             continue
     return best

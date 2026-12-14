@@ -142,7 +142,7 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
     void refreshImpositionTasksPage(pagination.page, pagination.pageSize)
   }, [])
 
-  const orderedTasks = [...tasks].sort((left, right) => right.queueNumber - left.queueNumber)
+  const orderedTasks = tasks.filter(task => !task.offPage).sort((left, right) => right.queueNumber - left.queueNumber)
   const isDbPaged = orderedTasks.some(task => task.dbId != null)
   const maxPage = Math.max(1, Math.ceil(pagination.total / pagination.pageSize))
   const currentPage = Math.min(pagination.page, maxPage)
@@ -182,19 +182,19 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
       title="拼版任务"
       description={
         sharedMode && !autoEnabled
-          ? '当前处于云端只读查看模式（本机未开启自动拼版）；如需由本机自动接单拼版，请开启下方「本机自动拼版」。'
-          : '自动检测全部待拼版订单（含付款与未付款）并按串行队列执行智能拼版，列表存数据库、详情快照存共享文件服务器。'
+          ? '本机正在查看共享任务。开启「本机自动拼版」后，将按拼版池优先级逐池排队。'
+          : '按拼版池优先级逐池排队，每个池单独计算。待分类图片留在拼版池页面。'
       }
       actions={
         <div className="imposition-list-actions">
           <Button type="primary" className="imposition-back-button" icon={<ArrowLeft size={16} />} onClick={onBack}>返回待拼版</Button>
-          <Button icon={<RefreshCw size={15} />} loading={syncing} onClick={() => void handleManualSync()}>刷新 / 检查新单</Button>
+          <Button icon={<RefreshCw size={15} />} loading={syncing} onClick={() => void handleManualSync()}>{autoEnabled ? '刷新 / 检查拼版池' : '刷新任务'}</Button>
         </div>
       }
       toolbar={
         <>
           <h2>任务设置</h2>
-          <Tooltip title="开启后本机将自动检测待拼版订单（含付款与未付款）并执行智能拼版；多台电脑协作时建议仅在拼版专用工作站开启。">
+          <Tooltip title="开启后，本机只处理已归池的图片。已付款和未付款均可入队，同一订单跨池时分别计算。">
             <label className="imposition-auto-toggle">
               <span>本机自动拼版</span>
               <Switch
@@ -241,7 +241,7 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
               <div className="imposition-tasks-banner" role="region" aria-label="待处理新订单提示">
                 <div className="imposition-tasks-banner-text">
                   <strong>
-                    检测到 {pendingAlert.jobs.length} 个新的待拼版订单（共 {pendingImageCount} 张图片）
+                    {pendingAlert.jobs[0]?.poolName} 新增 {pendingAlert.jobs.length} 个订单（共 {pendingImageCount} 张图片）
                   </strong>
                   <span>
                     {pendingAlert.targetRunningQueueNumber
@@ -295,7 +295,7 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
           loading={loadingTasks && !displayTasks.length}
           pagination={false}
           scroll={{ x: 1020 }}
-          locale={{ emptyText: autoEnabled ? '暂无拼版任务，系统检测到新的待拼版订单后将自动启动' : '暂无拼版任务（本机未开启自动拼版）' }}
+          locale={{ emptyText: autoEnabled ? '暂无拼版任务，图片归池后将自动排队' : '暂无拼版任务（本机未开启自动拼版）' }}
           columns={[
             {
               title: '队列',
@@ -313,6 +313,12 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
                   )}
                 </div>
               ),
+            },
+            {
+              title: '拼版池',
+              width: 135,
+              ellipsis: true,
+              render: (_, task) => task.jobs[0]?.poolName || '历史任务',
             },
             {
               title: '阶段',
@@ -446,7 +452,7 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
                   {(task.stage === 'running' || task.stage === 'queued') && (
                     <Popconfirm
                       title={`取消拼版任务 #${task.queueNumber}？`}
-                      description={task.stage === 'running' ? '将中止当前后台拼版计算并释放对应订单。' : '将移除此排队任务并释放对应订单。'}
+                      description="取消后会释放本任务的图片。开启自动拼版时，仍在池内的图片可再次入队。"
                       okText="确认取消"
                       cancelText="继续"
                       okButtonProps={{ danger: true }}
@@ -457,9 +463,11 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
                   )}
                   {task.stage === 'failed' && (
                     <>
-                      <Button type="link" size="small" icon={<RotateCcw size={14} />} onClick={() => retryAutoImpositionTask(task.id)}>
-                        重试
-                      </Button>
+                      {task.jobs[0]?.poolId && (
+                        <Button type="link" size="small" icon={<RotateCcw size={14} />} onClick={() => retryAutoImpositionTask(task.id)}>
+                          重试
+                        </Button>
+                      )}
                       <Button type="link" size="small" icon={<AlertCircle size={14} />} onClick={() => setErrorModalTask(task)}>
                         原因
                       </Button>
