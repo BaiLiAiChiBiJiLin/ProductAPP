@@ -1,20 +1,18 @@
-import { Button, Input, InputNumber, Segmented, Slider, Switch, Tag } from 'antd'
+import { Button, InputNumber, Segmented, Slider, Switch, Tag } from 'antd'
 import {
   ArrowDownToLine, ArrowUpToLine, Circle, Crosshair,
-  Hand, Move, PanelBottom, Plus, Redo2, RotateCcw, Sparkles, Trash2, Undo2, Waypoints,
+  Hand, PanelBottom, Plus, Redo2, RotateCcw, Sparkles, Trash2, Undo2, Waypoints,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
 import { positionPreset, positionPresets, roundPreset, standeePreset } from './attachmentGeometry'
 import type { ContourEditTool } from './contourEditing'
-import type { Background, Box, EditTab, ImageEditOptions, ImportedArtwork, Point, RoundHoleItem } from './types'
+import type { Background, Box, EditTab, ImageEditOptions, ImportedArtwork, RoundHoleItem } from './types'
 
 const offsetPresets = [1.5, 2, 3]
 
 const contourToolHints: Record<ContourEditTool, string> = {
-  view: '滚轮缩放，拖动平移。可用「调节点 / 推拉 / 平滑」直接在画布修边。',
+  view: '滚轮缩放，拖动平移。可用「调节点 / 平滑」直接在画布修边。',
   vertex: '框选多个节点按 Delete 删除，删除后自动圆滑过渡；也可拖动节点或双击删点。',
-  push: '按住拖动推拉节点弧度位置；按 [ / ] 可调整范围大小。',
-  smooth: '用鼠标扫过锯齿或尖角边缘，扫哪里平滑哪里；按 [ / ] 可调整范围大小。',
+  smooth: '沿边缘拖动以平滑曲线，保留主要节点。按 [ / ] 可调整范围。',
 }
 
 function NumberField({ label, value, onChange, min, max, step = 0.1, disabled }: {
@@ -24,36 +22,17 @@ function NumberField({ label, value, onChange, min, max, step = 0.1, disabled }:
   return <label>{label}<InputNumber aria-label={label} value={value} min={min} max={max} step={step} disabled={disabled} onChange={onChange} /></label>
 }
 
-function CoordinateField({ label, value, disabled, onChange }: { label: string; value?: number; disabled?: boolean; onChange: (value: number) => void }) {
-  const formatted = value === undefined ? '' : String(Number(value.toFixed(3)))
-  const [draft, setDraft] = useState<string>()
-  const cancelled = useRef(false)
-  return <label>{label}<Input aria-label={label} type="number" step="any" value={draft ?? formatted} disabled={disabled || value === undefined}
-    onFocus={() => { cancelled.current = false; setDraft(formatted) }} onChange={event => setDraft(event.target.value)}
-    onBlur={() => {
-      const next = draft?.trim() ? Number(draft) : NaN
-      if (!cancelled.current && Number.isFinite(next) && next !== value) onChange(next)
-      setDraft(undefined)
-    }}
-    onKeyDown={event => {
-      if (event.key !== 'Enter' && event.key !== 'Escape') return
-      event.preventDefault()
-      cancelled.current = event.key === 'Escape'
-      event.currentTarget.blur()
-    }} /></label>
-}
-
 function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
   return <label className="order-image-color">{label}<input aria-label={label} type="color" value={value} onChange={event => onChange(event.target.value)} /></label>
 }
 
 type Props = {
-  tab: EditTab; options: ImageEditOptions; background: Background; mask?: ImportedArtwork; point?: Point;
-  placement?: Box; confirming?: boolean; attachmentError?: string;
+  tab: EditTab; options: ImageEditOptions; background: Background; mask?: ImportedArtwork;
+  placement?: Box;
   roundHoles: RoundHoleItem[]; selectedHoleId?: string;
   onSelectHole: (id: string) => void; onAddHole: () => void; onRemoveHole: (id: string) => void;
   onUpdateHole: (id: string, change: Partial<RoundHoleItem>) => void;
-  onAttachmentComplete: () => void; onRoundPreset: () => void;
+  onRoundPreset: () => void;
   onOptions: (change: Partial<ImageEditOptions>) => void; onBackground: (change: Partial<Background>) => void;
   onImportLayer: (kind: 'background' | 'mask') => void; onRemoveMask: () => void; busy: boolean;
   contourTool: ContourEditTool; onContourToolChange: (tool: ContourEditTool) => void;
@@ -65,9 +44,9 @@ type Props = {
 }
 
 export default function ImageEditInspector({
-  tab, options, background, mask, point, placement, confirming, attachmentError,
+  tab, options, background, mask, placement,
   roundHoles, selectedHoleId, onSelectHole, onAddHole, onRemoveHole, onUpdateHole,
-  onAttachmentComplete, onRoundPreset, onOptions, onBackground, onImportLayer, onRemoveMask, busy,
+  onRoundPreset, onOptions, onBackground, onImportLayer, onRemoveMask, busy,
   contourTool, onContourToolChange, brushRadiusMm, onBrushRadiusChange, canEditContour, hasCustomOutline, contourNodes,
   canUndoContour, canRedoContour, onGlobalSmoothContour,
   onUndoContour, onRedoContour, onResetContour,
@@ -120,15 +99,14 @@ export default function ImageEditInspector({
         options={[
           { value: 'view', label: <span className="order-image-tool-opt"><Hand size={13} />浏览</span> },
           { value: 'vertex', label: <span className="order-image-tool-opt"><Waypoints size={13} />调节点</span> },
-          { value: 'push', label: <span className="order-image-tool-opt"><Move size={13} />推拉</span> },
           { value: 'smooth', label: <span className="order-image-tool-opt"><Sparkles size={13} />平滑</span> },
         ]}
       />
       <p className="order-image-hint">{contourToolHints[contourTool]}</p>
-      {(contourTool === 'push' || contourTool === 'smooth') && (
-        <label>{contourTool === 'smooth' ? '平滑范围' : '推拉范围'} · {brushRadiusMm.toFixed(1)} mm
+      {contourTool === 'smooth' && (
+        <label>平滑范围 · {brushRadiusMm.toFixed(1)} mm
           <Slider
-            ariaLabelForHandle={contourTool === 'smooth' ? '平滑范围' : '推拉范围'}
+            ariaLabelForHandle="平滑范围"
             min={0.5}
             max={15}
             step={0.5}
@@ -155,12 +133,8 @@ export default function ImageEditInspector({
     const activeHole = options.mode === 'roundHole'
       ? roundHoles.find(item => item.id === selectedHoleId) ?? roundHoles[0]
       : undefined
-    const activePoint = options.mode === 'roundHole' && activeHole
-      ? { x: activeHole.x, y: activeHole.y }
-      : point
     const activeDiameter = activeHole ? activeHole.diameterMm : options.holeDiameterMm
     const activeOuter = activeHole ? activeHole.outerDiameterMm : options.holeOuterDiameterMm
-    const activeClearance = activeHole ? activeHole.edgeClearanceMm : options.holeEdgeClearanceMm
 
     return <>
       <h2>孔与插口</h2>
@@ -199,11 +173,11 @@ export default function ImageEditInspector({
               )
             })}
           </div>
-          <p className="order-image-hint">可添加多个圆孔，点击列表或画布圆孔切换并拖动调整。</p>
+          <p className="order-image-hint">可添加多个圆孔。拖动松手或修改参数后自动更新轮廓。</p>
         </section>
       )}
       {options.mode === 'roundHole' && activeDiameter > 0 && activeHole && <section className="order-image-hole-presets" aria-label="重置孔位">
-        <h3>重置孔位</h3>
+        <h3>快捷孔位</h3>
         <div className="order-image-hole-positions">
           {positionPresets.map(({ label, yRatio }, index) => {
             const Icon = [ArrowUpToLine, Crosshair, ArrowDownToLine][index]
@@ -215,63 +189,45 @@ export default function ImageEditInspector({
           })}
         </div>
       </section>}
-      {options.mode !== 'outline' && <>
-        <div className="order-image-fields">
-          <CoordinateField label="位置 X（mm）" value={activePoint?.x} onChange={x => {
-            if (!activePoint) return
-            if (options.mode === 'roundHole' && activeHole) onUpdateHole(activeHole.id, { x })
-            else onOptions({ position: { x, y: activePoint.y } })
-          }} />
-          <CoordinateField label={options.mode === 'standee' ? '吸附 Y（mm）' : '位置 Y（mm）'}
-            value={activePoint?.y} disabled={options.mode === 'standee'}
-            onChange={y => {
-              if (!activePoint) return
-              if (options.mode === 'roundHole' && activeHole) onUpdateHole(activeHole.id, { y })
-              else onOptions({ position: { x: activePoint.x, y } })
-            }} />
-        </div>
-        <Button onClick={() => {
-          if (options.mode === 'roundHole' && activeHole) {
-            const preset = positionPreset(options, 0.13, placement)
-            onUpdateHole(activeHole.id, { x: preset.x, y: preset.y })
-          } else {
-            onOptions({ position: null })
-          }
-        }}>恢复自动位置</Button>
-      </>}
       <h3>圆孔</h3>
       <Button className="order-image-attachment-preset" icon={<Circle size={16} />}
         aria-pressed={options.mode === 'roundHole' && activeDiameter === roundPreset.holeDiameterMm && activeOuter === roundPreset.holeOuterDiameterMm}
         disabled={busy} onClick={onRoundPreset}>
-        标准圆孔 <small>ϕ 3.5 / 7 mm</small>
+        标准圆孔 <small>ϕ 3 / 7 mm</small>
       </Button>
       <div className="order-image-fields">
         <NumberField label="内径（mm）" value={activeDiameter} min={0} onChange={value => {
           if (value === null) return
-          if (options.mode === 'roundHole' && activeHole) onUpdateHole(activeHole.id, { diameterMm: value })
-          else onOptions({ holeDiameterMm: value })
+          if (options.mode === 'roundHole' && activeHole) {
+            const nextClearance = activeOuter !== null ? Math.max(0, (activeOuter - value) / 2) : activeHole.edgeClearanceMm
+            onUpdateHole(activeHole.id, { diameterMm: value, edgeClearanceMm: nextClearance })
+          } else {
+            const nextClearance = options.holeOuterDiameterMm !== null ? Math.max(0, (options.holeOuterDiameterMm - value) / 2) : options.holeEdgeClearanceMm
+            onOptions({ holeDiameterMm: value, holeEdgeClearanceMm: nextClearance })
+          }
         }} />
         <NumberField label="外径（mm）" value={activeOuter} min={0} onChange={value => {
-          if (value === null) return
-          if (options.mode === 'roundHole' && activeHole) onUpdateHole(activeHole.id, { outerDiameterMm: value })
-          else onOptions({ holeOuterDiameterMm: value })
+          if (options.mode === 'roundHole' && activeHole) {
+            const nextClearance = value !== null ? Math.max(0, (value - activeDiameter) / 2) : activeHole.edgeClearanceMm
+            onUpdateHole(activeHole.id, { outerDiameterMm: value, edgeClearanceMm: nextClearance })
+          } else {
+            const nextClearance = value !== null ? Math.max(0, (value - options.holeDiameterMm) / 2) : options.holeEdgeClearanceMm
+            onOptions({ holeOuterDiameterMm: value, holeEdgeClearanceMm: nextClearance })
+          }
         }} />
       </div>
-      <NumberField label="孔／插口边距（mm）" value={activeClearance} min={0} onChange={value => {
-        if (value === null) return
-        if (options.mode === 'roundHole' && activeHole) onUpdateHole(activeHole.id, { edgeClearanceMm: value })
-        else onOptions({ holeEdgeClearanceMm: value })
-      }} />
       <h3>插口</h3>
       <Button className="order-image-attachment-preset" icon={<PanelBottom size={16} />}
         aria-pressed={options.mode === 'standee' && options.standeeWidthMm === standeePreset.standeeWidthMm &&
           options.standeeHeightMm === standeePreset.standeeHeightMm && options.standeeStepHeightMm === standeePreset.standeeStepHeightMm}
-        onClick={() => onOptions({ ...standeePreset, mode: 'standee', position: options.mode === 'standee' ? options.position : null })}>
+        onClick={() => onOptions({ ...standeePreset, mode: 'standee', holes: [], position: options.mode === 'standee' ? options.position : null })}>
         标准插口 <small>15.6 × 4 mm</small>
       </Button>
       <div className="order-image-fields">{field('standeeWidthMm', '插口宽度（mm）', { min: 0 })}{field('standeeHeightMm', '插口总高（mm）', { min: 0 })}</div>
-      {field('standeeStepHeightMm', '台阶高度（mm）', { min: 0 })}
-      <Button type="primary" aria-label="完成" loading={confirming} disabled={busy || Boolean(attachmentError)} onClick={onAttachmentComplete}>完成</Button>
+      <div className="order-image-fields">
+        {field('standeeStepHeightMm', '台阶高度（mm）', { min: 0 })}
+        {field('holeEdgeClearanceMm', '插口边距（mm）', { min: 0 })}
+      </div>
     </>
   }
 

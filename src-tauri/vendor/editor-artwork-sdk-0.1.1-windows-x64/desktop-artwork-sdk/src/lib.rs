@@ -9,7 +9,7 @@ pub use cdr_processing::{
     GeometryConfig, Hole, HoleKind, Request as GeometryParams, outline_shapes, tinplate,
 };
 pub use conversion::{ArtworkFormat, Converter, NormalizedPng};
-pub use geometry::{ArtworkPlacement, GeometryOutput, preview_geometry, process_geometry};
+pub use geometry::{ArtworkOutlineCache, ArtworkPlacement, GeometryOutput, preview_geometry, process_geometry};
 pub use optimization::{Compression, PreparedPng, prepare_png};
 pub use white_ink::{WhiteInkMasks, WhiteInkParams, generate_white_ink};
 

@@ -30,7 +30,7 @@ from nesting_profile import (
 from nesting_common import make_masks, pack_material_boards
 from nest_uniform import pack_uniform_boards
 from nest_replan import append_to_fixed_boards, pack_template_replan, _placement
-from nest_combined import (CuttingScore, backtrack_initial_tail, fill_in_order,
+from nest_combined import (CuttingScore, _validate_complete, backtrack_initial_tail, dense_run_baseline, fill_in_order,
                            pack_combined_boards, tighten_contours, tighten_strategy_baseline)
 from nesting_rust import MaskBank, core_status, native_validate_board
 from shapely import affinity
@@ -166,6 +166,22 @@ def _load_baseline_cache(cache, key, strategy):
         return boards, cached_core
     except (OSError, ValueError, TypeError):
         return None, None
+
+
+def _dense_candidate(cache, key, job, args, validate):
+    """Only reuse completed runs for the same geometry, demand and finishing settings."""
+    boards, status = _load_baseline_cache(cache, key, 'dense')
+    if boards:
+        try:
+            _validate_complete(job['srcs'], job['quantities'], boards, validate)
+        except (ValueError, KeyError, TypeError, IndexError):
+            pass
+        else:
+            if not hasattr(job['bank'], '_native_status'):
+                job['bank']._native_status = dict(status)
+            return boards, True
+    with profile_stage('search.dense_runs'):
+        return dense_run_baseline(job, args, validate), False
 
 
 def _source(item, index, cache):
@@ -433,7 +449,7 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
     boards = []
     validated_cache = set()
     validate_all = lambda pages: _validate_boards(srcs, pages, width, height, gap, allow_base_mixing, validated_cache)
-    progress.emit("search", "开始搜索：" + ("综合最少，权重 60:40，比较基线后补排余隙并重组版式" if strategy == "combined" else ("切割方案优先，先排满模板再按 QT 配比复用" if strategy == "uniform" else "节省板材，每板多角度试排后选放入数量最多的方案")), 0, total, 25, True)
+    progress.emit("search", "开始搜索：" + ("综合最少，先减少板数，再减少切割方案，比较基线后补排余隙并重组版式" if strategy == "combined" else ("切割方案优先，先排满模板再按 QT 配比复用" if strategy == "uniform" else "节省板材，每板多角度试排后选放入数量最多的方案")), 0, total, 25, True)
     if template_repack is not None:
         if excluded:
             raise ValueError('跨方案重排的完整 QT 包含无效图片，结果未提交：' + '; '.join(item['id'] + '：' + item['reason'] for item in excluded))
@@ -480,6 +496,20 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                           completed, total, 25 + 65 * completed / max(1, total), True)
             group_key = _baseline_key(args, srcs, group_quantities, allow_base_mixing, line_only)
             validate_group = validate_all
+            dense, finished = None, False
+            if sum(n > 0 for n in group_quantities) >= 2 and not append_boards and not isolated:
+                dense_key = hashlib.sha256(json.dumps(
+                    [group_key, initial_threshold, left, top]).encode()).hexdigest()[:24]
+                dense, finished = _dense_candidate(cache, dense_key, group_job, args, validate_group)
+                if dense:
+                    # These baselines include tail finishing. Don't mix them
+                    # with raw baselines for other thresholds or fixed boards.
+                    group_key = dense_key
+                    group_job['denseRun'] = True
+                    group_progress('复用已校验的密排版式' if finished else '高数量款式已排满，核对剩余版式',
+                                   group_total if strategy == "uniform" else 0, group_total)
+                if finished:
+                    prof.meta["baselineReused"].append("dense")
             if not group_total:
                 group_boards = []
             elif strategy == "combined":
@@ -491,6 +521,11 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                         precomputed[base_name] = cached_boards
                         reused_core = reused_core or cached_core
                         prof.meta["baselineReused"].append(base_name)
+                if dense:
+                    precomputed.setdefault("uniform", dense)
+                    if "material" not in precomputed:
+                        precomputed["material"] = pack_material_boards(
+                            srcs, bank, group_quantities, args, max_sheets=len(dense) - 1) or dense
                 group_boards = pack_combined_boards(
                     group_job, args, group_progress, origin=(left, top),
                     validate=validate_group, precomputed=precomputed or None)
@@ -501,33 +536,47 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
                 def uniform_progress(template, repeat, count, remaining):
                     group_progress(f"方案 {template + 1}：尝试复用 {repeat} 块，单板已放 {count} 张；尚余 {remaining} 张",
                                    group_total - remaining, group_total)
-                group_boards, _, _ = pack_uniform_boards(group_job, args, uniform_progress)
-                validate_group(group_boards)
-                group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
-                _save_baseline_cache(cache, group_key, "uniform", group_boards, core_status(bank))
+                group_boards = dense
+                if not group_boards:
+                    group_boards, _, _ = pack_uniform_boards(group_job, args, uniform_progress)
+                    validate_group(group_boards)
+                    group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
+                    _save_baseline_cache(cache, group_key, "uniform", group_boards, core_status(bank))
             else:
                 def material_progress(board, attempt, count, remaining):
                     group_progress(f"第 {board + 1} 块板材，第 {attempt} 次试排：当前放入 {count} 张；尚余 {remaining} 张",
                                    group_total - remaining - count, group_total)
-                group_boards = pack_material_boards(srcs, bank, group_quantities, args, progress=material_progress)
-                validate_group(group_boards)
-                group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
-                _save_baseline_cache(cache, group_key, "material", group_boards, core_status(bank))
-            if initial_threshold is not None and not append_boards:
+                group_boards = pack_material_boards(srcs, bank, group_quantities, args, progress=material_progress,
+                                                    max_sheets=len(dense) - 1 if dense else None)
+                if group_boards:
+                    validate_group(group_boards)
+                    group_boards = tighten_strategy_baseline(group_job, args, group_boards, strategy, validate_group, (left, top))
+                    if not dense:
+                        _save_baseline_cache(cache, group_key, "material", group_boards, core_status(bank))
+                else:
+                    group_boards = dense
+            using_dense = dense is not None and group_boards == dense
+            reuse_finished = using_dense and finished
+            if initial_threshold is not None and not append_boards and not reuse_finished:
                 group_progress('回溯合并尾板', group_total, group_total)
                 group_boards = backtrack_initial_tail(
                     group_job, args, group_boards, validate_group,
                     max(0., min(100., initial_threshold)) / 100,
                 )
-            if group_boards:
+            if group_boards and not reuse_finished:
                 group_progress('按顺序压紧轮廓，优先补满前板', group_total, group_total)
                 group_boards = fill_in_order(group_job, args, group_boards, validate_group, (left, top))
                 if not append_boards:
                     group_progress('按实际刀线挪动相邻图案，补排前板并收拢尾板', group_total, group_total)
                     with profile_stage('search.tighten_contours'):
                         group_boards = tighten_contours(group_job, args, group_boards, validate_group, (left, top))
-                if strategy == "combined":
-                    group_job['combinedDiagnostics']['final'] = CuttingScore(srcs, (left, top)).metrics(group_boards)
+                if using_dense:
+                    _validate_complete(srcs, group_quantities, group_boards, validate_group)
+                    _save_baseline_cache(cache, group_key, "dense", group_boards, core_status(bank))
+            if group_boards and dense and strategy == "material":
+                _save_baseline_cache(cache, group_key, strategy, group_boards, core_status(bank))
+            if group_boards and strategy == "combined":
+                group_job['combinedDiagnostics']['final'] = CuttingScore(srcs, (left, top)).metrics(group_boards)
             boards.extend(group_boards)
             placed = Counter(p['i'] for board in group_boards for p in board)
             for source, qty in zip(srcs, quantities):
@@ -583,7 +632,7 @@ def _solve_impl(request, prof, *, cache_dir=None, progress=None, resolution=.5):
     )
     result = dict(placements=placements, unplaced=unplaced, sheetsUsed=len(boards),
                 utilization=area / (len(boards) * width * height) if boards else 0,
-                algorithm="tools/" + ("template-repack（整款数量迁移，固定落点与余隙补排）" if template_repack is not None else ("combined（综合最少，权重 60:40 · 余隙补排与版式重组）" if strategy == "combined" else ("uniform（切割方案优先，重复统一版式）" if strategy == "uniform" else "material（节省板材，单板尽量多放）"))) + " · " + core_label,
+                algorithm="tools/" + ("template-repack（整款数量迁移，固定落点与余隙补排）" if template_repack is not None else ("combined（综合最少，先减少板数，再减少切割方案 · 余隙补排与版式重组）" if strategy == "combined" else ("uniform（切割方案优先，重复统一版式）" if strategy == "uniform" else "material（节省板材，单板尽量多放）"))) + " · " + core_label,
                 excludedItems=excluded, warnings=warnings, searchCore=search_core)
     if combined_diagnostics:
         result['combinedDiagnostics'] = (next(iter(combined_diagnostics.values()))

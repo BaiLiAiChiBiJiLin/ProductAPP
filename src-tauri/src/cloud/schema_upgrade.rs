@@ -47,7 +47,7 @@ fn initialize_locked(conn: &mut impl Queryable) -> Result<()> {
         }
     }
     crate::imposition_layout_presets::initialize_cloud_store(conn)?;
-    ensure_user_admin_columns(conn)?;
+    ensure_user_columns(conn)?;
     // Custom product choices belong to each installation's local SQLite store.
     // Snapshot product names/attributes are self-contained and remain untouched.
     conn.query_drop("DROP TABLE IF EXISTS pf_custom_products")
@@ -119,13 +119,14 @@ fn upgrade_v1(conn: &mut impl Queryable) -> Result<()> {
     Ok(())
 }
 
-fn ensure_user_admin_columns(conn: &mut impl Queryable) -> Result<()> {
+fn ensure_user_columns(conn: &mut impl Queryable) -> Result<()> {
     for (column, definition) in [
         ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE AFTER active"),
         (
             "admin_passphrase_hash",
             "VARCHAR(255) NULL AFTER is_admin",
         ),
+        ("dashboard_role", "VARCHAR(24) NULL"),
     ] {
         let present: u64 = conn
             .exec_first(

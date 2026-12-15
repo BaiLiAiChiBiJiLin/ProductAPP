@@ -1,7 +1,24 @@
 //! Browser entry point. The HTTP service uses the same build_geometry and SVG helpers.
+use std::sync::Arc;
+
 use super::*;
 
+pub type TracedContour = MultiPolygon<f64>;
+
 pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryError> {
+    process_with_trace(request, (mask.width(), mask.height()), |size, settings| {
+        mask.trace_contour(size[0], size[1], settings)
+            .map(Arc::new)
+            .map_err(|error| GeometryError::Processing(error.to_string()))
+    })
+}
+
+/// The caller can reuse the alpha trace for identical dimensions and settings.
+pub fn process_with_trace(
+    request: &Request,
+    pixel: (u32, u32),
+    trace: impl FnOnce([f64; 2], OutlineSettings) -> Result<Arc<TracedContour>, GeometryError>,
+) -> Result<String, GeometryError> {
     let bad = |message: &str| GeometryError::BadRequest(message.into());
     let width = request
         .width_mm
@@ -47,6 +64,10 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
         alpha_threshold: request.alpha_threshold.unwrap_or(127),
         offset_mm: offset,
         tool_diameter_mm: tool,
+        bridge_width_mm: resolve_bridge_width_mm(
+            request.bridge_width_mm,
+            request.editor_config.as_ref().and_then(|config| config.contour.as_ref()),
+        )?,
         smoothing_mm: smoothing,
         minimum_component_area_mm2: 0.02,
     };
@@ -55,6 +76,8 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
         (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => Some([w, h]),
         _ => return Err(bad("Target width and height must both be positive.")),
     };
+    let needs_trace = request.outline_shape == "customize"
+        && request.custom_outline.as_deref().is_none_or(|polygons| polygons.is_empty());
     let (width, height, built, scale) = if tinplate::is_tinplate(&request.outline_shape) {
         let (cut_offset_mm, bleed_offset_mm) = resolve_tinplate_offsets(request)?;
         let display_target = tinplate::resolve_display_box(request.target_width_mm, request.target_height_mm);
@@ -71,8 +94,8 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
             .bleed
             .bounding_rect()
             .ok_or_else(|| bad("Empty tinplate bleed outline."))?;
-        let px_w = f64::from(mask.width());
-        let px_h = f64::from(mask.height());
+        let px_w = f64::from(pixel.0);
+        let px_h = f64::from(pixel.1);
         let cover = (bleed_rect.width() / px_w).max(bleed_rect.height() / px_h);
         let img_w = px_w * cover;
         let img_h = px_h * cover;
@@ -83,27 +106,17 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
             hole.x *= img_w / width;
             hole.y *= img_h / height;
         }
-        let built = build_geometry(&candidate, mask, img_w, img_h, settings, None, [img_w, img_h])?;
+        let built = build_geometry_from_trace(&candidate, img_w, img_h, settings, None)?;
         (img_w, img_h, built, img_w / width)
     } else if let Some(target) = target {
-        let pixel = (mask.width(), mask.height());
         let seed = (target[0] / pixel.0 as f64).min(target[1] / pixel.1 as f64);
         let initial = [pixel.0 as f64 * seed, pixel.1 as f64 * seed];
-        let traced = if request.outline_shape == "customize"
-            && request.custom_outline.as_deref().is_none_or(|p| p.is_empty())
-        {
-            Some(
-                mask.trace_contour(
-                    initial[0],
-                    initial[1],
-                    OutlineSettings {
-                        smoothing_mm: 0.0,
-                        minimum_component_area_mm2: 0.0,
-                        ..settings
-                    },
-                )
-                .map_err(|e| GeometryError::Processing(e.to_string()))?,
-            )
+        let traced = if needs_trace {
+            Some(trace(initial, OutlineSettings {
+                smoothing_mm: 0.0,
+                minimum_component_area_mm2: 0.0,
+                ..settings
+            })?)
         } else {
             None
         };
@@ -133,7 +146,9 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
                     }
                 }
             }
-            let built = build_geometry(&candidate, mask, w, h, settings, traced.as_ref(), initial)?;
+            let built = build_geometry_from_trace(
+                &candidate, w, h, settings, traced.as_deref().map(|outline| (outline, Some(initial))),
+            )?;
             let bounds = built
                 .geometry
                 .bounding_rect()
@@ -148,20 +163,15 @@ pub fn process(request: &Request, mask: &AlphaMask) -> Result<String, GeometryEr
             initial[0] * scale / width,
         )
     } else {
-        (
-            width,
-            height,
-            build_geometry(
-                request,
-                mask,
-                width,
-                height,
-                settings,
-                None,
-                [width, height],
-            )?,
-            1.0,
-        )
+        let traced = if needs_trace {
+            Some(trace([width, height], settings)?)
+        } else {
+            None
+        };
+        let built = build_geometry_from_trace(
+            request, width, height, settings, traced.as_deref().map(|outline| (outline, None)),
+        )?;
+        (width, height, built, 1.0)
     };
     let outline_bounds = built.geometry.bounding_rect().ok_or_else(|| bad("Empty finished outline."))?;
     let mut document = svg_with_white_ink_and_tinplate(

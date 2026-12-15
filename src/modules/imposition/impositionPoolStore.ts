@@ -15,6 +15,7 @@ export type ImpositionPool = {
   id: string
   name: string
   color: typeof POOL_COLOR_OPTIONS[number]['value']
+  parentId?: string
   imageKeys: string[]
   rule?: PoolClassificationRule
   manualExcludedKeys?: string[]
@@ -35,13 +36,18 @@ export function sanitizePools(value: unknown): ImpositionPool[] {
   if (!Array.isArray(value)) throw new Error('拼版池配置格式错误')
   const ids = new Set<string>()
   const assigned = new Set<string>()
-  return value.map((entry: unknown) => {
+  const parsed = value.map((entry: unknown) => {
     if (!entry || typeof entry !== 'object' || !('id' in entry) || typeof entry.id !== 'string' || !entry.id || ids.has(entry.id)
       || !('name' in entry) || typeof entry.name !== 'string' || !entry.name.trim()
       || !('color' in entry) || !POOL_COLORS.includes(entry.color as ImpositionPool['color'])
       || !('imageKeys' in entry) || !Array.isArray(entry.imageKeys) || !entry.imageKeys.every(key => typeof key === 'string')) throw new Error('拼版池配置格式错误')
     ids.add(entry.id)
     const raw = entry as Record<string, unknown>
+    let parentId: string | undefined
+    if (raw.parentId !== undefined && raw.parentId !== null) {
+      if (typeof raw.parentId !== 'string' || !raw.parentId.trim()) throw new Error('拼版池父级标识格式错误')
+      parentId = raw.parentId
+    }
     const imageKeys = entry.imageKeys.filter(key => { if (assigned.has(key)) return false; assigned.add(key); return true })
     const rule = normalizePoolRule(raw.rule)
     let manualExcludedKeys: string[] | undefined
@@ -57,11 +63,115 @@ export function sanitizePools(value: unknown): ImpositionPool[] {
       id: entry.id,
       name: entry.name,
       color: entry.color as ImpositionPool['color'],
+      ...(parentId ? { parentId } : {}),
       imageKeys,
       ...(rule ? { rule } : {}),
       ...(manualExcludedKeys ? { manualExcludedKeys } : {}),
     }
   })
+
+  const byId = new Map(parsed.map(pool => [pool.id, pool]))
+  for (const pool of parsed) {
+    if (!pool.parentId) continue
+    if (pool.parentId === pool.id || !byId.has(pool.parentId)) {
+      throw new Error('拼版池父级关系无效')
+    }
+    const visited = new Set<string>([pool.id])
+    let cursor: string | undefined = pool.parentId
+    while (cursor) {
+      if (visited.has(cursor)) throw new Error('拼版池父级关系存在循环')
+      visited.add(cursor)
+      cursor = byId.get(cursor)?.parentId
+    }
+  }
+  return parsed
+}
+
+export function getChildPools(pools: ImpositionPool[], parentId?: string): ImpositionPool[] {
+  return pools.filter(pool => (pool.parentId ?? undefined) === (parentId ?? undefined))
+}
+
+export function getPoolPath(pools: ImpositionPool[], poolId?: string): ImpositionPool[] {
+  if (!poolId) return []
+  const byId = new Map(pools.map(pool => [pool.id, pool]))
+  const path: ImpositionPool[] = []
+  const visited = new Set<string>()
+  let cursor: string | undefined = poolId
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor)
+    const pool = byId.get(cursor)
+    if (!pool) break
+    path.unshift(pool)
+    cursor = pool.parentId
+  }
+  return path
+}
+
+export function getPoolDescendantIds(pools: ImpositionPool[], poolId: string): string[] {
+  const childrenByParent = new Map<string, ImpositionPool[]>()
+  for (const pool of pools) {
+    if (!pool.parentId) continue
+    const list = childrenByParent.get(pool.parentId) ?? []
+    list.push(pool)
+    childrenByParent.set(pool.parentId, list)
+  }
+  const result: string[] = []
+  const visited = new Set<string>([poolId])
+  const visit = (id: string) => {
+    for (const child of childrenByParent.get(id) ?? []) {
+      if (visited.has(child.id)) continue
+      visited.add(child.id)
+      visit(child.id)
+      result.push(child.id)
+    }
+  }
+  visit(poolId)
+  return result
+}
+
+/**
+ * Orders pools in post-order (children/descendants before parent, preserving sibling order).
+ * Used when creating imposition tasks so sub-pools are processed first and fall back to parent.
+ */
+export function orderPoolsChildrenFirst(pools: ImpositionPool[]): ImpositionPool[] {
+  const byId = new Map(pools.map(pool => [pool.id, pool]))
+  const childrenByParent = new Map<string | undefined, ImpositionPool[]>()
+  for (const pool of pools) {
+    const parentKey = pool.parentId && byId.has(pool.parentId) ? pool.parentId : undefined
+    const list = childrenByParent.get(parentKey) ?? []
+    list.push(pool)
+    childrenByParent.set(parentKey, list)
+  }
+  const ordered: ImpositionPool[] = []
+  const visited = new Set<string>()
+  const visit = (pool: ImpositionPool) => {
+    if (visited.has(pool.id)) return
+    visited.add(pool.id)
+    for (const child of childrenByParent.get(pool.id) ?? []) {
+      visit(child)
+    }
+    ordered.push(pool)
+  }
+  for (const root of childrenByParent.get(undefined) ?? []) {
+    visit(root)
+  }
+  for (const pool of pools) {
+    if (!visited.has(pool.id)) visit(pool)
+  }
+  return ordered
+}
+
+export function removePoolPromotingChildren(pools: ImpositionPool[], poolId: string): ImpositionPool[] {
+  const target = pools.find(pool => pool.id === poolId)
+  if (!target) return pools
+  return pools
+    .filter(pool => pool.id !== poolId)
+    .map(pool => {
+      if (pool.parentId !== poolId) return pool
+      if (target.parentId) return { ...pool, parentId: target.parentId }
+      const { parentId: _removed, ...rest } = pool
+      return rest
+    })
 }
 
 export function readPools(): ImpositionPool[] {

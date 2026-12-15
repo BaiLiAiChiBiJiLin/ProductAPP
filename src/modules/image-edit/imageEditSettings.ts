@@ -18,15 +18,16 @@ export function initialOptions(artwork: Pick<ImportedArtwork, 'widthPx' | 'heigh
     widthMm: Number((artwork.widthPx * mmPerPixel).toFixed(4)),
     heightMm: Number((artwork.heightPx * mmPerPixel).toFixed(4)),
     targetWidthMm: null, targetHeightMm: null, imageOffsetXMm: 0, imageOffsetYMm: 0,
-    outlineOffsetMm: 2, alphaThreshold: 20, toolDiameterMm: 2, smoothingMm: 0.02,
+    outlineOffsetMm: 2, alphaThreshold: 20, toolDiameterMm: 2, bridgeWidthMm: 5, smoothingMm: 0.02,
     strokeWidthMm: 0.076, strokeColor: '#FF0000', tinplateCutOffsetMm: 6, tinplateBleedOffsetMm: 1.5,
-    holeDiameterMm: 3.5, holeOuterDiameterMm: null, holeEdgeClearanceMm: 2,
+    holeDiameterMm: 3, holeOuterDiameterMm: 7, holeEdgeClearanceMm: 2,
     standeeWidthMm: 15.6, standeeHeightMm: 5.5, standeeStepHeightMm: 4, position: null, holes: [],
     whiteInk: true, whiteInkContract: true, whiteInkContractMm: 0.1, whiteInkOpacity: 0.38,
   }
 }
 
 export function settingsError(options: ImageEditOptions) {
+  if (!Number.isFinite(options.bridgeWidthMm) || options.bridgeWidthMm < 0) return '连接桥宽须为有限的非负数'
   if (options.widthMm <= 0 || options.heightMm <= 0) return '图稿宽高须大于 0'
   if ((options.targetWidthMm === null) !== (options.targetHeightMm === null)
     || (options.targetWidthMm !== null && options.targetWidthMm <= 0)

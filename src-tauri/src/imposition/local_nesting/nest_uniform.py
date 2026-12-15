@@ -69,22 +69,34 @@ def _repeat_candidates(remaining, srcs, baseline):
             eligible.append(repeat)
     if len(eligible) <= 3:
         return eligible
-    return sorted({eligible[0], eligible[len(eligible) // 2], eligible[-1]})
+    picked = {eligible[0], eligible[len(eligible) // 2], eligible[-1]}
+    total_area = sum(srcs[i]['area'] * q for i, q in enumerate(remaining) if q > 0)
+    if base_area > 1e-7:
+        target = int(total_area // base_area)
+        for cand in (target, target - 1):
+            if cand in eligible:
+                picked.add(cand)
+    return sorted(picked)
 
 
-def _dense_frontier(candidates, srcs, total_left=None):
+def _dense_frontier(candidates, srcs, total_left=None, remaining=None):
     """Discard sparse layouts even when they could be repeated many times."""
-    measured = [(placed, len(placed), _area(placed, srcs)) for placed in candidates if placed]
+    measured = [
+        (placed, len(placed), _area(placed, srcs),
+         _repeat_count(placed, remaining) if remaining is not None else 1)
+        for placed in candidates if placed
+    ]
     if not measured:
         return []
-    max_area = max(area for _, _, area in measured)
+    max_area = max(area for _, _, area, _ in measured)
     area_floor = max_area * 0.88 - 1e-7
-    return [placed for placed, count, area in measured
+    return [placed for placed, count, area, rep in measured
             if (area >= area_floor or (total_left is not None and count >= total_left))
             and not any(
-                other_count >= count and other_area >= area - 1e-7
-                and (other_count > count or other_area > area + 1e-7)
-                for _, other_count, other_area in measured)]
+                other_rep >= rep
+                and other_count >= count and other_area >= area - 1e-7
+                and (other_rep > rep or other_count > count or other_area > area + 1e-7)
+                for _, other_count, other_area, other_rep in measured)]
 
 
 def _complete_repeat_template(job, args, sheet_limit, progress):
@@ -448,25 +460,58 @@ def pack_uniform_boards(job, args, progress=None):
                         if lat_q:
                             candidates.append(lat_q)
                             best_for_quota = max(best_for_quota, len(lat_q))
+                    elif quota_multi:
+                        lead_candidates = [i for i, q in enumerate(quota) if q >= 2]
+                        if lead_candidates:
+                            lead_i = max(lead_candidates, key=lambda i: (srcs[i]['area'] * quota[i], srcs[i]['area'], -i))
+                            seed_rem = [0] * len(srcs)
+                            seed_rem[lead_i] = quota[lead_i]
+                            seed_lat = pack_single_source_lattice(
+                                srcs, bank, seed_rem, args.board_width, args.board_height, args.gap, args.margin)
+                            if seed_lat:
+                                occ_seed = rasterize_placements(
+                                    srcs, seed_lat, args.board_width, args.board_height,
+                                    args.gap, args.margin, args.resolution)
+                                rem_after_seed = list(quota)
+                                rem_after_seed[lead_i] -= len(seed_lat)
+                                tail_fill = pack_one(
+                                    srcs, bank, rem_after_seed, args.board_width, args.board_height,
+                                    args.gap, args.margin, args.resolution, args.seed + template_no * 101 + 19,
+                                    'low', 'large', args.lookahead, initial_occupancy=occ_seed)
+                                seeded = seed_lat + tail_fill
+                                if any(rem_after_seed) and _board_geometry_valid(
+                                        srcs, seeded, args.board_width, args.board_height, args.gap, args.margin):
+                                    seeded = compact_and_refill(
+                                        srcs, bank, seeded, rem_after_seed, args.board_width, args.board_height,
+                                        args.gap, args.margin, args.resolution, args.seed + template_no * 101 + 29,
+                                        'small', args.lookahead)
+                                if _board_geometry_valid(
+                                        srcs, seeded, args.board_width, args.board_height, args.gap, args.margin):
+                                    candidates.append(seeded)
+                                    best_for_quota = max(best_for_quota, len(seeded))
                     if has_variants and best_for_quota < sum(quota):
                         ortho_q = search(quota, repeat, 'top', quota_order, allowed_angles=ORTHO_ALL)
                         candidates.append(ortho_q)
                         best_for_quota = len(ortho_q)
                     if best_for_quota < sum(quota):
-                        quota_batch = [(quota, repeat, 'top', quota_order, False, None, quota_lookahead)]
+                        quota_batch = [(quota, repeat, 'top', quota_order, False, None, args.lookahead)]
                         if quota_multi:
                             quota_batch.append((quota, repeat, 'low', 'large', False, None, quota_lookahead))
+                            quota_batch.append((quota, repeat, 'bl', 'mixed', False, None, quota_lookahead))
                         q_area = sum(srcs[i]['area'] * q for i, q in enumerate(quota) if q > 0)
                         if board_area_u > 0 and q_area > board_area_u + 1e-6:
                             quota_batch.append((quota, repeat, 'top', quota_order, True, None, None))
                         search_batch(quota_batch)
-                        row_cand = search(quota, repeat, 'top', quota_order, lookahead=quota_lookahead)
+                        row_cand = search(quota, repeat, 'top', quota_order, lookahead=args.lookahead)
                         candidates.append(row_cand)
                         best_for_quota = max(best_for_quota, len(row_cand))
                     if quota_multi and best_for_quota < sum(quota):
                         low_cand = search(quota, repeat, 'low', 'large', lookahead=quota_lookahead)
                         candidates.append(low_cand)
                         best_for_quota = max(best_for_quota, len(low_cand))
+                        mixed_cand = search(quota, repeat, 'bl', 'mixed', lookahead=quota_lookahead)
+                        candidates.append(mixed_cand)
+                        best_for_quota = max(best_for_quota, len(mixed_cand))
                     if best_for_quota < sum(quota):
                         if has_variants and quota_types <= 4:
                             for pair in ORTHO_PAIRS:
@@ -476,12 +521,12 @@ def pack_uniform_boards(job, args, progress=None):
                         if best_for_quota < sum(quota):
                             candidates.append(search(quota, repeat, 'top', quota_order, columns=True))
                 # Try a second direction/order with the same cached geometry.
-                promising = max(_dense_frontier(candidates, srcs, left),
+                promising = max(_dense_frontier(candidates, srcs, left, remaining),
                                 key=lambda p: (_repeat_count(p, remaining), round(_area(p, srcs), 4), len(p), -non_orthogonal_count(p)))
                 repeat = _repeat_count(promising, remaining)
                 quota = [q // repeat for q in remaining]
                 candidates.append(search(quota, repeat, 'low', 'mixed', lookahead=mix_lookahead if active_now else None))
-            frontier = _dense_frontier(candidates, srcs, left)
+            frontier = _dense_frontier(candidates, srcs, left, remaining)
             # Group frontier by best repeat count, then prefer clean orthogonal layouts
             # whenever their area is within 1.5% of an oblique layout at the same repeat.
             max_repeat = max(_repeat_count(p, remaining) for p in frontier)
@@ -501,6 +546,12 @@ def pack_uniform_boards(job, args, progress=None):
                         and _repeat_count(refilled, remaining) >= repeat):
                     chosen = refilled
                     repeat = _repeat_count(chosen, remaining)
+            compacted_chosen, moved_chosen = compact_board(
+                srcs, chosen, args.board_width, args.board_height, args.gap, args.margin, passes=4)
+            if (moved_chosen >= 0.4
+                    and _board_geometry_valid(srcs, compacted_chosen, args.board_width, args.board_height,
+                                              args.gap, args.margin)):
+                chosen = compacted_chosen
             for i, count in _counts(chosen).items():
                 remaining[i] -= count * repeat
             boards.extend([chosen] * repeat)

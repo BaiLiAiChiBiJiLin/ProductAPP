@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -8,8 +8,9 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use editor_artwork_sdk::{
-    generate_white_ink, prepare_png, preview_geometry, process_geometry, ArtworkFormat, Compression, Converter,
-    GeometryParams, Hole, HoleKind, PreparedPng, WhiteInkParams,
+    generate_white_ink, prepare_png, preview_geometry, process_geometry, ArtworkFormat,
+    ArtworkOutlineCache, Compression, Converter, GeometryParams, Hole, HoleKind, PreparedPng,
+    WhiteInkParams,
 };
 use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,13 @@ struct WorkspaceState {
     cache: Option<tempfile::TempDir>,
     closing: bool,
     sources: HashMap<u32, Arc<Source>>,
+    outline_caches: VecDeque<(u32, Arc<Mutex<ArtworkOutlineCache>>)>,
 }
 
 struct Source {
     original_path: PathBuf,
     files: tempfile::TempDir,
+    dimensions: (u32, u32),
 }
 
 #[derive(Serialize)]
@@ -56,6 +59,7 @@ pub struct EditOptions {
     image_offset_y_mm: f64,
     alpha_threshold: u8,
     tool_diameter_mm: f64,
+    bridge_width_mm: Option<f64>,
     smoothing_mm: f64,
     stroke_width_mm: f64,
     stroke_color: String,
@@ -173,7 +177,7 @@ fn converter(app: &AppHandle) -> Result<Converter, String> {
     #[cfg(debug_assertions)]
     {
         let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("vendor/editor-artwork-sdk-0.1.0-windows-x64/desktop-artwork-sdk/runtime/editor-artwork-converter")
+            .join("vendor/editor-artwork-sdk-0.1.1-windows-x64/desktop-artwork-sdk/runtime/editor-artwork-converter")
             .join(CONVERTER);
         if executable.is_file() {
             return Ok(Converter::new(executable));
@@ -217,9 +221,11 @@ pub fn close_workspace(app: &AppHandle) {
     if let Ok(mut state) = workspace.0.lock() {
         state.closing = true;
         let sources = std::mem::take(&mut state.sources);
+        let outlines = std::mem::take(&mut state.outline_caches);
         let cache = state.cache.take();
         drop(state);
         drop(sources);
+        drop(outlines);
         drop(cache);
     };
 }
@@ -267,6 +273,7 @@ mod tests {
         let source = Source {
             original_path: PathBuf::from("test.png"),
             files: tempfile::tempdir().unwrap(),
+            dimensions: (1600, 800),
         };
         fs::write(source.files.path().join("preview.png"), preview).unwrap();
         fs::write(source.files.path().join("artwork.png"), bytes.get_ref()).unwrap();
@@ -276,6 +283,43 @@ mod tests {
         assert_eq!(small.dimensions(), (1280, 640));
         assert_eq!(original.dimensions(), (1600, 800));
         assert_eq!(original.bytes(), bytes.get_ref().as_slice());
+    }
+
+    #[test]
+    fn original_trace_keeps_a_thin_component_lost_in_the_canvas_bitmap() {
+        let mut image = image::RgbaImage::new(2560, 1280);
+        let opaque = image::Rgba([0, 0, 0, 255]);
+        for y in 200..400 {
+            for x in 200..400 {
+                image.put_pixel(x, y, opaque);
+            }
+        }
+        for y in 200..300 {
+            image.put_pixel(800, y, opaque);
+        }
+        let mut original = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image).write_to(&mut original, ImageFormat::Png).unwrap();
+        let (canvas, _) = build_previews(original.get_ref()).unwrap();
+        let converter = Converter::new("unused-for-png");
+        let prepare = |bytes| converter.normalize(bytes, ArtworkFormat::Png)
+            .map(|png| prepare_png(png, Compression::Disabled));
+        let params = GeometryParams {
+            mode: "outline".into(),
+            outline_shape: "customize".into(),
+            width_mm: Some(256.0),
+            height_mm: Some(128.0),
+            alpha_threshold: Some(200),
+            outline_offset_mm: Some(0.0),
+            bridge_width_mm: Some(0.0),
+            tool_diameter_mm: Some(0.0),
+            ..GeometryParams::default()
+        };
+        let (original_svg, _) = ArtworkOutlineCache::default().preview((2560, 1280), &params, || {
+            prepare(original.into_inner())
+        }).unwrap();
+        let (canvas_svg, _) = preview_geometry(&prepare(canvas).unwrap(), &params).unwrap();
+        assert_eq!(svg_preview(&original_svg, None).unwrap().base_geometry.len(), 2);
+        assert_eq!(svg_preview(&canvas_svg, None).unwrap().base_geometry.len(), 1);
     }
 }
 
@@ -361,11 +405,14 @@ fn source_entry(state: &WorkspaceState, revision: u32) -> Result<&Arc<Source>, S
         .ok_or_else(|| "图稿已移除，请重新导入".into())
 }
 
-fn prepared_source(converter: &Converter, source: &Source, preview: bool) -> Result<PreparedPng, String> {
+fn prepared_source(
+    converter: &Converter,
+    source: &Source,
+    preview: bool,
+) -> Result<PreparedPng, editor_artwork_sdk::ArtworkError> {
     converter
         .normalize_path(source.files.path().join(if preview { "preview.png" } else { "artwork.png" }))
         .map(|png| prepare_png(png, Compression::Disabled))
-        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -399,7 +446,11 @@ pub async fn import_order_artwork(app: AppHandle, path: String) -> Result<Import
         }
         state.revision = state.revision.wrapping_add(1);
         let revision = state.revision;
-        state.sources.insert(revision, Arc::new(Source { original_path, files }));
+        state.sources.insert(revision, Arc::new(Source {
+            original_path,
+            files,
+            dimensions: (width_px, height_px),
+        }));
         Ok(ImportedArtwork {
             revision,
             file_name: path
@@ -439,6 +490,7 @@ pub async fn remove_order_artworks(app: AppHandle, revisions: Vec<u32>) -> Resul
         let workspace = app.state::<Workspace>();
         let removed = {
             let mut state = lock_workspace(&workspace)?;
+            state.outline_caches.retain(|(id, _)| !revisions.contains(id));
             revisions
                 .into_iter()
                 .filter_map(|revision| state.sources.remove(&revision))
@@ -513,6 +565,7 @@ fn geometry_params(options: &EditOptions) -> GeometryParams {
         outline_offset_mm: Some(options.outline_offset_mm),
         alpha_threshold: Some(options.alpha_threshold),
         tool_diameter_mm: Some(options.tool_diameter_mm),
+        bridge_width_mm: options.bridge_width_mm,
         smoothing_mm: Some(options.smoothing_mm),
         stroke_width_mm: Some(options.stroke_width_mm),
         stroke_color: Some(options.stroke_color.clone()),
@@ -545,7 +598,7 @@ fn white_ink(
     let mask = if let Some(id) = options.mask_revision {
         let workspace = app.state::<Workspace>();
         let source = source_entry(&*lock_workspace(&workspace)?, id)?.clone();
-        Some(prepared_source(&converter(app)?, &source, preview)?)
+        Some(prepared_source(&converter(app)?, &source, preview).map_err(|error| error.to_string())?)
     } else {
         None
     };
@@ -567,11 +620,29 @@ pub async fn process_order_artwork(
 ) -> Result<ProcessedArtwork, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let workspace = app.state::<Workspace>();
-        let source = source_entry(&*lock_workspace(&workspace)?, source_revision)?.clone();
-        let png = prepared_source(&converter(&app)?, &source, true)?;
-        let (template, placement) = preview_geometry(&png, &geometry_params(&options))
+        let (source, outline_cache) = {
+            let mut state = lock_workspace(&workspace)?;
+            let source = source_entry(&state, source_revision)?.clone();
+            let recent = state.outline_caches.iter().position(|(id, _)| *id == source_revision);
+            let (_, outline_cache) = recent
+                .and_then(|index| state.outline_caches.remove(index))
+                .unwrap_or_else(|| (source_revision, Arc::default()));
+            state.outline_caches.push_back((source_revision, Arc::clone(&outline_cache)));
+            if state.outline_caches.len() > 4 {
+                state.outline_caches.pop_front();
+            }
+            (source, outline_cache)
+        };
+        let converter = converter(&app)?;
+        let (template, placement) = outline_cache
+            .lock()
+            .map_err(|_| "巡边缓存暂不可用")?
+            .preview(source.dimensions, &geometry_params(&options), || {
+                prepared_source(&converter, &source, false)
+            })
             .map_err(|error| format!("生成巡边预览失败：{error}"))?;
         let ink = if options.white_ink {
+            let png = prepared_source(&converter, &source, true).map_err(|error| error.to_string())?;
             let masks = white_ink(&app, &png, placement, &options, true)?;
             Some(as_png_data_url(masks.contracted_png()))
         } else {
@@ -623,7 +694,7 @@ pub async fn export_order_artwork(
             std::io::copy(&mut input, &mut temporary).map_err(|e| e.to_string())?;
         } else {
             // Always retrace from the full source. A batch can include never-previewed artwork.
-            let png = prepared_source(&converter(&app)?, &source, false)?;
+            let png = prepared_source(&converter(&app)?, &source, false).map_err(|error| error.to_string())?;
             let params = geometry_params(&options);
             if matches!(kind, ExportKind::Cutline) {
                 let geometry = process_geometry(&png, &params)

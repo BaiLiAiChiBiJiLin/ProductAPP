@@ -1,6 +1,7 @@
-use std::io::Cursor;
+use std::{io::Cursor, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cdr_processing::process::TracedContour;
 use cdr_raster::AlphaMask;
 use image::{ColorType, DynamicImage, ImageFormat, ImageReader};
 use quick_xml::{Reader, events::Event};
@@ -30,6 +31,69 @@ pub fn preview_geometry(
     input: &PreparedPng,
     params: &GeometryParams,
 ) -> Result<(String, ArtworkPlacement), ArtworkError> {
+    validate_geometry(params)?;
+    let mask = artwork_alpha(input)?;
+    let svg = cdr_processing::process::process(params, &mask)?;
+    let artwork = parse_placement(&svg)?;
+    Ok((svg, artwork))
+}
+
+#[derive(PartialEq)]
+struct TraceKey {
+    size_mm: [f64; 2],
+    alpha_threshold: u8,
+    smoothing_mm: f64,
+    minimum_component_area_mm2: f64,
+}
+
+/// Reuse the transparent edge of one source image. Final outlines are still
+/// rebuilt when offsets, bridges, holes or tabs change.
+#[derive(Default)]
+pub struct ArtworkOutlineCache {
+    last: Option<(TraceKey, Arc<TracedContour>)>,
+}
+
+impl ArtworkOutlineCache {
+    pub fn preview(
+        &mut self,
+        dimensions: (u32, u32),
+        params: &GeometryParams,
+        load_original: impl FnOnce() -> Result<PreparedPng, ArtworkError>,
+    ) -> Result<(String, ArtworkPlacement), ArtworkError> {
+        validate_geometry(params)?;
+        let svg = cdr_processing::process::process_with_trace(params, dimensions, |size_mm, settings| {
+            let key = TraceKey {
+                size_mm,
+                alpha_threshold: settings.alpha_threshold,
+                smoothing_mm: settings.smoothing_mm,
+                minimum_component_area_mm2: settings.minimum_component_area_mm2,
+            };
+            if let Some((previous, outline)) = &self.last {
+                if *previous == key {
+                    return Ok(Arc::clone(outline));
+                }
+            }
+
+            let mask = load_original().and_then(|png| artwork_alpha(&png))
+                .map_err(|error| cdr_processing::GeometryError::Processing(error.to_string()))?;
+            let outline = mask.trace_contour(size_mm[0], size_mm[1], settings)
+                .map(Arc::new)
+                .map_err(|error| cdr_processing::GeometryError::Processing(error.to_string()))?;
+            self.last = Some((key, Arc::clone(&outline)));
+            Ok(outline)
+        })?;
+        let artwork = parse_placement(&svg)?;
+        Ok((svg, artwork))
+    }
+}
+
+fn artwork_alpha(input: &PreparedPng) -> Result<AlphaMask, ArtworkError> {
+    let (width, height) = input.dimensions();
+    AlphaMask::try_new(width, height, png_alpha(input)?)
+        .map_err(|_| ArtworkError::Png("alpha dimensions"))
+}
+
+fn validate_geometry(params: &GeometryParams) -> Result<(), ArtworkError> {
     if !matches!(
         params.mode.as_str(),
         "outline" | "holes" | "outline_and_holes" | "standee" | "outline_and_standee"
@@ -52,12 +116,7 @@ pub fn preview_geometry(
             return Err(ArtworkError::Parameter("holes contain non-finite values"));
         }
     }
-    let (width, height) = input.dimensions();
-    let mask = AlphaMask::try_new(width, height, png_alpha(input)?)
-        .map_err(|_| ArtworkError::Png("alpha dimensions"))?;
-    let svg = cdr_processing::process::process(params, &mask)?;
-    let artwork = parse_placement(&svg)?;
-    Ok((svg, artwork))
+    Ok(())
 }
 
 /// Embed the full prepared source only for the standalone SVG.

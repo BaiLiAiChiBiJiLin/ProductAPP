@@ -1,4 +1,4 @@
-"""60:40 sheet/cutting-program optimization with true-shape tail repair.
+"""Sheet-first optimization with true-shape tail repair.
 
 Both full baselines share one contour/mask bank. A bounded local improvement
 then removes low-density sheets and really searches the occupied space on other
@@ -41,8 +41,7 @@ MAX_MIXED_TEMPLATES = 8
 MAX_MIXED_TRIALS = 96
 MAX_TAPER_TRIALS = 64
 MAX_MIXED_MASK_BYTES = 64 * 1024 * 1024
-# Integer costs are equivalent to 60% sheets / 40% cutting programs. Do not
-# normalize each cost against its baseline: that changes the user's tradeoff.
+# Keep the historical score in diagnostics for comparison with earlier runs.
 SHEET_WEIGHT = 3
 CUTTING_LAYOUT_WEIGHT = 2
 
@@ -122,19 +121,16 @@ class CuttingScore:
         return self.headroom_fn(fullest) > MAX_DILUTED_PACKABLE_HEADROOM
 
     def rank(self, boards):
-        """Full comparison key: 60:40 cost, front-loaded fullness guard, sheets,
-        cutting, print templates, fuller main boards / emptier tail remnant,
-        neatness, and envelope."""
-        score, sheets, layouts, footprint = self.score(boards)
+        """Never spend another sheet to save cutting programs."""
+        _, sheets, layouts, footprint = self.score(boards)
         over_diluted = 1 if self._is_over_diluted(boards) else 0
-        effective_score = score + (SHEET_WEIGHT * over_diluted)
         print_templates = len({_art_key(board) for board in boards})
         sheet_areas = [_area(board, self.srcs) for board in boards]
         min_area = round(min(sheet_areas), 3) if sheet_areas else 0.0
         max_area = round(max(sheet_areas), 3) if sheet_areas else 0.0
         concentration = round(sum(area * area for area in sheet_areas), 3)
         non_ortho = sum(non_orthogonal_count(board) for board in boards)
-        return (effective_score, over_diluted, score, sheets, layouts, print_templates,
+        return (sheets, over_diluted, layouts, print_templates,
                 min_area, -max_area, -concentration, non_ortho, footprint)
 
     def metrics(self, boards):
@@ -591,8 +587,31 @@ def improve_template_boards(job, args, baseline, *, validate, origin=(0., 0.), p
     return best
 
 
-def _take_from_donors(boards, donors, needed):
-    """Remove the exact transferred inventory, keeping physical indices stable."""
+def _take_from_donors(boards, donors, needed, donor_groups=()):
+    """Remove the exact transferred inventory, preserving repeated donor groups when possible."""
+    for group in donor_groups:
+        repeat_d = len(group)
+        if repeat_d < 2 or not any(needed.values()):
+            continue
+        template_counts = Counter(p['i'] for p in boards[group[0]])
+        shared_take = {}
+        for i, count in list(needed.items()):
+            if count >= repeat_d and template_counts.get(i, 0) > 0:
+                each = min(template_counts[i], count // repeat_d)
+                if each > 0:
+                    shared_take[i] = each
+        if shared_take:
+            for index in group:
+                rem = dict(shared_take)
+                keep = []
+                for p in boards[index]:
+                    if rem.get(p['i'], 0) > 0:
+                        rem[p['i']] -= 1
+                    else:
+                        keep.append(p)
+                boards[index] = keep
+            for i, each in shared_take.items():
+                needed[i] -= each * repeat_d
     for index in donors:
         if not any(needed.values()):
             return
@@ -634,11 +653,18 @@ def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
             order = 'large' if len(active) > 1 else 'small'
             try:
                 occupancy = occupied_grid(srcs, receiver, args, bank=bank)
-                additions = pack_one(active, bank, list(quota), args.board_width, args.board_height,
+                rem_quota = list(quota)
+                additions = pack_one(srcs, bank, rem_quota, args.board_width, args.board_height,
                                      args.gap, args.margin, args.resolution, args.seed + 733,
                                      'top', order, max(1, args.lookahead), initial_occupancy=occupancy)
-                refilled = receiver + additions if additions else compact_and_refill(
-                    srcs, bank, receiver, list(quota), args.board_width, args.board_height,
+                if not additions:
+                    rem_quota = list(quota)
+                    additions = pack_one(srcs, bank, rem_quota, args.board_width, args.board_height,
+                                         args.gap, args.margin, args.resolution, args.seed + 751,
+                                         'low', order, max(1, args.lookahead), initial_occupancy=occupancy)
+                base_board = receiver + additions if additions else receiver
+                refilled = compact_and_refill(
+                    srcs, bank, base_board, rem_quota, args.board_width, args.board_height,
                     args.gap, args.margin, args.resolution, args.seed + 733, order, max(1, args.lookahead))
                 added = Counter(p['i'] for p in refilled) - Counter(p['i'] for p in receiver)
                 if not added or any(count > quota[i] for i, count in added.items()):
@@ -652,8 +678,19 @@ def tighten_repeated_from_later_boards(job, args, boards, validate, *, rank):
                 candidate = list(best)
                 for index in receivers:
                     candidate[index] = refilled
-                _take_from_donors(candidate, donors, to_remove)
+                _take_from_donors(candidate, donors, to_remove, groups[group_index + 1:])
                 candidate = [board for board in candidate if board]
+                compacted_by_key = {}
+                for d_idx in range(len(candidate)):
+                    if d_idx < len(receivers):
+                        continue
+                    key = _art_key(candidate[d_idx])
+                    if key not in compacted_by_key:
+                        c_board, c_moved = compact_board(
+                            srcs, candidate[d_idx], args.board_width, args.board_height,
+                            args.gap, args.margin, passes=4)
+                        compacted_by_key[key] = c_board if c_moved >= 0.4 else candidate[d_idx]
+                    candidate[d_idx] = compacted_by_key[key]
                 _validate_complete(srcs, quantities, candidate, validate)
                 if best_rank is None:
                     best_rank = rank(best)
@@ -688,6 +725,214 @@ def _mixed_trials(active, quota, args, rng):
             mode=('top', 'low', 'bl')[trial % 3], order_mode='input',
             lookahead=1 + (trial // 2) % 2, columns=trial % 2 == 0))
     return specs
+
+
+def _search_run_tail(job, args, bank, demand, batches, order, validate):
+    """Keep three distinct remaining inventories instead of committing to the first board."""
+    srcs = job['srcs']
+    weights = [s['area'] + args.gap / 2 * s['poly'].length
+               + .6 * (s['poly'].convex_hull.area - s['area']) for s in srcs]
+    average = sum(w * n for w, n in zip(weights, job['quantities'])) / sum(job['quantities'])
+    frontier = [([], demand)]
+    rng = random.Random(args.seed)
+    for step, copies in enumerate(batches):
+        options = []
+        later = batches[step + 1:]
+        divisor = math.gcd(*later) if later else 1
+        for prefix, quantities in frontier:
+            quota = [n // copies for n in quantities]
+            active = [s for s in order if quota[s['i']]]
+            if not active:
+                continue
+            trials = _mixed_trials(active, quota, args, rng)[:MAX_TAPER_TRIALS]
+            for board, unused in pack_batch(bank, trials):
+                if not board:
+                    continue
+                left = tuple(n - copies * (limit - rest)
+                             for n, limit, rest in zip(quantities, quota, unused))
+                if (not later and any(left)) or any(n % divisor for n in left):
+                    continue
+                # Penalize both leftover pieces and difficult, large outlines.
+                cost = sum((w + average) * n for w, n in zip(weights, left))
+                options.append((cost, prefix, board, left))
+        options.sort(key=lambda entry: entry[0])
+        frontier, seen = [], set()
+        attempts = 0
+        for _, prefix, board, left in options:
+            if left in seen:
+                continue
+            attempts += 1
+            if attempts > 9:
+                break
+            try:
+                validate([board])
+            except ValueError:
+                # The trial grid is optimistic. Only accept original die lines
+                # at the requested spacing and with every frame in bounds.
+                # Limit the dense contact matrix, not valid board capacity.
+                if len(board) > 48:
+                    continue
+                board = relax(srcs, board, args, args.board_height - 2 * args.margin,
+                              spread=False, passes=30)
+                if not board:
+                    continue
+                validate([board])
+            candidate = prefix + [board] * copies
+            if not any(left):
+                return candidate
+            seen.add(left)
+            frontier.append((candidate, left))
+            if len(frontier) == 3:
+                break
+        if not frontier:
+            break
+    return None
+
+
+def _front_loaded_run(job, args, active, validate):
+    """Search a full repeated run plus its exact remainder, including mixed sizes."""
+    bank, quantities = job['bank'], job['quantities']
+    width = args.board_width - 2 * args.margin
+    height = args.board_height - 2 * args.margin
+    area = width * height
+    total = sum(s['area'] * quantities[s['i']] for s in active)
+    if (not 2 <= total / area <= 12 or len(active) > 16
+            or not any(s['poly'].convex_hull.area > 1.001 * s['area'] for s in active)
+            or sum(m['mask'].nbytes for s in active for m in bank[s['i']]) > MAX_MIXED_MASK_BYTES):
+        return None
+
+    # Half-gap offsets cannot overlap. Only the sheet perimeter can extend
+    # beyond the board, so start at the inflated-area lower bound.
+    inflated = sum(s['poly'].buffer(args.gap / 2).area * quantities[s['i']] for s in active)
+    minimum = math.ceil(inflated / ((width + args.gap) * (height + args.gap)) - 1e-9)
+    maximum = min(minimum + 1, math.floor(total / (.64 * area)))
+    if minimum > maximum or sum(quantities) > 48 * maximum:
+        return None
+
+    order = sorted(active, key=lambda s: (-quantities[s['i']], s['width'], s['digest']))
+    pack_one(order, bank, quantities.copy(), args.board_width, args.board_height,
+             args.gap, args.margin, args.resolution, args.seed)
+    if core_status(bank).get('current_backend') != 'rust':
+        return None
+    with MaskBank() as trial:
+        for source in order:
+            i = source['i']
+            angles = [mask['angle'] for mask in bank[i]]
+            # Only search seeds use a reduced raster guard. Each resulting
+            # pose is checked against the full cutline at the requested gap.
+            guard = max(0., args.gap / 2 - .9 * args.resolution)
+            trial[i] = build_masks([source], args.resolution, angles, args.gap, guard)[i]
+        for sheets in range(minimum, maximum + 1):
+            # Try to keep just one incomplete sheet. If all pieces divide
+            # evenly, the first board alone may cover the whole order.
+            schedules = [(sheets - 1, 1)]
+            if all(n % sheets == 0 for n in quantities):
+                schedules.insert(0, (sheets,))
+            if sheets >= 5:
+                schedules.append((sheets - 2, 2))
+            for batches in schedules:
+                if any(n % math.gcd(*batches) for n in quantities):
+                    continue
+                run = _search_run_tail(job, args, trial, quantities, batches, order, validate)
+                if not run:
+                    continue
+                _validate_complete(job['srcs'], quantities, run, validate)
+                bank._child_core_status = [*getattr(bank, '_child_core_status', []), core_status(trial)]
+                return sorted(run, key=lambda b: -_area(b, job['srcs']))
+    return None
+
+
+def dense_run_baseline(job, args, validate):
+    """Try a complete high-volume run before recursively splitting mixed lots.
+
+    For similarly sized large cutouts, the density of the repeating head
+    gives a sheet budget for the remaining designs. Fall back to the full
+    search unless a complete, dense, low-template solution fits that budget.
+    """
+    srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
+    active = [s for s in srcs if quantities[s['i']]]
+    if (not 2 <= len(active) <= 32 or args.resolution > .5 or args.gap <= 0
+            or not isinstance(bank, MaskBank) or any(s.get('line_only') for s in active)):
+        return None
+    try:
+        run = _front_loaded_run(job, args, active, validate)
+        if run:
+            return run
+    except GEOMETRY_ERRORS:
+        pass
+    if len(active) < 6 or any(s.get('excluded_black_ref') for s in active):
+        return None
+    peak = max(quantities)
+    head = sorted((s for s in active if quantities[s['i']] == peak),
+                  key=lambda s: (s['width'], s['height'], s['digest']))
+    if (not 2 <= len(head) <= 4 or peak * len(head) < sum(quantities) / 3
+            or len({n for n in quantities if n}) < 3):
+        return None
+    area = (args.board_width - 2 * args.margin) * (args.board_height - 2 * args.margin)
+    if (min(s['area'] for s in active) < area / 50
+            or max(s['area'] for s in active) > area / 8
+            or not any(s['poly'].convex_hull.area > 1.001 * s['area'] for s in active)):
+        return None
+    head_area = sum(s['area'] for s in head)
+    count = min(32 // len(head), int(area / head_area))
+    # A common divisor lets the entire high-volume group finish on one layout.
+    count = next((n for n in range(count, 0, -1) if peak % n == 0 and n * head_area <= .85 * area), 0)
+    if count * head_area < .64 * area:
+        return None
+    repeat = peak // count
+    demand = [0 if n == peak else n for n in quantities]
+    slots = math.ceil(sum(demand) / (len(head) * count))
+    total_area = sum(s['area'] * n for s, n in zip(srcs, quantities))
+    if (not 9 <= slots <= 32 or total_area < .64 * area * (repeat + slots)
+            or math.gcd(*quantities) >= repeat + slots
+            or sum(m['mask'].nbytes for s in active for m in bank[s['i']]) > MAX_MIXED_MASK_BYTES):
+        return None
+    quota = [count if n == peak else 0 for n in quantities]
+    try:
+        # Probe one normal search first so a Python fallback never inherits
+        # the native batch workload.
+        first = pack_one(head, bank, quota.copy(), args.board_width, args.board_height,
+                         args.gap, args.margin, args.resolution, args.seed)
+        if core_status(bank).get('current_backend') != 'rust':
+            return None
+        if len(first) != sum(quota) or non_orthogonal_count(first):
+            specs = _mixed_trials(head, quota, args, random.Random(args.seed))[:16]
+            choices = [b for b, left in pack_batch(bank, specs) if not any(left)]
+            if len(first) == sum(quota):
+                choices.append(first)
+            if not choices:
+                return None
+            first = min(choices, key=non_orthogonal_count)
+        validate([first])
+        bulk = slots - 1
+        half = bulk // 2
+        quarter = (bulk - half) // 2
+        batches = (half, bulk - half - quarter, quarter, 1)
+        tail = [s for s in active if demand[s['i']]]
+        best = None
+        with MaskBank() as trial:
+            for source in tail:
+                i = source['i']
+                angles = [mask['angle'] for mask in bank[i]]
+                trial[i] = build_masks([source], args.resolution, angles, args.gap,
+                                       max(0., args.gap / 2 - 1.3 * args.resolution))[i]
+            # Stable geometric order makes the trial sequence independent of
+            # task IDs, filenames and the order in which images were selected.
+            for key in (lambda s: (-s['width'] * s['height'], s['digest']),
+                        lambda s: (s['width'], s['height'], s['digest'])):
+                candidate = _search_run_tail(job, args, trial, demand, batches, sorted(tail, key=key), validate)
+                if candidate and (best is None or (len(candidate), len(candidate[-1])) < (len(best), len(best[-1]))):
+                    best = candidate
+                if best and len(best[-1]) <= len(first) / 3:
+                    break
+            bank._child_core_status = [*getattr(bank, '_child_core_status', []), core_status(trial)]
+        if best:
+            pages = [first] * repeat + best
+            _validate_complete(srcs, quantities, pages, validate)
+            return pages
+    except GEOMETRY_ERRORS:
+        pass
+    return None
 
 
 def _mixed_repeat_plan(job, args, limit, trial_bank, validate, *, taper=False, batches=(), seed_offset=0):
@@ -829,7 +1074,7 @@ def tighten_strategy_baseline(job, args, boards, strategy, validate, origin):
 
     def rank(candidate):
         _, sheets, layouts, _ = scorer.score(candidate)
-        return (layouts, sheets) if strategy == 'uniform' else (sheets, layouts)
+        return sheets, layouts
 
     best = tighten_repeated_from_later_boards(job, args, boards, validate, rank=rank)
     best = consolidate_sparse_boards(job, args, best, validate, rank)
@@ -1074,12 +1319,16 @@ def tighten_contours(job, args, boards, validate, origin):
             continue
         try:
             packed = board
-            if (len(board) < len(boards[index]) and len(board) <= 32
+            last_single = (job.get('denseRun') and len(group) == 1 and index == len(result) - 1
+                           and _area(board, srcs) < .50 * args.board_width * args.board_height)
+            if ((len(board) < len(boards[index]) or last_single) and len(board) <= 32
                     and not any(srcs[p['i']].get('line_only') or srcs[p['i']].get('excluded_black_ref')
                                 for p in board)):
                 counts = Counter(p['i'] for p in board)
                 remaining = [counts[i] for i in range(len(srcs))]
                 active = [s for s in srcs if counts[s['i']]]
+                if job.get('denseRun'):
+                    active.sort(key=lambda s: (s['width'], s['height'], s['digest']))
                 specs = _mixed_trials(active, remaining, args, random.Random(args.seed))
                 limit = 16 if core_status(job['bank']).get('current_backend') == 'rust' else 2
                 packed = gather_tail(srcs, job['bank'], board, args, specs[:limit], validate)
@@ -1153,7 +1402,7 @@ def backtrack_initial_tail(job, args, boards, validate, threshold):
 
 
 def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.), precomputed=None):
-    """Generate both real baselines (or reuse validated precomputed ones), then seek a better legal 60:40 plan."""
+    """Compare validated baselines by sheet count, then improve the chosen plan."""
     srcs, bank, quantities = job['srcs'], job['bank'], job['quantities']
     if not any(quantities):
         return []
@@ -1258,12 +1507,25 @@ def pack_combined_boards(job, args, progress=None, *, validate, origin=(0., 0.),
         best = improve_template_boards(job, args, best, validate=validate, origin=origin,
                                       progress=(lambda detail, done, count: emit(detail, 880 + 119 * done / max(1, count))) if progress else None,
                                       diagnostics=diagnostics, headroom_fn=headroom_fn)
-    best = tighten_repeated_from_later_boards(job, args, best, validate, rank=lambda boards: scorer.rank(boards)[:6])
+    best = tighten_repeated_from_later_boards(job, args, best, validate, rank=lambda boards: scorer.rank(boards)[:4])
     best = consolidate_sparse_boards(job, args, best, validate, scorer.rank)
     best = orthogonalize_boards(
         srcs, bank, best, args.board_width, args.board_height, args.gap, args.margin,
         args.resolution, args.seed + 900, validate=validate)
-    _validate_complete(srcs, quantities, best, validate)
+    compacted_cache = {}
+    compacted_best = []
+    for board in best:
+        key = _art_key(board)
+        if key not in compacted_cache:
+            c_board, c_moved = compact_board(
+                srcs, board, args.board_width, args.board_height, args.gap, args.margin, passes=4)
+            compacted_cache[key] = c_board if c_moved >= 0.4 else board
+        compacted_best.append(compacted_cache[key])
+    try:
+        _validate_complete(srcs, quantities, compacted_best, validate)
+        best = compacted_best
+    except (ValueError, RuntimeError, SystemExit):
+        _validate_complete(srcs, quantities, best, validate)
     final_score = scorer.score(best)
     emit(f'综合搜索完成：{final_score[1]} 块板材，{final_score[2]} 套切割布局，尚余 0 QT，已通过间距与数量校验', 1000)
     return best

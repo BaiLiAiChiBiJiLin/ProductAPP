@@ -61,6 +61,14 @@
 .order-image-hint { margin: 0; }
 .order-image-layer-name { overflow: hidden; text-overflow: ellipsis; }
 
+.order-image-canvas-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
 .order-image-stage {
   position: relative;
   display: grid;
@@ -72,6 +80,27 @@
   padding: 12px;
   overflow: hidden;
   background: #f1f5f9;
+}
+.order-image-stage.is-drop-active {
+  background: #e6f4ff;
+  outline: 2px dashed #1677ff;
+  outline-offset: -6px;
+}
+.order-image-drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 8px;
+  background: rgba(230, 244, 255, 0.88);
+  color: #1657b6;
+  font-size: 15px;
+  font-weight: 600;
+  pointer-events: none;
 }
 
 .order-image-stage[data-white-ink='true'] { background: #334155; }
@@ -96,7 +125,6 @@
   opacity: 0.85;
 }
 .order-image-draggable:focus-visible .order-image-attachment-outline { stroke-width: 2; }
-.order-image-svg.is-contour-push,
 .order-image-svg.is-contour-smooth { cursor: crosshair; }
 .order-image-svg.is-contour-vertex { cursor: default; }
 .order-image-brush-cursor {
@@ -133,31 +161,19 @@
   pointer-events: none;
 }
 .order-image-canvas-toolbar {
-  position: absolute;
-  top: 10px;
-  left: 10px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: calc(100% - 20px);
-  padding: 6px 8px;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-  backdrop-filter: blur(4px);
+  padding: 6px 10px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
 }
 .order-image-toolbar-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
-}
-.order-image-toolbar-params {
-  padding-top: 4px;
-  border-top: 1px solid #e2e8f0;
-  gap: 6px;
+  gap: 4px 6px;
 }
 .order-image-toolbar-field {
   display: inline-flex;
@@ -167,7 +183,7 @@
   font-size: 12px;
 }
 .order-image-toolbar-field .ant-input-number {
-  width: 68px;
+  width: 66px;
 }
 .order-image-toolbar-divider {
   width: 1px;

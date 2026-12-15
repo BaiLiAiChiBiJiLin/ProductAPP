@@ -12,13 +12,22 @@ fn artwork(color: [u8; 4]) -> Vec<u8> {
     {
         *pixel = image::Rgba(color);
     }
+    encode_png(&image)
+}
+
+fn encode_png(image: &RgbaImage) -> Vec<u8> {
     let mut encoded = Vec::new();
     PngEncoder::new_with_quality(
         &mut encoded,
         image::codecs::png::CompressionType::Uncompressed,
         image::codecs::png::FilterType::NoFilter,
     )
-    .write_image(image.as_raw(), 100, 100, image::ExtendedColorType::Rgba8)
+    .write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        image::ExtendedColorType::Rgba8,
+    )
     .unwrap();
     encoded
 }
@@ -125,6 +134,67 @@ fn geometry_honors_outline_hole_and_standee_params() {
         path_data(&first_standee.svg),
         path_data(&process_geometry(&input, &standee).unwrap().svg)
     );
+}
+
+#[test]
+fn geometry_connects_detached_outlines_unless_bridges_are_disabled() {
+    let mut image = RgbaImage::new(100, 100);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        if ((10..40).contains(&x) || (55..85).contains(&x)) && (25..75).contains(&y) {
+            *pixel = image::Rgba([0, 0, 0, 255]);
+        }
+    }
+    let input = prepared(encode_png(&image));
+    let mut settings = params("outline");
+    settings.outline_offset_mm = Some(0.0);
+    let default = process_geometry(&input, &settings).unwrap();
+    assert_eq!(path_data(&default.svg).matches('M').count(), 1);
+
+    settings.bridge_width_mm = Some(5.0);
+    let explicit = process_geometry(&input, &settings).unwrap();
+    assert_eq!(path_data(&explicit.svg), path_data(&default.svg));
+
+    settings.bridge_width_mm = Some(0.0);
+    let detached = process_geometry(&input, &settings).unwrap();
+    assert_eq!(path_data(&detached.svg).matches('M').count(), 2);
+}
+
+#[test]
+fn cached_original_trace_matches_export_and_reuses_pixels_for_geometry_edits() {
+    use editor_artwork_sdk::ArtworkOutlineCache;
+
+    let input = prepared(artwork([110, 60, 20, 255]));
+    let mut cache = ArtworkOutlineCache::default();
+    let mut settings = params("outline");
+
+    for fit in [None, Some(42.0)] {
+        settings.target_width_mm = fit;
+        settings.target_height_mm = fit;
+        let (preview, placement) = cache
+            .preview(input.dimensions(), &settings, || {
+                Ok(prepared(input.bytes().to_vec()))
+            })
+            .unwrap();
+        let exported = process_geometry(&input, &settings).unwrap();
+        assert_eq!(path_data(&preview), path_data(&exported.svg));
+        assert_eq!(placement, exported.artwork);
+
+        let mut edited = settings.clone();
+        edited.outline_offset_mm = Some(3.0);
+        edited.bridge_width_mm = Some(0.0);
+        let (preview, _) = cache
+            .preview(input.dimensions(), &edited, || panic!("cached alpha trace should be reused"))
+            .unwrap();
+        assert_eq!(path_data(&preview), path_data(&process_geometry(&input, &edited).unwrap().svg));
+    }
+
+    settings.alpha_threshold = Some(20);
+    let mut reloaded = false;
+    cache.preview(input.dimensions(), &settings, || {
+        reloaded = true;
+        Ok(prepared(input.bytes().to_vec()))
+    }).unwrap();
+    assert!(reloaded);
 }
 
 #[test]

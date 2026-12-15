@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,26 @@ ADAPTER = Path('src-tauri/src/imposition/local_nesting/local_tools_engine.py')
 MODULES = ['local_tools_engine.py', 'nesting_common.py', 'nesting_profile.py', 'nest_uniform.py', 'nest_shape_groups.py', 'nest_repeat_lots.py', 'nest_repeat_patterns.py', 'nest_repeat_portfolio.py', 'nest_order_search.py', 'nest_combined.py', 'nest_compact.py', 'nesting_rust.py', 'nest_replan.py']
 
 
+def mixed_run_checks():
+    """Synthetic cutouts only. Exercise both short mixed runs and large repeated runs."""
+    for sizes, counts, sheet_limit, layout_limit in (
+        ([(32, 50), (32, 50), (32, 49), (78, 55), (55, 61), (53, 56)],
+         [30] * 3 + [50] * 3, 8, 2),
+        ([(62 + i % 4, 66 + i % 3) for i in range(13)],
+         [70, 170, 170] + [20] * 8 + [50, 50], 34, 5),
+    ):
+        items = []
+        for i, ((w, h), count) in enumerate(zip(sizes, counts)):
+            notch = .26 * min(w, h)
+            items.append(dict(id=str(i), widthMm=w, heightMm=h, quantity=count,
+                              excludedBlackRef=len(sizes) == 6 and i < 4,
+                              polygon=[[0, 0], [w, 0], [w, h-notch], [w-notch, h-notch],
+                                       [w-notch, h], [0, h]]))
+        yield (dict(plateWidthMm=300, plateHeightMm=464, effectiveWidthMm=277, effectiveHeightMm=440,
+                    effectiveRightMm=13, spacingMm=4, allowBaseMixing=True, initialTailThresholdPercent=60,
+                    objective='least-cutting', items=items), sheet_limit, layout_limit)
+
+
 def verify_runtime(runtime: Path):
     """Exercise all strategies and occupied-board replanning after relocation."""
     runtime = runtime.resolve()
@@ -32,9 +53,23 @@ def verify_runtime(runtime: Path):
     env['PATH'] = str(Path(env.get('SYSTEMROOT', 'C:/Windows')) / 'System32')
     env['PRINTFLOW_NESTING_CORE'] = 'rust'
     env['PRINTFLOW_NESTING_THREADS'] = '2'
+    env['PRINTFLOW_NESTING_PROFILE'] = '0'
     evidence = []
     with tempfile.TemporaryDirectory(prefix='printflow-installed-nesting-') as cwd:
         env['LOCALAPPDATA'] = str(Path(cwd) / 'user-data')
+
+        def solve(request):
+            child = subprocess.run([str(python), '-X', 'utf8', '-B', str(runtime / ADAPTER)],
+                                   input=json.dumps(dict(engine='local-tools', request=request), ensure_ascii=False),
+                                   encoding='utf-8', capture_output=True, cwd=cwd, env=env,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            if child.returncode:
+                raise RuntimeError(f"Installed {request['objective']} failed: {child.stderr[-2000:]}")
+            payload = json.loads(child.stdout)
+            if payload.get('ok') is False:
+                raise RuntimeError(f'Installed adapter failed: {payload}')
+            return payload.get('result', payload)
+
         for objective in ['least-material', 'least-cutting', 'combined', 'template-repack', 'template-repack-combined']:
             replan = objective.startswith('template-repack')
             request = dict(plateWidthMm=100, plateHeightMm=80, effectiveWidthMm=85,
@@ -52,16 +87,7 @@ def verify_runtime(runtime: Path):
                                dict(id='target', repeatCount=2, placements=[position('背景', 10)])],
                     sourceTemplateId='source', targetTemplateId='target', sourceSlotIndex=0,
                     targetPlacement=position('安装验证', 25))
-            child = subprocess.run([str(python), '-X', 'utf8', '-B', str(runtime / ADAPTER)],
-                                   input=json.dumps(dict(engine='local-tools', request=request), ensure_ascii=False),
-                                   encoding='utf-8', capture_output=True, cwd=cwd, env=env,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-            if child.returncode:
-                raise RuntimeError(f'Installed {objective} failed: {child.stderr[-2000:]}')
-            payload = json.loads(child.stdout)
-            if payload.get('ok') is False:
-                raise RuntimeError(f'Installed adapter failed: {payload}')
-            result = payload.get('result', payload)
+            result = solve(request)
             expected = 6 if replan else 4
             assert len(result['placements']) == expected and not result['unplaced'], result
             if objective.startswith('template-repack'):
@@ -74,6 +100,22 @@ def verify_runtime(runtime: Path):
                 assert result['algorithm'].startswith('tools/combined'), result['algorithm']
             evidence.append(dict(objective=objective, placements=expected, sheets=1,
                                  core=result['searchCore']['backend']))
+        for request, sheet_limit, layout_limit in mixed_run_checks():
+            result = solve(request)
+            expected = {item['id']: item['quantity'] for item in request['items']}
+            actual, pages = Counter(), defaultdict(list)
+            for p in result['placements']:
+                source = p['id'].split('#qt-')[0]
+                actual[source] += 1
+                pages[p['sheetIndex']].append((source, p['xMm'], p['yMm'], p['rotationDeg']))
+            layouts = len({tuple(sorted(page)) for page in pages.values()})
+            total = sum(expected.values())
+            if (result['searchCore']['backend'] != 'rust' or result['unplaced'] or result['excludedItems']
+                    or actual != expected or result['sheetsUsed'] != len(pages)
+                    or len(pages) > sheet_limit or layouts > layout_limit):
+                raise RuntimeError(f'Installed mixed run regression for {total} pieces: '
+                                   f'{len(pages)} sheets, {layouts} layouts, quantities {actual}')
+            evidence.append(dict(objective='mixed-run', placements=total, sheets=len(pages), layouts=layouts))
     print('Installed runtime verified: ' + json.dumps(evidence), flush=True)
 
 

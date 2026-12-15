@@ -332,6 +332,14 @@ pub fn run(
             for pool in args["pools"].as_array().unwrap() {
                 let mut pool = pool.clone();
                 pool["id"] = json!(mapped(&installation, "pool", required(&pool, "id")?));
+                let parent_mapped = pool
+                    .get("parentId")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|parent_id| mapped(&installation, "pool", parent_id));
+                if let Some(parent_id) = parent_mapped {
+                    pool["parentId"] = json!(parent_id);
+                }
                 let keys = pool["imageKeys"]
                     .as_array()
                     .ok_or("本地拼版池无效")?

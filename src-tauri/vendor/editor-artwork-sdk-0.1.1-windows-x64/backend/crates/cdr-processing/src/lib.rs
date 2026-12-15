@@ -1,11 +1,12 @@
 //! Shared millimetre geometry engine for HTTP and browser WASM. No I/O or database access.
 use cdr_domain::{ClosedPath, PathSegment, PointMm};
 use cdr_raster::{
-    AlphaMask, CurvedPolygon, HolePlacementSettings, OutlineSettings, combine_positioned_hole,
-    offset_traced_outline,
+    AlphaMask, CurvedPolygon, DEFAULT_BRIDGE_WIDTH_MM, HolePlacementSettings, OutlineSettings,
+    combine_positioned_hole, offset_traced_outline,
 };
 use geo::{
-    Area, BooleanOps, BoundingRect, Coord, LineString, MapCoords, MultiPolygon, Polygon, Simplify,
+    Area, BooleanOps, BoundingRect, Buffer, Coord, LineString, MapCoords, MultiPolygon, Polygon,
+    Simplify,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -43,6 +44,7 @@ pub struct Request {
     pub tinplate_bleed_offset_mm: Option<f64>,
     pub alpha_threshold: Option<u8>,
     pub tool_diameter_mm: Option<f64>,
+    pub bridge_width_mm: Option<f64>,
     pub smoothing_mm: Option<f64>,
     pub stroke_width_mm: Option<f64>,
     pub stroke_color: Option<String>,
@@ -126,6 +128,8 @@ pub struct ContourConfig {
     pub stroke_color: Option<String>,
     pub alpha_threshold: Option<u8>,
     pub tool_diameter_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_width_mm: Option<f64>,
     pub smoothing_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tinplate_cut_offset_mm: Option<f64>,
@@ -275,6 +279,21 @@ pub fn resolve_tinplate_offsets(request: &Request) -> Result<(f64, f64), Geometr
     Ok((cut, bleed))
 }
 
+pub fn resolve_bridge_width_mm(
+    requested: Option<f64>,
+    contour: Option<&ContourConfig>,
+) -> Result<f64, GeometryError> {
+    let width = requested
+        .or_else(|| contour.and_then(|config| config.bridge_width_mm))
+        .unwrap_or(DEFAULT_BRIDGE_WIDTH_MM);
+    if !width.is_finite() || width < 0.0 {
+        return Err(GeometryError::BadRequest(
+            "bridge_width_mm must be finite and zero or greater.".into(),
+        ));
+    }
+    Ok(width)
+}
+
 fn clamp_vec(dx: f64, dy: f64, max_len: f64) -> (f64, f64) {
     let len = dx.hypot(dy);
     if len <= max_len || len <= 1e-9 {
@@ -373,7 +392,10 @@ fn parse_custom_outline(
     if polygons.is_empty() {
         return Err(GeometryError::BadRequest("自定义巡边轮廓为空或节点不足".into()));
     }
-    Ok((MultiPolygon::new(polygons), curved_polygons))
+    let raw_mp = MultiPolygon::new(polygons);
+    let cleaned = raw_mp.buffer(0.0);
+    let valid_mp = if cleaned.0.is_empty() { raw_mp } else { cleaned };
+    Ok((valid_mp, curved_polygons))
 }
 
 pub fn build_geometry(
@@ -384,6 +406,27 @@ pub fn build_geometry(
     settings: OutlineSettings,
     traced: Option<&MultiPolygon<f64>>,
     trace_size: [f64; 2],
+) -> Result<BuiltGeometry, GeometryError> {
+    if let Some(outline) = traced {
+        return build_geometry_from_trace(request, width, height, settings, Some((outline, Some(trace_size))));
+    }
+    let outline = if request.outline_shape == "customize"
+        && request.custom_outline.as_deref().is_none_or(|polygons| polygons.is_empty())
+    {
+        Some(mask.trace_contour(width, height, settings)
+            .map_err(|error| GeometryError::Processing(error.to_string()))?)
+    } else {
+        None
+    };
+    build_geometry_from_trace(request, width, height, settings, outline.as_ref().map(|outline| (outline, None)))
+}
+
+fn build_geometry_from_trace(
+    request: &Request,
+    width: f64,
+    height: f64,
+    settings: OutlineSettings,
+    traced: Option<(&MultiPolygon<f64>, Option<[f64; 2]>)>,
 ) -> Result<BuiltGeometry, GeometryError> {
     let mut tinplate_geometry: Option<tinplate::TinplateGeometry> = None;
     let mut custom_curves: Option<Vec<CurvedPolygon>> = None;
@@ -396,7 +439,9 @@ pub fn build_geometry(
         custom_curves = Some(curved);
         (outline.clone(), outline)
     } else if request.outline_shape == "customize" {
-        let outline = if let Some(source) = traced {
+        let (source, fit_size) = traced
+            .ok_or_else(|| GeometryError::Processing("缺少图稿轮廓".into()))?;
+        let outline = if let Some(trace_size) = fit_size {
             let scaled = source.map_coords(|Coord { x, y }| Coord {
                 x: x * width / trace_size[0],
                 y: y * height / trace_size[1],
@@ -413,7 +458,7 @@ pub fn build_geometry(
             .simplify(settings.smoothing_mm);
             offset_traced_outline(&filtered, settings)
         } else {
-            mask.offset_outline(width, height, settings)
+            offset_traced_outline(source, settings)
         }
         .map_err(|e| GeometryError::Processing(e.to_string()))?;
         (outline.clone(), outline)

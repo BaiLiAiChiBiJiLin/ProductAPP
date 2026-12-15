@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-editor-artwork-sdk = { path = "../editor-artwork-sdk-0.1.0-windows-x64/desktop-artwork-sdk" }
+editor-artwork-sdk = { path = "../editor-artwork-sdk-0.1.1-windows-x64/desktop-artwork-sdk" }
 ```
 
 路径相对于桌面项目的 `Cargo.toml`。将 `desktop-artwork-sdk/runtime/editor-artwork-converter/` 整个目录作为桌面安装包资源发布。运行时向 `Converter::new` 传入该目录里 `editor-artwork-converter.exe` 的绝对路径。同目录的 `_internal/` 包含 PDFium、Pillow 和 PSD 转换器所需的文件。
@@ -44,6 +44,7 @@ cargo run --locked --manifest-path desktop-artwork-sdk/Cargo.toml --example proc
 | `target_width_mm`、`target_height_mm` | 可选成品尺寸，需要同时提供，均为有限正数。图稿适配后的实际宽高通过 `GeometryOutput::artwork` 返回。 |
 | `outline_offset_mm`、`alpha_threshold` | 外扩默认 2 mm，透明度阈值默认 127，范围 0–255。 |
 | `tool_diameter_mm`、`smoothing_mm` | 刀具直径默认 2 mm，平滑量默认 0.02 mm，均为非负数。 |
+| `bridge_width_mm` | `customize` 模式下连接分离轮廓的桥宽，默认 5 mm。传 0 可关闭自动连接，须为有限非负数。显式参数优先于 `editor_config.contour.bridge_width_mm`。 |
 | `stroke_width_mm`、`stroke_color` | SVG 路径线宽默认 0.076 mm，范围大于 0 且不超过 10。颜色默认 `#FF0000`，使用 `#RRGGBB`。马口铁三层沿用固定颜色，仍可设线宽。SVG 线宽与加工几何的外扩量分别控制。 |
 | `image_offset_x_mm`、`image_offset_y_mm` | 图稿在预设形状中的偏移，默认 0，会按边界夹紧。透明轮廓模式保持图稿与轮廓对齐。 |
 | `tinplate_cut_offset_mm`、`tinplate_bleed_offset_mm` | 马口铁专用裁切与出血偏移，默认分别为 6 和 1.5 mm。 |

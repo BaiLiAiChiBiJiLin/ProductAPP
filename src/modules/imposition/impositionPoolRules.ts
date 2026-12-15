@@ -322,8 +322,49 @@ export type AutoClassifyResult = {
   assignmentsByPool: Record<string, number>
 }
 
+function findMatchingPoolIndexInSubtree(
+  pool: ImpositionPool,
+  item: PoolImage,
+  indexById: Map<string, number>,
+  childrenByParent: Map<string | undefined, ImpositionPool[]>,
+  excludedByIndex?: Set<string>[],
+): number {
+  if (hasActivePoolRule(pool.rule) && !matchesPoolRule(item, pool.rule)) {
+    return -1
+  }
+  const children = childrenByParent.get(pool.id) ?? []
+  for (const child of children) {
+    const childMatch = findMatchingPoolIndexInSubtree(child, item, indexById, childrenByParent, excludedByIndex)
+    if (childMatch >= 0) return childMatch
+  }
+  const poolIndex = indexById.get(pool.id) ?? -1
+  if (poolIndex < 0) return -1
+  if (excludedByIndex && excludedByIndex[poolIndex]?.has(item.key)) return -1
+  if (hasActivePoolRule(pool.rule)) return poolIndex
+  return -1
+}
+
+function buildPoolHierarchyIndex(pools: ImpositionPool[]) {
+  const indexById = new Map<string, number>()
+  const byId = new Map<string, ImpositionPool>()
+  pools.forEach((pool, index) => {
+    indexById.set(pool.id, index)
+    byId.set(pool.id, pool)
+  })
+  const childrenByParent = new Map<string | undefined, ImpositionPool[]>()
+  for (const pool of pools) {
+    const parentKey = pool.parentId && byId.has(pool.parentId) ? pool.parentId : undefined
+    const list = childrenByParent.get(parentKey) ?? []
+    list.push(pool)
+    childrenByParent.set(parentKey, list)
+  }
+  return { indexById, childrenByParent }
+}
+
 /**
- * Classifies pending images into pools in pool priority order (index 0 first).
+ * Classifies pending images into pools in hierarchical priority order:
+ * for each root pool (in priority order), descendant sub-pools are matched first
+ * (deepest first, respecting sibling order) and fall back to parent pools.
  * - `mode: 'unassigned'` (default): only classifies currently unassigned images and
  *   respects each pool's `manualExcludedKeys` so manual adjustments are preserved.
  * - `mode: 'all'`: re-evaluates every provided image from scratch according to
@@ -337,6 +378,8 @@ export function autoClassifyPools(
   const mode = options.mode ?? 'unassigned'
   const currentKeys = new Set(images.map(item => item.key))
   const assignmentsByPool: Record<string, number> = {}
+  const { indexById, childrenByParent } = buildPoolHierarchyIndex(pools)
+  const roots = childrenByParent.get(undefined) ?? []
 
   if (mode === 'all') {
     const nextKeyLists = pools.map(pool => pool.imageKeys.filter(key => !currentKeys.has(key)))
@@ -345,7 +388,11 @@ export function autoClassifyPools(
     let unassignedCount = 0
 
     for (const item of images) {
-      const targetIndex = pools.findIndex(pool => matchesPoolRule(item, pool.rule))
+      let targetIndex = -1
+      for (const root of roots) {
+        targetIndex = findMatchingPoolIndexInSubtree(root, item, indexById, childrenByParent)
+        if (targetIndex >= 0) break
+      }
       if (targetIndex >= 0) {
         if (!nextKeySets[targetIndex].has(item.key)) {
           nextKeySets[targetIndex].add(item.key)
@@ -386,9 +433,11 @@ export function autoClassifyPools(
 
   for (const item of images) {
     if (assignedKeys.has(item.key)) continue
-    const targetIndex = pools.findIndex((pool, index) =>
-      !excludedSets[index].has(item.key) && matchesPoolRule(item, pool.rule),
-    )
+    let targetIndex = -1
+    for (const root of roots) {
+      targetIndex = findMatchingPoolIndexInSubtree(root, item, indexById, childrenByParent, excludedSets)
+      if (targetIndex >= 0) break
+    }
     if (targetIndex >= 0) {
       nextKeyLists[targetIndex].push(item.key)
       assignedKeys.add(item.key)
@@ -418,10 +467,18 @@ export function movePoolPriority(
 ): ImpositionPool[] {
   const index = pools.findIndex(pool => pool.id === poolId)
   if (index < 0) return pools
-  const targetIndex = direction === 'up' ? index - 1 : index + 1
-  if (targetIndex < 0 || targetIndex >= pools.length) return pools
+  const parentId = pools[index].parentId ?? undefined
+  const siblingIndices = pools
+    .map((pool, idx) => ((pool.parentId ?? undefined) === parentId ? idx : -1))
+    .filter(idx => idx >= 0)
+  const siblingPos = siblingIndices.indexOf(index)
+  if (siblingPos < 0) return pools
+  const targetSiblingPos = direction === 'up' ? siblingPos - 1 : siblingPos + 1
+  if (targetSiblingPos < 0 || targetSiblingPos >= siblingIndices.length) return pools
+  const targetIndex = siblingIndices[targetSiblingPos]
   const next = [...pools]
-  const [moved] = next.splice(index, 1)
-  next.splice(targetIndex, 0, moved)
+  const temp = next[index]
+  next[index] = next[targetIndex]
+  next[targetIndex] = temp
   return next
 }

@@ -107,11 +107,13 @@ def relax(srcs, board, args, height, *, spread=True, passes=60):
     """Try a height or an extra slot. The caller must validate every result."""
     size = np.array([args.board_width - 2 * args.margin, height])
     parts = [srcs[p['i']] for p in board]
-    half = np.array([[s['width'], s['height']] for s in parts]) / 2
+    frame_bounds = np.array([s['frame'].bounds for s in parts])
+    half = (frame_bounds[:, 2:] - frame_bounds[:, :2]) / 2
+    frame_centres = frame_bounds[:, :2] + half
     radii = np.linalg.norm(half, axis=1)
     angles = np.radians([p['angle'] for p in board])
     offsets = np.array([[p['tx'], p['ty']] for p in board]) - args.margin
-    pose = np.column_stack((offsets + _apply(_rotate(angles), half), angles * radii))
+    pose = np.column_stack((offsets + _apply(_rotate(angles), frame_centres), angles * radii))
     left, right = np.triu_indices(len(board), 1)
     originals = [s['poly'] for s in parts]
     history = deque(maxlen=4)
@@ -124,7 +126,7 @@ def relax(srcs, board, args, height, *, spread=True, passes=60):
         if step == 0 or step == exact_step:
             shapes = np.array(originals if exact else [p.simplify(.3) for p in originals])
             vertices, owners = shapely.get_coordinates(shapes, return_index=True)
-            vertices -= half[owners]
+            vertices -= frame_centres[owners]
         centres = pose[:, :2]
         angles = pose[:, 2] / radii
         rotations = _rotate(angles)
@@ -140,7 +142,7 @@ def relax(srcs, board, args, height, *, spread=True, passes=60):
         distances = shapely.length(lines)
         if step >= pull_steps and np.all(distances > clearance - .069) and bounds.min() >= -1e-8:
             if exact:
-                origins = centres - _apply(rotations, half) + args.margin
+                origins = centres - _apply(rotations, frame_centres) + args.margin
                 return [dict(p, tx=float(x), ty=float(y), angle=float(deg) % 360)
                         for p, (x, y), deg in zip(board, origins, np.degrees(angles))]
             exact_step = step + 1

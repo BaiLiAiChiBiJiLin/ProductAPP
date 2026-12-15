@@ -4,7 +4,8 @@ import { ConfigProvider } from 'antd'
 import ImpositionPools from '../src/modules/imposition/ImpositionPools'
 import PoolCustomerPie from '../src/modules/imposition/PoolCustomerPie'
 import ImpositionPage from '../src/modules/imposition/ImpositionPage'
-import { autoClassifySubmittedJob, loadPoolRecords, poolImages, poolCustomers, readPools, recordsForPool, replacePoolImages, poolStorageKey, type ImpositionPool } from '../src/modules/imposition/impositionPoolStore'
+import { autoClassifySubmittedJob, getPoolDescendantIds, loadPoolRecords, orderPoolsChildrenFirst, poolImages, poolCustomers, readPools, recordsForPool, replacePoolImages, poolStorageKey, type ImpositionPool } from '../src/modules/imposition/impositionPoolStore'
+import { loadAutoPoolBatches } from '../src/modules/imposition/autoImpositionPools'
 import { autoClassifyPools, collectRuleFieldCatalog, movePoolPriority, summarizePoolRule, type PoolClassificationRule } from '../src/modules/imposition/impositionPoolRules'
 import { normalizePublicProductOptions } from '../src/modules/schematic/services/publicProductOptionService'
 import type { ImpositionRecord } from '../src/modules/imposition/impositionRecords'
@@ -345,4 +346,102 @@ it('offers public catalog attributes for empty pools and routes a submitted imag
   expect(invoke).toHaveBeenCalledWith('load_imposition_job', { id: job.id })
   expect(assigned).toBe(2)
   expect(readPools()[0].imageKeys).toEqual([`${job.id}::match`, `${job.id}::legacy`])
+})
+
+it('classifies into deepest matching sub-pool first, falls back to parent, and orders tasks children-first', async () => {
+  const hierarchicalPools: ImpositionPool[] = [
+    {
+      id: 'parent',
+      name: '亚克力大池',
+      color: 'blue',
+      imageKeys: [],
+      rule: {
+        enabled: true,
+        logic: 'all',
+        conditions: [{ id: 'c1', fieldType: 'productName', operator: 'eq', value: '照片夹' }],
+      },
+    },
+    {
+      id: 'child-epoxy',
+      name: '滴胶子池',
+      color: 'teal',
+      parentId: 'parent',
+      imageKeys: [],
+      rule: {
+        enabled: true,
+        logic: 'all',
+        conditions: [{ id: 'c2', fieldType: 'attribute', attributeKey: 'Finish', operator: 'eq', value: 'Epoxy' }],
+      },
+    },
+    {
+      id: 'grandchild-vip',
+      name: '客户甲加急子池',
+      color: 'violet',
+      parentId: 'child-epoxy',
+      imageKeys: [],
+      rule: {
+        enabled: true,
+        logic: 'all',
+        conditions: [{ id: 'c3', fieldType: 'customerName', operator: 'eq', value: '客户甲' }],
+      },
+    },
+  ]
+
+  const sampleRecords: ImpositionRecord[] = [
+    {
+      ...records[0],
+      id: 'job-a',
+      customerName: '客户甲',
+      images: [
+        { ...records[0].images[0], id: 'img-vip', productName: '照片夹', attributes: { Finish: 'Epoxy' } },
+        { ...records[0].images[0], id: 'img-parent-only', productName: '照片夹', attributes: { Finish: 'Clear' } },
+      ],
+    },
+    {
+      ...records[1],
+      id: 'job-b',
+      customerName: '客户乙',
+      images: [
+        { ...records[1].images[0], id: 'img-epoxy', productName: '照片夹', attributes: { Finish: 'Epoxy' } },
+      ],
+    },
+  ]
+
+  const classified = autoClassifyPools(hierarchicalPools, poolImages(sampleRecords), { mode: 'all' })
+  expect(classified.pools.find(p => p.id === 'grandchild-vip')?.imageKeys).toEqual(['job-a::img-vip'])
+  expect(classified.pools.find(p => p.id === 'child-epoxy')?.imageKeys).toEqual(['job-b::img-epoxy'])
+  expect(classified.pools.find(p => p.id === 'parent')?.imageKeys).toEqual(['job-a::img-parent-only'])
+
+  expect(getPoolDescendantIds(classified.pools, 'parent')).toEqual(['grandchild-vip', 'child-epoxy'])
+  expect(orderPoolsChildrenFirst(classified.pools).map(p => p.id)).toEqual(['grandchild-vip', 'child-epoxy', 'parent'])
+
+  localStorage.setItem(poolStorageKey(), JSON.stringify(classified.pools))
+  const original = invoke.getMockImplementation()!
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'load_imposition_job') return sampleRecords.find(r => r.id === args.id)
+    return original(command, args)
+  })
+
+  const batches = await loadAutoPoolBatches(new Set())
+  expect(batches.map(batch => batch[0].poolId)).toEqual(['grandchild-vip', 'child-epoxy', 'parent'])
+  expect(batches[0][0].poolName).toBe('亚克力大池 / 滴胶子池 / 客户甲加急子池')
+})
+
+it('supports manually combining a parent pool and all its sub-pools for imposition', async () => {
+  const pools: ImpositionPool[] = [
+    { id: 'root-pool', name: '立牌大池', color: 'blue', imageKeys: ['one::same-asset'] },
+    { id: 'sub-pool', name: '立牌子池', color: 'teal', parentId: 'root-pool', imageKeys: ['two::other'] },
+  ]
+  localStorage.setItem(poolStorageKey(), JSON.stringify(pools))
+  const onStart = vi.fn()
+  render(<ConfigProvider theme={{ token: { motion: false } }}><ImpositionPools active revision={0} onBack={() => {}} onStart={onStart}/></ConfigProvider>)
+
+  const combineBtn = await screen.findByRole<HTMLButtonElement>('button', { name: '合并子池拼版（2）' })
+  await waitFor(() => expect(combineBtn.disabled).toBe(false))
+  fireEvent.click(combineBtn)
+  expect(onStart).toHaveBeenCalledTimes(1)
+  expect(onStart.mock.calls[0][0].map((r: ImpositionRecord) => `${r.id}:${r.images.map(i => i.id).join(',')}`)).toEqual([
+    'one:same-asset',
+    'two:other',
+  ])
 })

@@ -1,16 +1,17 @@
 import { Button, Empty, InputNumber, Tooltip } from 'antd'
-import { Focus, Hand, Minus, Move, Plus, Redo2, RotateCcw, Sparkles, Trash2, Undo2, Waypoints } from 'lucide-react'
+import { Focus, Hand, Minus, Plus, Redo2, RotateCcw, Sparkles, Trash2, Undo2, Upload, Waypoints } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { roundRadii, type AttachmentHandle } from './attachmentGeometry'
 import {
-  applyPushBrush, applySmoothBrush, cloneContour, contourToSvgPath, deleteVertex, deleteVertices,
-  findNearestEdge, insertVertexOnEdge, moveVertex, openRing, type ContourEditTool, type VertexRef,
+  applySmoothBrush, cloneContour, deleteVertex, deleteVertices,
+  findNearestEdge, fuseContourWithAttachmentsSvgPath, insertVertexOnEdge, moveVertex, openRing,
+  type ContourEditTool, type VertexRef,
 } from './contourEditing'
-import type { Background, Box, Contour, EditTab, ImageEditOptions, Point, ProcessedArtwork } from './types'
+import type { Background, Box, Contour, EditTab, ImageEditOptions, Point, ProcessedArtwork, RoundHoleItem } from './types'
 
 const fit = { x: 0, y: 0, zoom: 1 }
 const noPoint = { x: 0, y: 0 }
-type DragKind = 'pan' | 'hole' | 'background' | 'artwork' | 'contour-push' | 'contour-smooth' | 'contour-vertex' | 'marquee'
+type DragKind = 'pan' | 'hole' | 'background' | 'artwork' | 'contour-smooth' | 'contour-vertex' | 'marquee'
 type Drag = {
   kind: DragKind
   id: number
@@ -25,8 +26,8 @@ type Drag = {
 type Props = {
   tab: EditTab; artworkUrl?: string; backgroundUrl?: string; options: ImageEditOptions;
   output?: ProcessedArtwork; background: Background;
+  dropActive?: boolean;
   onHoleMove: (holeId: string, point: Point) => void;
-  attachmentEditing: boolean;
   holeHandles: AttachmentHandle[];
   selectedHoleId?: string;
   positionHole: (holeId: string, point: Point) => AttachmentHandle;
@@ -37,6 +38,10 @@ type Props = {
   brushRadiusMm: number;
   onBrushRadiusChange: (radius: number) => void;
   editableContour?: Contour;
+  safeBaseContour?: Contour;
+  roundHoles: RoundHoleItem[];
+  standeePosition: Point;
+  contourSyncing?: boolean;
   hasCustomOutline: boolean;
   canUndoContour: boolean;
   canRedoContour: boolean;
@@ -58,10 +63,10 @@ function sameVertex(a: VertexRef, b: VertexRef) {
 }
 
 export default function ImageEditCanvas({
-  tab, artworkUrl, backgroundUrl, options, output, background, attachmentEditing,
+  tab, artworkUrl, backgroundUrl, options, output, background, dropActive,
   holeHandles, selectedHoleId, positionHole, onSelectHole, onHoleMove, onBackgroundMove, onArtworkMove,
   contourTool, onContourToolChange, brushRadiusMm, onBrushRadiusChange,
-  editableContour, hasCustomOutline, canUndoContour, canRedoContour,
+  editableContour, safeBaseContour, roundHoles, standeePosition, contourSyncing, hasCustomOutline, canUndoContour, canRedoContour,
   onContourCommit, onGlobalSmoothContour, onUndoContour, onRedoContour, onResetContour, onOptions,
 }: Props) {
   const svg = useRef<SVGSVGElement>(null)
@@ -83,7 +88,8 @@ export default function ImageEditCanvas({
   const attachmentMargin = tab === 'holes' ? Math.max(inner + maxHoleOuter, options.standeeStepHeightMm + 1) : 0
   const boundsMargin = Math.max(attachmentMargin, Math.max(width, height) * 0.045)
   const center = { x: left + width / 2, y: top + height / 2 }
-  const isContourEditing = tab === 'canvas' && contourTool !== 'view' && Boolean(editableContour?.length)
+  const canEditContour = Boolean(editableContour?.length)
+  const isContourEditing = tab === 'canvas' && contourTool !== 'view' && canEditContour
   const activeContour = liveContour ?? editableContour
 
   function zoomBy(scale: number, about: Point) {
@@ -115,7 +121,7 @@ export default function ImageEditCanvas({
 
   useEffect(() => {
     if (contourTool !== 'vertex') setSelectedVertices([])
-    if (contourTool !== 'push' && contourTool !== 'smooth') setBrushCursor(null)
+    if (contourTool !== 'smooth') setBrushCursor(null)
   }, [contourTool])
 
   function begin(event: PointerEvent<SVGElement>, requested?: DragKind, meta?: { holeId?: string; vertexRef?: VertexRef }) {
@@ -128,8 +134,7 @@ export default function ImageEditCanvas({
     } else if (requested) {
       kind = requested
     } else if (isContourEditing) {
-      if (contourTool === 'push') kind = 'contour-push'
-      else if (contourTool === 'smooth') kind = 'contour-smooth'
+      if (contourTool === 'smooth') kind = 'contour-smooth'
       else if (contourTool === 'vertex') {
         const pt = svgPoint(content.current, event.clientX, event.clientY)
         if (pt && activeContour) {
@@ -173,6 +178,7 @@ export default function ImageEditCanvas({
     if (!start) return
 
     let original: Point = noPoint
+    let contourChanged = false
     if (kind === 'pan') {
       original = view
     } else if (kind === 'hole') {
@@ -185,17 +191,17 @@ export default function ImageEditCanvas({
     } else if (kind === 'marquee') {
       original = { x: start.x, y: start.y }
       if (!event.shiftKey) setSelectedVertices([])
-    } else if (kind === 'contour-push' || kind === 'contour-smooth' || kind === 'contour-vertex') {
+    } else if (kind === 'contour-smooth' || kind === 'contour-vertex') {
       if (!activeContour) return
       original = { x: start.x, y: start.y }
-      const seed = cloneContour(activeContour)
       if (kind === 'contour-smooth') {
-        const smoothed = applySmoothBrush(seed, original, brushRadiusMm, 0.55)
+        const smoothed = applySmoothBrush(activeContour, original, brushRadiusMm, 0.88, safeBaseContour, options.outlineOffsetMm)
+        contourChanged = smoothed !== activeContour
         liveContourRef.current = smoothed
         setLiveContour(smoothed)
       } else {
-        liveContourRef.current = seed
-        setLiveContour(seed)
+        liveContourRef.current = cloneContour(activeContour)
+        setLiveContour(liveContourRef.current)
       }
     }
 
@@ -220,7 +226,7 @@ export default function ImageEditCanvas({
       holeId: meta?.holeId,
       lastPoint: { x: start.x, y: start.y },
       vertexRef: meta?.vertexRef,
-      contourChanged: kind === 'contour-smooth',
+      contourChanged,
     }
     gesture.current = next
     setDrag(next)
@@ -229,7 +235,7 @@ export default function ImageEditCanvas({
   function move(event: PointerEvent<SVGSVGElement>) {
     const current = gesture.current
     if (!current) {
-      if (isContourEditing && (contourTool === 'push' || contourTool === 'smooth')) {
+      if (isContourEditing && contourTool === 'smooth') {
         const pt = svgPoint(content.current, event.clientX, event.clientY)
         if (pt) setBrushCursor({ x: pt.x, y: pt.y })
       }
@@ -240,22 +246,16 @@ export default function ImageEditCanvas({
     if (!pointer) return
     const pt = { x: pointer.x, y: pointer.y }
 
-    if (current.kind === 'contour-push' || current.kind === 'contour-smooth' || current.kind === 'contour-vertex') {
-      if (current.kind === 'contour-push' || current.kind === 'contour-smooth') setBrushCursor(pt)
+    if (current.kind === 'contour-smooth' || current.kind === 'contour-vertex') {
+      if (current.kind === 'contour-smooth') setBrushCursor(pt)
       const base = liveContourRef.current
       if (!base) return
       let updated = base
-      if (current.kind === 'contour-push' && current.lastPoint) {
-        if (Math.hypot(pt.x - current.lastPoint.x, pt.y - current.lastPoint.y) >= 0.08) {
-          updated = applyPushBrush(base, current.lastPoint, pt, brushRadiusMm)
+      if (current.kind === 'contour-smooth') {
+        if (!current.lastPoint || Math.hypot(pt.x - current.lastPoint.x, pt.y - current.lastPoint.y) >= Math.max(0.12, brushRadiusMm * 0.14)) {
+          updated = applySmoothBrush(base, pt, brushRadiusMm, 0.88, safeBaseContour, options.outlineOffsetMm)
           current.lastPoint = pt
-          current.contourChanged = true
-        }
-      } else if (current.kind === 'contour-smooth') {
-        if (!current.lastPoint || Math.hypot(pt.x - current.lastPoint.x, pt.y - current.lastPoint.y) >= Math.max(0.12, brushRadiusMm * 0.12)) {
-          updated = applySmoothBrush(base, pt, brushRadiusMm, 0.55)
-          current.lastPoint = pt
-          current.contourChanged = true
+          current.contourChanged ||= updated !== base
         }
       } else if (current.kind === 'contour-vertex' && current.vertexRef) {
         updated = moveVertex(base, current.vertexRef, pt)
@@ -325,7 +325,7 @@ export default function ImageEditCanvas({
       return
     }
 
-    if (current.kind === 'contour-push' || current.kind === 'contour-smooth' || current.kind === 'contour-vertex') {
+    if (current.kind === 'contour-smooth' || current.kind === 'contour-vertex') {
       const committed = liveContourRef.current
       liveContourRef.current = null
       setLiveContour(null)
@@ -349,12 +349,14 @@ export default function ImageEditCanvas({
   const [artX, artY, artWidth, artHeight] = placement
   const artDelta = drag?.kind === 'artwork' ? { x: drag.next.x - drag.original.x, y: drag.next.y - drag.original.y } : noPoint
   const cutlineIndex = output && output.strokes.length > 1 ? 1 : 0
-  const smoothEditPath = useMemo(
-    () => (liveContour ? contourToSvgPath(liveContour) : (hasCustomOutline && activeContour ? contourToSvgPath(activeContour) : undefined)),
-    [activeContour, hasCustomOutline, liveContour],
+  // Fuse active holes & standee onto live/pending contour via Clipper2 so holes & standees NEVER disappear while brushing or syncing!
+  const previewContour = liveContour ?? (contourSyncing ? editableContour : undefined)
+  const liveDragPath = useMemo(
+    () => (previewContour ? fuseContourWithAttachmentsSvgPath(previewContour, options, roundHoles, standeePosition) : undefined),
+    [options, previewContour, roundHoles, standeePosition],
   )
-  const cutline = smoothEditPath || (attachmentEditing && output?.baseOutline) || output?.strokes[cutlineIndex]?.path
-  const artworkClip = smoothEditPath || (attachmentEditing && output?.baseClip) || output?.artworkClip
+  const cutline = liveDragPath || output?.strokes[cutlineIndex]?.path
+  const artworkClip = liveDragPath || output?.artworkClip
   const bg = drag?.kind === 'background' ? drag.next : background
   const renderedHoles = holeHandles.map(handle => {
     const holeId = handle.id ?? 'hole-1'
@@ -419,7 +421,7 @@ export default function ImageEditCanvas({
       }
       return
     }
-    if (tab === 'canvas' && (contourTool === 'push' || contourTool === 'smooth')) {
+    if (tab === 'canvas' && contourTool === 'smooth') {
       if (event.key === '[') {
         event.preventDefault()
         onBrushRadiusChange(Math.max(0.5, Number((brushRadiusMm - 0.5).toFixed(1))))
@@ -443,196 +445,207 @@ export default function ImageEditCanvas({
     isContourEditing ? `is-contour-${contourTool}` : '',
   ].filter(Boolean).join(' ')
 
-  return <div className="order-image-stage" data-white-ink={whiteOnly}>
-    {artworkUrl ? <>
-      <svg ref={svg} tabIndex={0} role="img" aria-label={whiteOnly ? '白墨画布' : '图稿 SVG 画布'}
-        className={svgClassName}
-        viewBox={[left - boundsMargin, top - boundsMargin, width + 2 * boundsMargin, height + 2 * boundsMargin].join(' ')}
-        onPointerDown={event => begin(event)} onPointerMove={move} onPointerUp={event => finish(event, true)}
-        onPointerCancel={event => finish(event, false)} onLostPointerCapture={event => finish(event, false)}
-        onPointerLeave={() => { if (!gesture.current) setBrushCursor(null) }}
-        onKeyDown={handleCanvasKeyDown}
-        onKeyUp={event => { if (event.code === 'Space') space.current = false }}
-        onBlur={() => { space.current = false }}
-        onDoubleClick={() => { if (!isContourEditing) setView(fit) }}>
-        <title>{isContourEditing ? '按住空格拖动平移 · 滚轮缩放 · Ctrl+Z 撤销' : '滚轮缩放 · 拖动平移 · 双击适应画布'}</title>
-        <defs>
-          {cutline && <clipPath id={`${id}-background`}><path d={cutline} clipRule="evenodd" /></clipPath>}
-          {artworkClip && <clipPath id={`${id}-artwork`}><path d={artworkClip} clipRule="evenodd" /></clipPath>}
-          <linearGradient id={`${id}-gradient`} x1="0" y1="0" x2="0" y2="1" gradientTransform={`rotate(${background.angle - 180} .5 .5)`}>
-            <stop offset="0" stopColor={background.color} /><stop offset="1" stopColor={background.endColor} />
-          </linearGradient>
-        </defs>
-        <g ref={content} transform={`translate(${view.x} ${view.y}) scale(${view.zoom})`}>
-          {!whiteOnly && background.mode !== 'none' && <g opacity={background.opacity} clipPath={cutline ? `url(#${id}-background)` : undefined}>
-            {background.mode === 'image'
-              ? backgroundUrl && <image href={backgroundUrl} {...coords} preserveAspectRatio="xMidYMid slice"
-                transform={`translate(${center.x + bg.x} ${center.y + bg.y}) rotate(${background.rotation}) scale(${background.scale}) translate(${-center.x} ${-center.y})`} />
-              : <rect {...coords} fill={colorLayer} />}
-          </g>}
-          <g clipPath={artworkClip ? `url(#${id}-artwork)` : undefined}>
-            {!whiteOnly && <image href={artworkUrl} x={artX + artDelta.x} y={artY + artDelta.y} width={artWidth} height={artHeight} preserveAspectRatio="none"
-              className={canMoveArtwork ? 'order-image-draggable' : undefined} onPointerDown={canMoveArtwork ? event => begin(event, 'artwork') : undefined} />}
-            {whiteOnly && options.whiteInk && output?.whiteInkDataUrl &&
-              <image href={output.whiteInkDataUrl} x={artX} y={artY} width={artWidth} height={artHeight} preserveAspectRatio="none" opacity={options.whiteInkOpacity} />}
-          </g>
-          {!whiteOnly && output?.strokes.map((stroke, index) => <path key={index} d={index === cutlineIndex ? cutline : stroke.path}
-            fill="none" stroke={stroke.color} strokeWidth={stroke.width} pointerEvents="none" />)}
-          {!whiteOnly && isContourEditing && contourTool === 'vertex' && activeContour && (
-            <g className="order-image-contour-vertices">
-              {activeContour.map((poly, pi) => poly.map((ring, ri) => openRing(ring).map(([vx, vy], vi) => {
-                const ref: VertexRef = { polyIndex: pi, ringIndex: ri, vertexIndex: vi }
-                const isSelected = selectedVertices.some(item => sameVertex(item, ref))
-                return (
-                  <circle
-                    key={`${pi}-${ri}-${vi}`}
-                    cx={vx}
-                    cy={vy}
-                    r={isSelected ? vertexRadius * 1.35 : vertexRadius}
-                    className={`order-image-vertex-handle${isSelected ? ' is-selected' : ''}`}
-                    onPointerDown={event => begin(event, 'contour-vertex', { vertexRef: ref })}
-                    onDoubleClick={event => {
-                      event.stopPropagation()
-                      const next = deleteVertex(activeContour, ref)
-                      setSelectedVertices([])
-                      onContourCommit(next)
-                    }}
-                  />
-                )
-              })))}
-            </g>
+  return <div className="order-image-canvas-wrap">
+    {artworkUrl && tab === 'canvas' && (
+      <div className="order-image-canvas-toolbar" aria-label="巡边画布工具栏">
+        <div className="order-image-toolbar-row">
+          <Tooltip title="浏览 / 平移画布">
+            <Button size="small" type={contourTool === 'view' ? 'primary' : 'text'} aria-label="浏览工具" icon={<Hand size={14} />} onClick={() => onContourToolChange('view')} />
+          </Tooltip>
+          <Tooltip title="调节点（拖拽框选多个节点后按 Delete 删除，或拖动节点/点击曲线加点）">
+            <Button size="small" type={contourTool === 'vertex' ? 'primary' : 'text'} aria-label="节点编辑" icon={<Waypoints size={14} />} disabled={!canEditContour} onClick={() => onContourToolChange('vertex')}>调节点</Button>
+          </Tooltip>
+          <Tooltip title="沿边缘拖动以平滑曲线，保留主要节点。按 [ / ] 调范围。">
+            <Button size="small" type={contourTool === 'smooth' ? 'primary' : 'text'} aria-label="平滑笔刷" icon={<Sparkles size={14} />} disabled={!canEditContour} onClick={() => onContourToolChange('smooth')}>平滑</Button>
+          </Tooltip>
+          {contourTool === 'smooth' && (
+            <span className="order-image-brush-size" aria-label="画笔大小快捷调节">
+              <Button size="small" type="text" aria-label="减小范围" icon={<Minus size={12} />} onClick={() => onBrushRadiusChange(Math.max(0.5, Number((brushRadiusMm - 0.5).toFixed(1))))} />
+              <span>{brushRadiusMm.toFixed(1)}mm</span>
+              <Button size="small" type="text" aria-label="增大范围" icon={<Plus size={12} />} onClick={() => onBrushRadiusChange(Math.min(15, Number((brushRadiusMm + 0.5).toFixed(1))))} />
+            </span>
           )}
-          {marqueeRect && (
-            <rect
-              x={marqueeRect.x}
-              y={marqueeRect.y}
-              width={marqueeRect.width}
-              height={marqueeRect.height}
-              className="order-image-marquee"
-            />
-          )}
-          {!whiteOnly && isContourEditing && (contourTool === 'push' || contourTool === 'smooth') && brushCursor && (
-            <circle
-              cx={brushCursor.x}
-              cy={brushCursor.y}
-              r={brushRadiusMm}
-              className={`order-image-brush-cursor is-${contourTool}`}
-            />
-          )}
-          {tab === 'holes' && options.mode !== 'outline' && renderedHoles.map((hole, index) => {
-            const isSelected = options.mode === 'standee' || hole.id === (selectedHoleId ?? renderedHoles[0]?.id)
-            const hInner = hole.inner ?? inner
-            const hOuter = hole.outer ?? outer
-            const label = options.mode === 'standee'
-              ? '拖动插口'
-              : renderedHoles.length > 1 ? `拖动圆孔 ${index + 1}` : '拖动圆孔'
-            return (
-              <g key={hole.id} transform={`translate(${hole.x} ${hole.y})`}
-                className={`order-image-draggable${isSelected ? ' is-selected-hole' : ' is-unselected-hole'}`}
-                role="button" tabIndex={0} aria-label={label}
-                onPointerDown={event => begin(event, 'hole', { holeId: hole.id })}
-                onKeyDown={event => moveHoleByKey(event, hole)}>
-                <title>{options.mode === 'standee' ? '横向拖动插口，使其吸附到轮廓底部' : '沿轮廓拖动圆孔'}。方向键移动 0.1 mm，Shift + 方向键移动 1 mm。</title>
-                {options.mode === 'roundHole' ? <>
-                  <circle className="order-image-attachment-hit" r={Math.max(hOuter, 3)} />
-                  {attachmentEditing && <>
-                    <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hOuter} />
-                    <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hInner} />
-                  </>}
-                </> : <>
-                  <path className="order-image-attachment-hit" d={hole.path} />
-                  {attachmentEditing && <path className="order-image-attachment-outline is-active" d={hole.path} />}
-                </>}
-              </g>
-            )
-          })}
-        </g>
-      </svg>
-      {tab === 'canvas' && Boolean(editableContour?.length) && (
-        <div className="order-image-canvas-toolbar" aria-label="巡边画布工具栏">
-          <div className="order-image-toolbar-row">
-            <Tooltip title="浏览 / 平移画布">
-              <Button size="small" type={contourTool === 'view' ? 'primary' : 'text'} aria-label="浏览工具" icon={<Hand size={14} />} onClick={() => onContourToolChange('view')} />
-            </Tooltip>
-            <Tooltip title="调节点（拖拽框选多个节点后按 Delete 删除，或拖动节点/点击曲线加点）">
-              <Button size="small" type={contourTool === 'vertex' ? 'primary' : 'text'} aria-label="节点编辑" icon={<Waypoints size={14} />} onClick={() => onContourToolChange('vertex')}>调节点</Button>
-            </Tooltip>
-            <Tooltip title="推拉线条（调整节点弧度位置，按 [ / ] 调范围）">
-              <Button size="small" type={contourTool === 'push' ? 'primary' : 'text'} aria-label="推拉线条" icon={<Move size={14} />} onClick={() => onContourToolChange('push')}>推拉</Button>
-            </Tooltip>
-            <Tooltip title="平滑笔刷（鼠标扫过边缘即可局部平滑，按 [ / ] 调范围）">
-              <Button size="small" type={contourTool === 'smooth' ? 'primary' : 'text'} aria-label="平滑笔刷" icon={<Sparkles size={14} />} onClick={() => onContourToolChange('smooth')}>平滑</Button>
-            </Tooltip>
-            {(contourTool === 'push' || contourTool === 'smooth') && (
-              <span className="order-image-brush-size" aria-label="画笔大小快捷调节">
-                <Button size="small" type="text" aria-label="减小范围" icon={<Minus size={12} />} onClick={() => onBrushRadiusChange(Math.max(0.5, Number((brushRadiusMm - 0.5).toFixed(1))))} />
-                <span>{brushRadiusMm.toFixed(1)}mm</span>
-                <Button size="small" type="text" aria-label="增大范围" icon={<Plus size={12} />} onClick={() => onBrushRadiusChange(Math.min(15, Number((brushRadiusMm + 0.5).toFixed(1))))} />
-              </span>
-            )}
-            {contourTool === 'vertex' && selectedVertices.length > 0 && (
-              <Tooltip title="删除框选节点 (Delete)">
-                <Button size="small" danger type="primary" aria-label="删除选中节点" icon={<Trash2 size={13} />} onClick={deleteSelectedNodes}>
-                  删节点({selectedVertices.length})
-                </Button>
-              </Tooltip>
-            )}
-            <span className="order-image-toolbar-divider" />
-            <Tooltip title="一键平滑整条巡边">
-              <Button size="small" type="text" aria-label="一键平滑" onClick={onGlobalSmoothContour}>一键平滑</Button>
-            </Tooltip>
-            <Tooltip title="撤销 (Ctrl+Z)">
-              <Button size="small" type="text" aria-label="撤销" icon={<Undo2 size={14} />} disabled={!canUndoContour} onClick={onUndoContour} />
-            </Tooltip>
-            <Tooltip title="重做 (Ctrl+Y)">
-              <Button size="small" type="text" aria-label="重做" icon={<Redo2 size={14} />} disabled={!canRedoContour} onClick={onRedoContour} />
-            </Tooltip>
-            {hasCustomOutline && (
-              <Tooltip title="恢复自动巡边">
-                <Button size="small" type="text" aria-label="恢复自动巡边" icon={<RotateCcw size={14} />} onClick={onResetContour} />
-              </Tooltip>
-            )}
-          </div>
-          <div className="order-image-toolbar-row order-image-toolbar-params">
-            {[1.5, 2, 3].map(mm => (
-              <Button
-                key={mm}
-                size="small"
-                type={options.outlineOffsetMm === mm && !hasCustomOutline ? 'primary' : 'default'}
-                onClick={() => onOptions({ outlineOffsetMm: mm })}
-              >
-                外扩 {mm}mm
+          {contourTool === 'vertex' && selectedVertices.length > 0 && (
+            <Tooltip title="删除框选节点 (Delete)">
+              <Button size="small" danger type="primary" aria-label="删除选中节点" icon={<Trash2 size={13} />} onClick={deleteSelectedNodes}>
+                删节点({selectedVertices.length})
               </Button>
-            ))}
-            <label className="order-image-toolbar-field">
-              <span>外扩</span>
-              <InputNumber size="small" aria-label="巡边外扩（mm）" step={0.1} value={options.outlineOffsetMm}
-                onChange={value => { if (value !== null) onOptions({ outlineOffsetMm: value }) }} />
-            </label>
-            <label className="order-image-toolbar-field">
-              <span>刀具</span>
-              <InputNumber size="small" aria-label="刀具直径（mm）" min={0} step={0.5} value={options.toolDiameterMm}
-                onChange={value => { if (value !== null) onOptions({ toolDiameterMm: value }) }} />
-            </label>
-            <label className="order-image-toolbar-field">
-              <span>宽</span>
-              <InputNumber size="small" aria-label="图稿宽度（mm）" min={0} step={0.1} value={options.widthMm}
-                onChange={value => { if (value !== null) onOptions({ widthMm: value }) }} />
-            </label>
-            <label className="order-image-toolbar-field">
-              <span>高</span>
-              <InputNumber size="small" aria-label="图稿高度（mm）" min={0} step={0.1} value={options.heightMm}
-                onChange={value => { if (value !== null) onOptions({ heightMm: value }) }} />
-            </label>
-          </div>
+            </Tooltip>
+          )}
+          <span className="order-image-toolbar-divider" />
+          <Tooltip title="平滑轮廓曲线，保留主要节点、孔位和插口">
+            <Button size="small" type="text" aria-label="一键平滑" icon={<Sparkles size={14} />} disabled={!canEditContour} onClick={onGlobalSmoothContour}>一键平滑</Button>
+          </Tooltip>
+          <Tooltip title="撤销 (Ctrl+Z)">
+            <Button size="small" type="text" aria-label="撤销" icon={<Undo2 size={14} />} disabled={!canUndoContour} onClick={onUndoContour} />
+          </Tooltip>
+          <Tooltip title="重做 (Ctrl+Y)">
+            <Button size="small" type="text" aria-label="重做" icon={<Redo2 size={14} />} disabled={!canRedoContour} onClick={onRedoContour} />
+          </Tooltip>
+          {hasCustomOutline && (
+            <Tooltip title="恢复自动巡边">
+              <Button size="small" type="text" aria-label="恢复自动巡边" icon={<RotateCcw size={14} />} onClick={onResetContour} />
+            </Tooltip>
+          )}
+          <span className="order-image-toolbar-divider" />
+          {[1.5, 2, 3].map(mm => (
+            <Button
+              key={mm}
+              size="small"
+              type={options.outlineOffsetMm === mm && !hasCustomOutline ? 'primary' : 'default'}
+              onClick={() => onOptions({ outlineOffsetMm: mm })}
+            >
+              外扩 {mm}mm
+            </Button>
+          ))}
+          <label className="order-image-toolbar-field">
+            <span>外扩</span>
+            <InputNumber size="small" aria-label="巡边外扩（mm）" step={0.1} value={options.outlineOffsetMm}
+              onChange={value => { if (value !== null) onOptions({ outlineOffsetMm: value }) }} />
+          </label>
+          <label className="order-image-toolbar-field">
+            <span>刀具</span>
+            <InputNumber size="small" aria-label="刀具直径（mm）" min={0} step={0.5} value={options.toolDiameterMm}
+              onChange={value => { if (value !== null) onOptions({ toolDiameterMm: value }) }} />
+          </label>
+          {options.outlineShape === 'customize' && (
+            <Tooltip title={hasCustomOutline ? '修改桥宽会重新巡边。填 0 关闭自动连接。' : '连接分离的轮廓。填 0 关闭自动连接。'}>
+              <label className="order-image-toolbar-field">
+                <span>桥宽</span>
+                <InputNumber size="small" aria-label="连接桥宽（mm）" min={0} step={0.5} value={options.bridgeWidthMm}
+                  onChange={value => { if (value !== null) onOptions({ bridgeWidthMm: value }) }} />
+              </label>
+            </Tooltip>
+          )}
+          <label className="order-image-toolbar-field">
+            <span>宽</span>
+            <InputNumber size="small" aria-label="图稿宽度（mm）" min={0} step={0.1} value={options.widthMm}
+              onChange={value => { if (value !== null) onOptions({ widthMm: value }) }} />
+          </label>
+          <label className="order-image-toolbar-field">
+            <span>高</span>
+            <InputNumber size="small" aria-label="图稿高度（mm）" min={0} step={0.1} value={options.heightMm}
+              onChange={value => { if (value !== null) onOptions({ heightMm: value }) }} />
+          </label>
+        </div>
+      </div>
+    )}
+    <div className={`order-image-stage${dropActive ? ' is-drop-active' : ''}`} data-white-ink={whiteOnly}>
+      {dropActive && (
+        <div className="order-image-drop-overlay" role="status">
+          <Upload size={28} />
+          <span>松开鼠标批量导入图稿</span>
         </div>
       )}
-      <div className="order-image-zoom">
-        <Button size="small" aria-label="缩小画布" icon={<Minus size={14} />} onClick={() => zoomBy(1 / 1.25, center)} />
-        <span>{Math.round(view.zoom * 100)}%</span>
-        <Button size="small" aria-label="放大画布" icon={<Plus size={14} />} onClick={() => zoomBy(1.25, center)} />
-        <Button size="small" aria-label="适应画布" icon={<Focus size={14} />} onClick={() => setView(fit)} />
-      </div>
-    </> : <Empty description={<>导入图稿开始编辑<br /><span>PNG、JPEG、WebP、PSD、PDF、AI</span></>} />}
+      {artworkUrl ? <>
+        <svg ref={svg} tabIndex={0} role="img" aria-label={whiteOnly ? '白墨画布' : '图稿 SVG 画布'}
+          className={svgClassName}
+          viewBox={[left - boundsMargin, top - boundsMargin, width + 2 * boundsMargin, height + 2 * boundsMargin].join(' ')}
+          onPointerDown={event => begin(event)} onPointerMove={move} onPointerUp={event => finish(event, true)}
+          onPointerCancel={event => finish(event, false)} onLostPointerCapture={event => finish(event, false)}
+          onPointerLeave={() => { if (!gesture.current) setBrushCursor(null) }}
+          onKeyDown={handleCanvasKeyDown}
+          onKeyUp={event => { if (event.code === 'Space') space.current = false }}
+          onBlur={() => { space.current = false }}
+          onDoubleClick={() => { if (!isContourEditing) setView(fit) }}>
+          <title>{isContourEditing ? '按住空格拖动平移 · 滚轮缩放 · Ctrl+Z 撤销' : '滚轮缩放 · 拖动平移 · 双击适应画布'}</title>
+          <defs>
+            {cutline && <clipPath id={`${id}-background`}><path d={cutline} clipRule="evenodd" /></clipPath>}
+            {artworkClip && <clipPath id={`${id}-artwork`}><path d={artworkClip} clipRule="evenodd" /></clipPath>}
+            <linearGradient id={`${id}-gradient`} x1="0" y1="0" x2="0" y2="1" gradientTransform={`rotate(${background.angle - 180} .5 .5)`}>
+              <stop offset="0" stopColor={background.color} /><stop offset="1" stopColor={background.endColor} />
+            </linearGradient>
+          </defs>
+          <g ref={content} transform={`translate(${view.x} ${view.y}) scale(${view.zoom})`}>
+            {!whiteOnly && background.mode !== 'none' && <g opacity={background.opacity} clipPath={cutline ? `url(#${id}-background)` : undefined}>
+              {background.mode === 'image'
+                ? backgroundUrl && <image href={backgroundUrl} {...coords} preserveAspectRatio="xMidYMid slice"
+                  transform={`translate(${center.x + bg.x} ${center.y + bg.y}) rotate(${background.rotation}) scale(${background.scale}) translate(${-center.x} ${-center.y})`} />
+                : <rect {...coords} fill={colorLayer} />}
+            </g>}
+            <g clipPath={artworkClip ? `url(#${id}-artwork)` : undefined}>
+              {!whiteOnly && <image href={artworkUrl} x={artX + artDelta.x} y={artY + artDelta.y} width={artWidth} height={artHeight} preserveAspectRatio="none"
+                className={canMoveArtwork ? 'order-image-draggable' : undefined} onPointerDown={canMoveArtwork ? event => begin(event, 'artwork') : undefined} />}
+              {whiteOnly && options.whiteInk && output?.whiteInkDataUrl &&
+                <image href={output.whiteInkDataUrl} x={artX} y={artY} width={artWidth} height={artHeight} preserveAspectRatio="none" opacity={options.whiteInkOpacity} />}
+            </g>
+            {!whiteOnly && output?.strokes.map((stroke, index) => <path key={index} d={index === cutlineIndex ? cutline : stroke.path}
+              fill="none" stroke={stroke.color} strokeWidth={stroke.width} pointerEvents="none" />)}
+            {!whiteOnly && isContourEditing && contourTool === 'vertex' && activeContour && (
+              <g className="order-image-contour-vertices">
+                {activeContour.map((poly, pi) => poly.map((ring, ri) => openRing(ring).map(([vx, vy], vi) => {
+                  const ref: VertexRef = { polyIndex: pi, ringIndex: ri, vertexIndex: vi }
+                  const isSelected = selectedVertices.some(item => sameVertex(item, ref))
+                  return (
+                    <circle
+                      key={`${pi}-${ri}-${vi}`}
+                      cx={vx}
+                      cy={vy}
+                      r={isSelected ? vertexRadius * 1.35 : vertexRadius}
+                      className={`order-image-vertex-handle${isSelected ? ' is-selected' : ''}`}
+                      onPointerDown={event => begin(event, 'contour-vertex', { vertexRef: ref })}
+                      onDoubleClick={event => {
+                        event.stopPropagation()
+                        const next = deleteVertex(activeContour, ref)
+                        setSelectedVertices([])
+                        onContourCommit(next)
+                      }}
+                    />
+                  )
+                })))}
+              </g>
+            )}
+            {marqueeRect && (
+              <rect
+                x={marqueeRect.x}
+                y={marqueeRect.y}
+                width={marqueeRect.width}
+                height={marqueeRect.height}
+                className="order-image-marquee"
+              />
+            )}
+            {!whiteOnly && isContourEditing && contourTool === 'smooth' && brushCursor && (
+              <circle
+                cx={brushCursor.x}
+                cy={brushCursor.y}
+                r={brushRadiusMm}
+                className={`order-image-brush-cursor is-${contourTool}`}
+              />
+            )}
+            {tab === 'holes' && options.mode !== 'outline' && renderedHoles.map((hole, index) => {
+              const isSelected = options.mode === 'standee' || hole.id === (selectedHoleId ?? renderedHoles[0]?.id)
+              const hInner = hole.inner ?? inner
+              const hOuter = hole.outer ?? outer
+              const label = options.mode === 'standee'
+                ? '拖动插口'
+                : renderedHoles.length > 1 ? `拖动圆孔 ${index + 1}` : '拖动圆孔'
+              return (
+                <g key={hole.id} transform={`translate(${hole.x} ${hole.y})`}
+                  className={`order-image-draggable${isSelected ? ' is-selected-hole' : ' is-unselected-hole'}`}
+                  role="button" tabIndex={0} aria-label={label}
+                  onPointerDown={event => begin(event, 'hole', { holeId: hole.id })}
+                  onKeyDown={event => moveHoleByKey(event, hole)}>
+                  <title>{options.mode === 'standee' ? '横向拖动插口，使其吸附到轮廓底部' : '沿轮廓拖动圆孔'}。方向键移动 0.1 mm，Shift + 方向键移动 1 mm。</title>
+                  {options.mode === 'roundHole' ? <>
+                    <circle className="order-image-attachment-hit" r={Math.max(hOuter, 3)} />
+                    <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hOuter} />
+                    <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hInner} />
+                  </> : <>
+                    <path className="order-image-attachment-hit" d={hole.path} />
+                    <path className="order-image-attachment-outline is-active" d={hole.path} />
+                  </>}
+                </g>
+              )
+            })}
+          </g>
+        </svg>
+        <div className="order-image-zoom">
+          <Button size="small" aria-label="缩小画布" icon={<Minus size={14} />} onClick={() => zoomBy(1 / 1.25, center)} />
+          <span>{Math.round(view.zoom * 100)}%</span>
+          <Button size="small" aria-label="放大画布" icon={<Plus size={14} />} onClick={() => zoomBy(1.25, center)} />
+          <Button size="small" aria-label="适应画布" icon={<Focus size={14} />} onClick={() => setView(fit)} />
+        </div>
+      </> : <Empty description={<>点击「导入图稿」或直接批量拖入文件开始编辑<br /><span>PNG、JPEG、WebP、PSD、PDF、AI</span></>} />}
+    </div>
   </div>
 }

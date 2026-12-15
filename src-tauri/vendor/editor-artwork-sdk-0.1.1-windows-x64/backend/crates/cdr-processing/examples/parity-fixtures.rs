@@ -23,6 +23,8 @@ fn main() {
         ("outline", 2.0, "customize", "outline", false),
         ("zero", 0.0, "customize", "outline", false),
         ("inset", -0.5, "customize", "outline", false),
+        ("default-bridge", 2.0, "customize", "outline", true),
+        ("disabled-bridge", 2.0, "customize", "outline", true),
         ("hole", 2.0, "customize", "outline_and_holes", false),
         ("fitted-hole", 2.0, "customize", "outline_and_holes", true),
         ("zero-hole", 2.0, "customize", "outline_and_holes", true),
@@ -80,9 +82,23 @@ fn main() {
                 });
             }
         }
-        let mask = AlphaMask::try_new(width, height, alpha.clone()).unwrap();
+        let mut case_alpha = alpha.clone();
+        if matches!(label, "default-bridge" | "disabled-bridge") {
+            request.tool_diameter_mm = Some(3.0);
+            request.bridge_width_mm = (label == "disabled-bridge").then_some(0.0);
+            // Place an island in the bottom notch, beyond the tool's closing distance.
+            for y in 73..109 {
+                case_alpha[y * width + 25..y * width + 73].fill(0);
+            }
+            for y in 90..105 {
+                for x in 44..53 {
+                    case_alpha[y * width + x] = 255;
+                }
+            }
+        }
+        let mask = AlphaMask::try_new(width as u32, height as u32, case_alpha.clone()).unwrap();
         let svg = cdr_processing::process::process(&request, &mask).unwrap();
-        cases.push(serde_json::json!({"label":label,"request":request,"width":width,"height":height,"alpha":alpha,"svg":svg}));
+        cases.push(serde_json::json!({"label":label,"request":request,"width":width,"height":height,"alpha":case_alpha,"svg":svg}));
     }
     println!("{}", serde_json::to_string(&cases).unwrap());
 }

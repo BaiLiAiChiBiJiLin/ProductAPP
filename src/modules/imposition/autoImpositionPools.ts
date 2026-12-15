@@ -1,5 +1,5 @@
 import { storageMode } from '../../services/backend'
-import { loadConfiguredPools } from './impositionPoolStore'
+import { getPoolPath, loadConfiguredPools, orderPoolsChildrenFirst } from './impositionPoolStore'
 import { impositionImageId, loadImpositionJob, type ImpositionJob, type ImpositionRecord } from './impositionRecords'
 
 export function taskPoolId(jobs: ImpositionJob[]): string | undefined {
@@ -24,7 +24,8 @@ export function unclaimedJobs(jobs: ImpositionJob[], claims: Set<string>) {
 
 /** Pool references are the sole source of candidates. Read each referenced order once. */
 export async function loadAutoPoolBatches(claims: Set<string>): Promise<ImpositionJob[][]> {
-  const pools = await loadConfiguredPools((await storageMode()).shared)
+  const rawPools = await loadConfiguredPools((await storageMode()).shared)
+  const pools = orderPoolsChildrenFirst(rawPools)
   const groups = pools.map(pool => {
     const byJob = new Map<string, string[]>()
     for (const key of pool.imageKeys) {
@@ -56,8 +57,11 @@ export async function loadAutoPoolBatches(claims: Set<string>): Promise<Impositi
       const { images, ...summary } = record
       const selected = new Set(imageIds)
       const poolImageIds = images.filter(image => selected.has(image.id)).map(image => image.id)
+      const displayPoolName = pool.parentId
+        ? getPoolPath(rawPools, pool.id).map(item => item.name).join(' / ')
+        : pool.name
       if (poolImageIds.length) jobs.push({
-        ...summary, poolId: pool.id, poolName: pool.name, poolImageIds,
+        ...summary, poolId: pool.id, poolName: displayPoolName, poolImageIds,
         sourceImageCount: images.length, imageCount: poolImageIds.length,
       })
     }

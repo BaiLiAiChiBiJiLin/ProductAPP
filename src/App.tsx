@@ -4,6 +4,8 @@ import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { orderModule, schematicModule, schematicReviewModule, SchematicReviewPage, impositionModule, ImpositionPage, acrylicCamModule, AcrylicCamPage, progressModule } from './modules'
 import { imageEditModule, ImageEditPage } from './modules/image-edit'
+import WorkDashboardPage, { workDashboardModule } from './modules/work-dashboard/WorkDashboardPage'
+import type { DashboardRole } from './modules/work-dashboard/dashboardRoles'
 import type { ImpositionNavigationRequest } from './modules/imposition/ImpositionPage'
 import AutoImpositionOverlay from './modules/imposition/AutoImpositionOverlay'
 import { AUTO_IMPOSITION_POLL_INTERVAL_MS, initializeAutoImpositionStore, syncAutoImpositionOrders } from './modules/imposition/autoImpositionStore'
@@ -24,11 +26,11 @@ import DiagnosticsPanel from './modules/settings/DiagnosticsPanel'
 import { installButtonKeyboardGuard } from './buttonKeyboard'
 import { storageMode } from './services/backend'
 import { needsCloudRegistration, confirmCloudRegistration } from './services/cloudRegistration'
-import { formatCloudAuthError, getCloudUserProfile, isAdminPassphraseRequired, logoutCloudUser } from './services/cloudAuth'
+import { formatCloudAuthError, getCloudUserProfile, isAdminPassphraseRequired, logoutCloudUser, type CloudUserProfile } from './services/cloudAuth'
 import { startCloudSyncRecovery, onCloudSyncStatus, type CloudSyncStatus } from './services/cloudSyncQueue'
 import CloudSyncStatusTag from './components/CloudSyncStatusTag'
 import { startDiagnosticTracking, trackDiagnosticEvent } from './services/diagnosticEvents'
-const modules = [orderModule, imageEditModule, schematicModule, schematicReviewModule, impositionModule, acrylicCamModule, progressModule]
+const modules = [workDashboardModule, orderModule, imageEditModule, schematicModule, schematicReviewModule, impositionModule, acrylicCamModule, progressModule]
 // React StrictMode mounts effects twice in development. Keep the startup
 // refresh single-flight so two 9 MB responses cannot overlap and double the
 // JSON parsing/transport peak.
@@ -39,7 +41,7 @@ const diagnosticErrorHash = (value: unknown) => {
   for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619)
   return (hash >>> 0).toString(16)
 }
-const diagnosticModule = (value: string) => value === 'schematic' ? 'arrange' : value === 'schematic-review' ? 'review' : value === 'imposition' ? 'imposition' : value === 'acrylic-cam' ? 'acrylic-cam' : 'unknown'
+const diagnosticModule = (value: string) => value === 'schematic' ? 'arrange' : value === 'schematic-review' ? 'review' : value === 'imposition' ? 'imposition' : value === 'acrylic-cam' ? 'acrylic-cam' : value === workDashboardModule.id ? value : 'unknown'
 export default function App() {
   useEffect(() => installButtonKeyboardGuard(), [])
   useEffect(() => startDiagnosticTracking(), [])
@@ -73,7 +75,11 @@ export default function App() {
   const [identityReady, setIdentityReady] = useState(!isTauri())
   const [registrationRequired, setRegistrationRequired] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
+  const [dashboardRole, setDashboardRole] = useState<DashboardRole>()
   const [passphraseRequired, setPassphraseRequired] = useState(false)
+  const canViewDashboard = identityReady && Boolean(accountName) && !registrationRequired && !passphraseRequired
+  const dashboardScope = isAdmin ? 'overall' : dashboardRole
+  const visibleModules = modules.filter(module => module.id !== workDashboardModule.id || canViewDashboard)
   const [adminPassphrase, setAdminPassphrase] = useState('')
   const verifiedAccountRef = useRef<string | null>(null)
   const [featureTourOpen, setFeatureTourOpen] = useState(false)
@@ -155,8 +161,12 @@ export default function App() {
         if (mode.shared) throw error
         notice.warning({ key: 'shared-folder', content: `共享目录暂不可用，历史记录刷新时可重试：${String(error)}`, duration: 6 })
       }
-      const profile = mode.shared ? await getCloudUserProfile(accountName) : { isAdmin: false }
-      if (!cancelled) { setIsAdmin(profile.isAdmin); setPassphraseRequired(false); setAdminPassphrase(''); setIdentityError(''); setIdentityReady(true) }
+      const profile: CloudUserProfile = mode.shared ? await getCloudUserProfile(accountName) : { isAdmin: false }
+      if (!cancelled) {
+        if (profile.isAdmin || profile.dashboardRole) setActive(workDashboardModule.id)
+        setDashboardRole(profile.dashboardRole)
+        setIsAdmin(profile.isAdmin); setPassphraseRequired(false); setAdminPassphrase(''); setIdentityError(''); setIdentityReady(true)
+      }
     }).catch(error => {
       if (cancelled) return
       if (isAdminPassphraseRequired(error)) {
@@ -196,8 +206,13 @@ export default function App() {
         confirmCloudRegistration(mode, value)
       }
       localStorage.setItem('printflow-account-name', value)
-      const profile = mode.shared ? await getCloudUserProfile(value) : { isAdmin: false }
+      const profile: CloudUserProfile = mode.shared ? await getCloudUserProfile(value) : { isAdmin: false }
+      if ((profile.isAdmin || profile.dashboardRole) && (!identityReady || registrationRequired || profile.isAdmin !== isAdmin)) {
+        setLeaving(null)
+        setActive(workDashboardModule.id)
+      }
       setIsAdmin(profile.isAdmin)
+      setDashboardRole(profile.dashboardRole)
       setPassphraseRequired(false)
       setAdminPassphrase('')
       setRegistrationRequired(false); setIdentityReady(true); setUserMenuOpen(false)
@@ -224,6 +239,9 @@ export default function App() {
       await logoutCloudUser()
       verifiedAccountRef.current = null
       setIsAdmin(false)
+      setDashboardRole(undefined)
+      if (active === workDashboardModule.id) setActive(schematicModule.id)
+      setLeaving(null)
       setPassphraseRequired(false)
       setAdminPassphrase('')
       setAccountName('')
@@ -238,6 +256,14 @@ export default function App() {
     } finally {
       setSigningIn(false)
     }
+  }
+  const reloadDashboardScope = async () => {
+    const mode = await storageMode()
+    if (!mode.shared) return
+    const profile = await getCloudUserProfile(accountName, true)
+    if (localStorage.getItem('printflow-account-name')?.trim() !== accountName) return
+    setIsAdmin(profile.isAdmin)
+    setDashboardRole(profile.dashboardRole)
   }
   const canDismissIdentityModal = Boolean(accountName) && identityReady && !registrationRequired
   const dismissIdentityModal = () => {
@@ -288,7 +314,7 @@ export default function App() {
     setVisitedModules(current => new Set(current).add('imposition'))
     if (active !== 'imposition') switchModule('imposition')
   }, [active])
-  return <>{noticeContext}<AutoImpositionOverlay onOpenTasks={openImpositionTasks} onOpenTaskDetail={openImpositionTaskDetail}/><Modal title={passphraseRequired ? '超级管理员验证' : '设置用户名'} open={!accountName || registrationRequired || Boolean(identityError)} closable={canDismissIdentityModal} maskClosable={canDismissIdentityModal} keyboard={canDismissIdentityModal} onCancel={dismissIdentityModal} footer={<>{canDismissIdentityModal && <Button onClick={dismissIdentityModal} disabled={signingIn}>取消</Button>}<Button type="primary" onClick={saveAccountName} loading={signingIn} disabled={!draftAccountName.trim() || (passphraseRequired && !adminPassphrase) || signingIn || exportingStartupDiagnostics}>{passphraseRequired ? '验证并登录' : '保存用户名'}</Button></>}><p>{passphraseRequired ? '该账号为超级管理员，请输入管理员口令完成身份验证。' : '请输入你的用户名，用于识别历史批次归属和接收转移。'}</p>{identityError && <><p role="alert">{identityError}</p>{!passphraseRequired && <DiagnosticsPanel active disabled={signingIn} onBusyChange={setExportingStartupDiagnostics}/>}</>}<Input aria-label="首次设置用户名" autoFocus={!passphraseRequired} maxLength={30} value={draftAccountName} onChange={event => { setDraftAccountName(event.target.value); if (passphraseRequired) { setPassphraseRequired(false); setAdminPassphrase('') } }} onPressEnter={saveAccountName}/>{passphraseRequired && <Input.Password aria-label="管理员口令" placeholder="请输入超级管理员口令" autoFocus value={adminPassphrase} onChange={event => setAdminPassphrase(event.target.value)} onPressEnter={saveAccountName} style={{ marginTop: 10 }}/>}</Modal><SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}/><FeatureTour enabled={featureTourReady} requestOpen={featureTourRequest} onOpenChange={setFeatureTourOpen}/><div className="app-shell"><header className="topbar"><div className="brand"><div className="brand-mark"><img src={printflowIcon} alt="PrintFlow" /></div><span>PrintFlow</span></div><nav className="workflow">{modules.map(module => <button key={module.id} className={active === module.id ? 'active' : ''} onClick={() => switchModule(module.id)}>{module.label}</button>)}</nav><div className="topbar-actions">{syncTag}<UpdateButton autoCheck showButton={false} enabled={identityReady && Boolean(accountName) && !featureTourOpen && !settingsOpen} onDialogOpenChange={automaticUpdateChanged}/><Dropdown trigger={['click']} open={userMenuOpen} onOpenChange={setUserMenuOpen} dropdownRender={() => userMenu}><button className="user-menu"><span className={`avatar${isAdmin ? ' is-admin' : ''}`}>{accountName.slice(0, 1) || '?'}</span><span>{accountName || '请设置用户名'}</span>{isAdmin && <Tag color="gold" className="admin-role-tag">超管</Tag>}<ChevronDown size={14}/></button></Dropdown></div></header><main className={`module-stage direction-${transitionDirection}`}>{identityReady && modules.map(module => visitedModules.has(module.id) && <section key={module.id} className={`module-view ${active === module.id ? (leaving ? 'is-active is-entering' : 'is-active') : leaving === module.id ? 'is-leaving' : 'is-hidden'}`} inert={active !== module.id} aria-hidden={active !== module.id}>{module.id === 'image-edit' ? <ImageEditPage onImportToSchematic={importEditedArtwork} schematicWorking={schematicWorking}/> : module.id === 'schematic' ? <SchematicPage editorImportRef={editorImportRef} active={active === 'schematic'} key={restoreRequest?.token ?? 'new'} initialRecord={restoreRequest?.record} onRecordSaved={() => setReviewRevision(value => value + 1)} onWorkingChange={setSchematicWorking} userName={accountName} isAdmin={isAdmin} onSharedRecordsChanged={sharedRecordsChanged}/> : module.id === 'schematic-review' ? <SchematicReviewPage active={active === 'schematic-review'} revision={reviewRevision} working={schematicWorking} onImpositionSubmitted={() => setImpositionRevision(value => value + 1)} onImposition={() => switchModule('imposition')} onEdit={record => { setRestoreRequest({ token: crypto.randomUUID(), record }); switchModule('schematic') }}/> : module.id === 'imposition' ? <ImpositionPage active={active === 'imposition'} revision={impositionRevision} navigationRequest={impositionNavRequest} onReturned={() => setReviewRevision(value => value + 1)}/> : module.id === 'acrylic-cam' ? <AcrylicCamPage active={active === 'acrylic-cam'}/> : <ModulePage title={module.label} description="模块正在建设中"/>}</section>)}</main></div></>
+  return <>{noticeContext}<AutoImpositionOverlay onOpenTasks={openImpositionTasks} onOpenTaskDetail={openImpositionTaskDetail}/><Modal title={passphraseRequired ? '超级管理员验证' : '设置用户名'} open={!accountName || registrationRequired || Boolean(identityError)} closable={canDismissIdentityModal} maskClosable={canDismissIdentityModal} keyboard={canDismissIdentityModal} onCancel={dismissIdentityModal} footer={<>{canDismissIdentityModal && <Button onClick={dismissIdentityModal} disabled={signingIn}>取消</Button>}<Button type="primary" onClick={saveAccountName} loading={signingIn} disabled={!draftAccountName.trim() || (passphraseRequired && !adminPassphrase) || signingIn || exportingStartupDiagnostics}>{passphraseRequired ? '验证并登录' : '保存用户名'}</Button></>}><p>{passphraseRequired ? '该账号为超级管理员，请输入管理员口令完成身份验证。' : '请输入你的用户名，用于识别历史批次归属和接收转移。'}</p>{identityError && <><p role="alert">{identityError}</p>{!passphraseRequired && <DiagnosticsPanel active disabled={signingIn} onBusyChange={setExportingStartupDiagnostics}/>}</>}<Input aria-label="首次设置用户名" autoFocus={!passphraseRequired} maxLength={30} value={draftAccountName} onChange={event => { setDraftAccountName(event.target.value); if (passphraseRequired) { setPassphraseRequired(false); setAdminPassphrase('') } }} onPressEnter={saveAccountName}/>{passphraseRequired && <Input.Password aria-label="管理员口令" placeholder="请输入超级管理员口令" autoFocus value={adminPassphrase} onChange={event => setAdminPassphrase(event.target.value)} onPressEnter={saveAccountName} style={{ marginTop: 10 }}/>}</Modal><SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}/><FeatureTour enabled={featureTourReady} requestOpen={featureTourRequest} onOpenChange={setFeatureTourOpen}/><div className="app-shell"><header className="topbar"><div className="brand"><div className="brand-mark"><img src={printflowIcon} alt="PrintFlow" /></div><span>PrintFlow</span></div><nav className="workflow">{visibleModules.map(module => <button key={module.id} className={active === module.id ? 'active' : ''} onClick={() => switchModule(module.id)}>{module.label}</button>)}</nav><div className="topbar-actions">{syncTag}<UpdateButton autoCheck showButton={false} enabled={identityReady && Boolean(accountName) && !featureTourOpen && !settingsOpen} onDialogOpenChange={automaticUpdateChanged}/><Dropdown trigger={['click']} open={userMenuOpen} onOpenChange={setUserMenuOpen} dropdownRender={() => userMenu}><button className="user-menu"><span className={`avatar${isAdmin ? ' is-admin' : ''}`}>{accountName.slice(0, 1) || '?'}</span><span>{accountName || '请设置用户名'}</span>{isAdmin && <Tag color="gold" className="admin-role-tag">超管</Tag>}<ChevronDown size={14}/></button></Dropdown></div></header><main className={`module-stage direction-${transitionDirection}`}>{identityReady && visibleModules.map(module => (module.id === workDashboardModule.id || visitedModules.has(module.id)) && <section key={module.id} className={`module-view ${active === module.id ? (leaving ? 'is-active is-entering' : 'is-active') : leaving === module.id ? 'is-leaving' : 'is-hidden'}`} inert={active !== module.id} aria-hidden={active !== module.id}>{module.id === workDashboardModule.id ? <WorkDashboardPage key={JSON.stringify([accountName, dashboardScope])} scope={dashboardScope} onReloadScope={reloadDashboardScope}/> : module.id === 'image-edit' ? <ImageEditPage active={active === 'image-edit'} onImportToSchematic={importEditedArtwork} schematicWorking={schematicWorking}/> : module.id === 'schematic' ? <SchematicPage editorImportRef={editorImportRef} active={active === 'schematic'} key={restoreRequest?.token ?? 'new'} initialRecord={restoreRequest?.record} onRecordSaved={() => setReviewRevision(value => value + 1)} onWorkingChange={setSchematicWorking} userName={accountName} isAdmin={isAdmin} onSharedRecordsChanged={sharedRecordsChanged}/> : module.id === 'schematic-review' ? <SchematicReviewPage active={active === 'schematic-review'} revision={reviewRevision} working={schematicWorking} onImpositionSubmitted={() => setImpositionRevision(value => value + 1)} onImposition={() => switchModule('imposition')} onEdit={record => { setRestoreRequest({ token: crypto.randomUUID(), record }); switchModule('schematic') }}/> : module.id === 'imposition' ? <ImpositionPage active={active === 'imposition'} revision={impositionRevision} navigationRequest={impositionNavRequest} onReturned={() => setReviewRevision(value => value + 1)}/> : module.id === 'acrylic-cam' ? <AcrylicCamPage active={active === 'acrylic-cam'}/> : <ModulePage title={module.label} description="模块正在建设中"/>}</section>)}</main></div></>
 }
 
 

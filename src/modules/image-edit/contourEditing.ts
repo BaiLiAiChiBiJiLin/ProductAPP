@@ -1,6 +1,8 @@
-import type { Contour, Point } from './types'
+import { Clipper, FillRule, PointInPolygonResult, Path64, Paths64, Point64 } from 'clipper2-js'
+import { attachmentGeometry } from './attachmentGeometry'
+import type { Contour, ImageEditOptions, Point, RoundHoleItem } from './types'
 
-export type ContourEditTool = 'view' | 'vertex' | 'push' | 'smooth'
+export type ContourEditTool = 'view' | 'vertex' | 'smooth'
 
 export type VertexRef = {
   polyIndex: number
@@ -260,133 +262,104 @@ export function extractControlNodes(contour: Contour): Contour {
   }))
 }
 
-function laplacianPass(pts: [number, number][], factor: number): [number, number][] {
-  const n = pts.length
-  const out: [number, number][] = new Array(n)
-  for (let i = 0; i < n; i += 1) {
-    const prev = pts[(i - 1 + n) % n]
-    const cur = pts[i]
-    const next = pts[(i + 1) % n]
-    const avgX = (prev[0] + next[0]) * 0.5
-    const avgY = (prev[1] + next[1]) * 0.5
-    out[i] = [cur[0] + (avgX - cur[0]) * factor, cur[1] + (avgY - cur[1]) * factor]
-  }
-  return out
+type RingPoint = [number, number]
+
+function isMainNode(points: RingPoint[], index: number, scale: number) {
+  const n = points.length
+  const point = points[index]
+  const before = points[(index + n - 1) % n]
+  const after = points[(index + 1) % n]
+  const chord = Math.hypot(after[0] - before[0], after[1] - before[1])
+  if (chord < scale) return false
+  const incoming = Math.hypot(point[0] - before[0], point[1] - before[1])
+  const outgoing = Math.hypot(after[0] - point[0], after[1] - point[1])
+  if (perpendicularDistance(point, before, after) < scale * 0.42) return false
+  if (chord >= 0.65 * (incoming + outgoing)) return true
+  // Preserve a narrow tip or notch when both sides continue away from it.
+  // A repeated sawtooth returns to the same level within the next two nodes.
+  const normalX = (before[1] - after[1]) / chord
+  const normalY = (after[0] - before[0]) / chord
+  const side = ([x, y]: RingPoint) => (x - point[0]) * normalX + (y - point[1]) * normalY
+  const direction = Math.sign(side(before))
+  return side(points[(index + n - 2) % n]) * direction >= scale
+    && side(points[(index + 2) % n]) * direction >= scale
 }
 
-/** One-click smooth: gently smooths sharp corners/jaggies via Taubin pass without deleting nodes or shrinking shape. */
-export function smoothContour(contour: Contour, iterations = 2, strength = 0.35): Contour {
-  const lambda = Math.min(0.5, Math.max(0.08, strength))
-  const mu = -lambda * 0.96
-  return contour.map(poly => poly.map(ring => {
-    let pts = openRing(removeSmallSelfIntersections(ring))
-    if (pts.length < 4) return closeRing(pts)
-    for (let iter = 0; iter < iterations; iter += 1) {
-      pts = laplacianPass(pts, lambda)
-      pts = laplacianPass(pts, mu)
-    }
-    return removeSmallSelfIntersections(closeRing(pts))
-  }))
-}
-
-/**
- * Smooth, anti-spike Push/Pull tool on sparse control nodes.
- * Uses sub-stepping, wide Gaussian falloff, and gentle neighbor relaxation so it never creates sharp needles.
- */
-export function applyPushBrush(contour: Contour, from: Point, to: Point, radiusMm: number): Contour {
-  const totalDx = to.x - from.x
-  const totalDy = to.y - from.y
-  const totalDist = Math.hypot(totalDx, totalDy)
-  if (totalDist < 1e-4 || radiusMm <= 0) return contour
-
-  const maxStep = Math.max(0.5, radiusMm * 0.22)
-  const steps = Math.min(12, Math.max(1, Math.ceil(totalDist / maxStep)))
-  const stepDx = totalDx / steps
-  const stepDy = totalDy / steps
-  const reach = radiusMm * 1.65
-
-  return contour.map(poly => poly.map(ring => {
-    let pts = openRing(ring)
-    if (pts.length < 3) return ring
-    let touched = false
-    for (const p of pts) {
-      if (Math.hypot(p[0] - from.x, p[1] - from.y) < reach + totalDist) {
-        touched = true
-        break
-      }
-    }
-    if (!touched) return ring
-
-    for (let s = 0; s < steps; s += 1) {
-      const cx = from.x + stepDx * s
-      const cy = from.y + stepDy * s
-      const weights: number[] = new Array(pts.length)
-      const moved: [number, number][] = pts.map(([x, y], idx) => {
-        const d = Math.hypot(x - cx, y - cy)
-        if (d >= reach) {
-          weights[idx] = 0
-          return [x, y]
-        }
-        const ratio = d / radiusMm
-        const w = Math.exp(-1.8 * ratio * ratio)
-        weights[idx] = w
-        return [x + stepDx * w, y + stepDy * w]
-      })
-      // Light curvature relaxation on affected nodes so pushing stays silky round
-      const n = moved.length
-      pts = moved.map((cur, i) => {
-        const w = weights[i]
-        if (w < 0.05) return cur
-        const prev = moved[(i - 1 + n) % n]
-        const next = moved[(i + 1) % n]
-        const relax = 0.14 * w
-        return [
-          cur[0] + ((prev[0] + next[0]) * 0.5 - cur[0]) * relax,
-          cur[1] + ((prev[1] + next[1]) * 0.5 - cur[1]) * relax,
-        ]
+function fairContour(
+  contour: Contour,
+  scale: number,
+  weight: (point: RingPoint) => number,
+  safeBaseContour?: Contour,
+  outlineOffsetMm = 2,
+): Contour {
+  const safeFloor = buildSafeFloorPaths64(safeBaseContour, outlineOffsetMm)
+  let changed = false
+  const result: Contour = contour.map(poly => poly.map((ring, ringIndex): RingPoint[] => {
+    const points = openRing(ring)
+    if (points.length < 4) return ring
+    const weights = points.map((point, index) => isMainNode(points, index, scale) ? 0 : weight(point))
+    if (!weights.some(Boolean)) return ring
+    let working = points
+    // Alternate smoothing and inflation to damp short waves without
+    // repeatedly shrinking a clean arc. Keep the existing node indices.
+    for (const strength of [0.48, -0.5, 0.48, -0.5, 0.48, -0.5]) {
+      working = working.map((point, index) => {
+        if (!weights[index]) return point
+        const before = working[(index + working.length - 1) % working.length]
+        const after = working[(index + 1) % working.length]
+        const dx = after[0] - before[0]
+        const dy = after[1] - before[1]
+        const chord = Math.hypot(dx, dy)
+        if (chord < EPS) return point
+        const distance = ((point[1] - before[1]) * dx - (point[0] - before[0]) * dy) / chord
+        const correction = distance * strength * weights[index] * Math.min(1, scale * 3 / chord)
+        return [point[0] + correction * dy / chord, point[1] - correction * dx / chord]
       })
     }
-    return removeSmallSelfIntersections(closeRing(pts))
+    if (ringIndex === 0 && safeFloor) {
+      working = working.map((point, index) => {
+        const original = points[index]
+        if (!weights[index]) return original
+        const toClipper = ([x, y]: RingPoint) => new Point64(Math.round(x * CLIPPER_SCALE), Math.round(y * CLIPPER_SCALE))
+        const candidate = toClipper(point)
+        return safeFloor.some(floor => Clipper.pointInPolygon(candidate, floor) === PointInPolygonResult.IsInside)
+          ? original : point
+      })
+    }
+    const next = working.map(([x, y], index): RingPoint => {
+      const original = points[index]
+      return Math.hypot(x - original[0], y - original[1]) > 0.0001
+        ? [roundCoord(x), roundCoord(y)] : original
+    })
+    if (next.every((point, index) => point === points[index])) return ring
+    changed = true
+    return [...next, [next[0][0], next[0][1]]]
   }))
+  return changed ? result : contour
 }
 
-/** Local smooth brush: gently smooths vertices inside `radiusMm` as the mouse sweeps over the edge. */
-export function applySmoothBrush(contour: Contour, center: Point, radiusMm: number, strength = 0.55): Contour {
+export function smoothContour(
+  contour: Contour,
+  scaleMm = 1.35,
+  safeBaseContour?: Contour,
+  outlineOffsetMm = 2,
+): Contour {
+  return fairContour(contour, Math.max(0.35, scaleMm), () => 1, safeBaseContour, outlineOffsetMm)
+}
+
+export function applySmoothBrush(
+  contour: Contour,
+  center: Point,
+  radiusMm: number,
+  strength = 0.88,
+  safeBaseContour?: Contour,
+  outlineOffsetMm = 2,
+): Contour {
   if (radiusMm <= 0 || strength <= 0) return contour
-  const clamped = Math.min(0.85, Math.max(0.1, strength))
-  return contour.map(poly => poly.map(ring => {
-    let pts = openRing(ring)
-    if (pts.length < 4) return ring
-    let touched = false
-    for (const p of pts) {
-      if (Math.hypot(p[0] - center.x, p[1] - center.y) < radiusMm) {
-        touched = true
-        break
-      }
-    }
-    if (!touched) return ring
-    for (let pass = 0; pass < 2; pass += 1) {
-      const n = pts.length
-      const next: [number, number][] = new Array(n)
-      for (let i = 0; i < n; i += 1) {
-        const cur = pts[i]
-        const dist = Math.hypot(cur[0] - center.x, cur[1] - center.y)
-        if (dist >= radiusMm) {
-          next[i] = cur
-          continue
-        }
-        const t = dist / radiusMm
-        const w = 0.5 * (1 + Math.cos(Math.PI * t)) * clamped
-        const prev = pts[(i - 1 + n) % n]
-        const after = pts[(i + 1) % n]
-        const avgX = (prev[0] + after[0]) * 0.5
-        const avgY = (prev[1] + after[1]) * 0.5
-        next[i] = [cur[0] + (avgX - cur[0]) * w, cur[1] + (avgY - cur[1]) * w]
-      }
-      pts = next
-    }
-    return removeSmallSelfIntersections(closeRing(pts))
-  }))
+  return fairContour(contour, Math.min(1.35, radiusMm * 0.5), ([x, y]) => {
+    const distance = Math.hypot(x - center.x, y - center.y) / radiusMm
+    return Math.max(0, 1 - distance * distance) ** 1.35 * Math.min(1, strength)
+  }, safeBaseContour, outlineOffsetMm)
 }
 
 export function moveVertex(contour: Contour, ref: VertexRef, point: Point): Contour {
@@ -474,4 +447,212 @@ export function contourVertexCount(contour: Contour): number {
     }
   }
   return count
+}
+
+const CLIPPER_SCALE = 10000
+
+function buildSafeFloorPaths64(safeBaseContour?: Contour, outlineOffsetMm = 2): Paths64 | null {
+  if (!safeBaseContour?.length) return null
+  const slack = outlineOffsetMm > 0.2 ? Math.min(0.12, outlineOffsetMm * 0.08) : 0
+  const rawPaths = new Paths64()
+
+  for (const poly of safeBaseContour) {
+    const ext = poly[0]
+    if (!ext) continue
+    const pts = openRing(ext)
+    if (pts.length < 3) continue
+    let p64 = toPath64(pts)
+    if (!Clipper.isPositive(p64)) p64 = Clipper.reversePath(p64)
+    if (slack <= 1e-4) {
+      rawPaths.push(p64)
+      continue
+    }
+    const work = p64.map(pt => [pt.x / CLIPPER_SCALE, pt.y / CLIPPER_SCALE] as [number, number])
+    const n = work.length
+    const normals: [number, number][] = new Array(n)
+    for (let i = 0; i < n; i += 1) {
+      const a = work[i]
+      const b = work[(i + 1) % n]
+      const dx = b[0] - a[0]
+      const dy = b[1] - a[1]
+      const len = Math.hypot(dx, dy)
+      // Inward normal for Clipper-positive path is (-dy/len, dx/len)
+      normals[i] = len > EPS ? [-dy / len, dx / len] : [0, 0]
+    }
+    const insetPts: [number, number][] = []
+    for (let i = 0; i < n; i += 1) {
+      const v = work[i]
+      const nPrev = normals[(i - 1 + n) % n]
+      const nCurr = normals[i]
+      let bx = nPrev[0] + nCurr[0]
+      let by = nPrev[1] + nCurr[1]
+      const bLen = Math.hypot(bx, by)
+      if (bLen > EPS) {
+        bx /= bLen
+        by /= bLen
+        const cosHalf = Math.max(0.5, bx * nCurr[0] + by * nCurr[1])
+        const miter = Math.min(slack * 1.4, slack / cosHalf)
+        insetPts.push([v[0] + bx * miter, v[1] + by * miter])
+      } else {
+        insetPts.push([v[0] + nCurr[0] * slack, v[1] + nCurr[1] * slack])
+      }
+    }
+    let inset64 = toPath64(insetPts)
+    if (inset64.length >= 3) {
+      if (!Clipper.isPositive(inset64)) inset64 = Clipper.reversePath(inset64)
+      rawPaths.push(inset64)
+    } else {
+      rawPaths.push(p64)
+    }
+  }
+
+  if (rawPaths.length === 0) return null
+  const cleaned = Clipper.Union(rawPaths, undefined, FillRule.Positive)
+  return cleaned.length > 0 ? cleaned : rawPaths
+}
+
+function toPath64(pts: [number, number][]): Path64 {
+  const path = new Path64()
+  for (const [x, y] of pts) {
+    path.push(new Point64(Math.round(x * CLIPPER_SCALE), Math.round(y * CLIPPER_SCALE)))
+  }
+  return path
+}
+
+function circlePath64(cx: number, cy: number, radius: number, segments = 40): Path64 {
+  const path = new Path64()
+  for (let i = 0; i < segments; i += 1) {
+    const a = (Math.PI * 2 * i) / segments
+    path.push(new Point64(
+      Math.round((cx + radius * Math.cos(a)) * CLIPPER_SCALE),
+      Math.round((cy + radius * Math.sin(a)) * CLIPPER_SCALE),
+    ))
+  }
+  return path
+}
+
+function standeeTabPath64(cx: number, cy: number, half: number, shoulder: number, height: number, step: number): Path64 {
+  const top = -height / 2
+  const bottom = height / 2
+  const ledge = bottom - step
+  const r = Math.min(2, Math.max(0, half), step, Math.max(0, shoulder - half))
+  const pts: [number, number][] = []
+  const push = (lx: number, ly: number) => pts.push([cx + lx, cy + ly])
+  const arc = (ox: number, oy: number, rad: number, a0: number, a1: number, steps = 6) => {
+    if (rad <= 1e-4) {
+      push(ox, oy)
+      return
+    }
+    for (let s = 0; s <= steps; s += 1) {
+      const a = a0 + ((a1 - a0) * s) / steps
+      push(ox + rad * Math.cos(a), oy + rad * Math.sin(a))
+    }
+  }
+  push(-shoulder, top)
+  push(shoulder, top)
+  arc(shoulder - r, ledge - r, r, 0, Math.PI / 2)
+  push(half, ledge)
+  arc(half - r, bottom - r, r, 0, Math.PI / 2)
+  arc(-half + r, bottom - r, r, Math.PI / 2, Math.PI)
+  push(-half, ledge)
+  arc(-shoulder + r, ledge - r, r, Math.PI / 2, Math.PI)
+  return toPath64(pts)
+}
+
+function paths64ToSvgPath(paths: Paths64): string {
+  const parts: string[] = []
+  for (const path of paths) {
+    if (path.length < 3) continue
+    parts.push(`M ${roundCoord(path[0].x / CLIPPER_SCALE)} ${roundCoord(path[0].y / CLIPPER_SCALE)}`)
+    for (let i = 1; i < path.length; i += 1) {
+      parts.push(`L ${roundCoord(path[i].x / CLIPPER_SCALE)} ${roundCoord(path[i].y / CLIPPER_SCALE)}`)
+    }
+    parts.push('Z')
+  }
+  return parts.join(' ')
+}
+
+/**
+ * Fuse a live/pending contour with active round holes or standee tab in <0.5ms via Clipper2
+ * so holes and standees NEVER vanish or flicker while sweeping the smooth brush or editing nodes.
+ */
+export function fuseContourWithAttachmentsSvgPath(
+  contour: Contour,
+  options: ImageEditOptions,
+  roundHoles: RoundHoleItem[],
+  standeePosition: Point,
+): string {
+  if (options.mode === 'outline') {
+    return contourToSvgPath(contour)
+  }
+
+  const subjectOriginals = new Paths64()
+  const interiorHoles = new Paths64()
+  for (const poly of contour) {
+    for (let ri = 0; ri < poly.length; ri += 1) {
+      const pts = openRing(poly[ri])
+      if (pts.length < 3) continue
+      const spans = ringCubicSpans(pts)
+      const sampled: [number, number][] = []
+      for (const span of spans) {
+        for (let s = 0; s < 10; s += 1) {
+          sampled.push(s === 0 ? span.p1 : evalCubic(span, s / 10))
+        }
+      }
+      let p64 = toPath64(sampled)
+      if (!Clipper.isPositive(p64)) p64 = Clipper.reversePath(p64)
+      if (ri === 0) subjectOriginals.push(p64)
+      else interiorHoles.push(p64)
+    }
+  }
+  if (subjectOriginals.length === 0) return contourToSvgPath(contour)
+
+  let basePaths = Clipper.Union(subjectOriginals, undefined, FillRule.NonZero)
+  if (interiorHoles.length > 0) {
+    basePaths = Clipper.Difference(basePaths, interiorHoles, FillRule.NonZero)
+  }
+
+  const attach = attachmentGeometry(contour)
+
+  if (options.mode === 'roundHole') {
+    const activeHoles = roundHoles.filter(h => h.diameterMm > 0)
+    if (activeHoles.length === 0) return paths64ToSvgPath(basePaths)
+    const supports = new Paths64()
+    const openings = new Paths64()
+    for (const hole of activeHoles) {
+      const snapped = attach.positionRoundHole(hole, { x: hole.x, y: hole.y })
+      const inner = snapped.inner ?? hole.diameterMm / 2
+      const outer = snapped.outer ?? (hole.outerDiameterMm === null ? inner + hole.edgeClearanceMm : hole.outerDiameterMm / 2)
+      if (outer > 0) supports.push(circlePath64(snapped.x, snapped.y, Math.max(inner, outer)))
+      if (inner > 0) openings.push(circlePath64(snapped.x, snapped.y, inner))
+    }
+    let fused = supports.length > 0 ? Clipper.Union(basePaths, supports, FillRule.NonZero) : basePaths
+    if (openings.length > 0) {
+      fused = Clipper.Difference(fused, openings, FillRule.NonZero)
+    }
+    return paths64ToSvgPath(fused)
+  }
+
+  // Standee mode
+  const half = options.standeeWidthMm / 2
+  const shoulder = half + options.holeEdgeClearanceMm
+  const step = options.standeeStepHeightMm
+  if (half <= 0 || step <= 0 || shoulder <= 0) return paths64ToSvgPath(basePaths)
+  const snapped = attach.position(options, standeePosition)
+  // Reconstruct snapped height from bottom contact relation: y = bottom + step - height / 2
+  let maxBottom = -Infinity
+  for (const poly of contour) {
+    if (!poly[0]) continue
+    for (const [, py] of poly[0]) {
+      if (py > maxBottom) maxBottom = py
+    }
+  }
+  const minHeight = Math.max(options.standeeHeightMm, step + 4)
+  const height = Number.isFinite(maxBottom) ? Math.max(minHeight, (maxBottom + step - snapped.y) * 2) : minHeight
+  const tabPaths = new Paths64()
+  let tab64 = standeeTabPath64(snapped.x, snapped.y, half, shoulder, height, step)
+  if (!Clipper.isPositive(tab64)) tab64 = Clipper.reversePath(tab64)
+  tabPaths.push(tab64)
+  const fused = Clipper.Union(basePaths, tabPaths, FillRule.NonZero)
+  return paths64ToSvgPath(fused)
 }

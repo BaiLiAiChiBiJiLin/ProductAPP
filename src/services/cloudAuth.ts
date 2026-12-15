@@ -1,6 +1,7 @@
 import { isTauri } from '@tauri-apps/api/core'
 import * as backend from './backend'
 import { clearCloudRegistration } from './cloudRegistration'
+import { parseDashboardRole, type DashboardRole } from '../modules/work-dashboard/dashboardRoles'
 
 export const ADMIN_PASSPHRASE_REQUIRED_PREFIX = 'ADMIN_PASSPHRASE_REQUIRED:'
 
@@ -8,6 +9,7 @@ export type CloudUserProfile = {
   id?: string
   name?: string
   isAdmin: boolean
+  dashboardRole?: DashboardRole
 }
 
 export function isAdminPassphraseRequired(error: unknown): boolean {
@@ -23,7 +25,7 @@ export function formatCloudAuthError(error: unknown): string {
   return raw.replace(/^Error:\s*/i, '').trim()
 }
 
-export async function getCloudUserProfile(userName?: string): Promise<CloudUserProfile> {
+export async function getCloudUserProfile(userName?: string, strict = false): Promise<CloudUserProfile> {
   if (!isTauri()) return { isAdmin: false }
   try {
     const mode = await backend.storageMode()
@@ -37,8 +39,10 @@ export async function getCloudUserProfile(userName?: string): Promise<CloudUserP
       id: profile?.id,
       name: profile?.name,
       isAdmin: Boolean(profile?.isAdmin),
+      dashboardRole: parseDashboardRole(profile?.dashboardRole),
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error
     return { isAdmin: false }
   }
 }

@@ -297,6 +297,84 @@ class CombinedNestingTests(unittest.TestCase):
         self.assertEqual(Counter(p['i'] for b in after for p in b), {0: 6, 1: 2})
         validate(after)
 
+    def test_two_quantity_mixed_order_keeps_partial_sheet_last(self):
+        # Synthetic notches exercise the 30/50 mix and excluded registration
+        # frames without depending on customer artwork or the local cache.
+        entries = []
+        for i, (w, h) in enumerate(((32, 50), (32, 50), (32, 49), (78, 55), (55, 61), (53, 56))):
+            notch = .26 * min(w, h)
+            entries.append(dict(item(str(i), 30 if i < 3 else 50, w, h),
+                                polygon=[[0, 0], [w, 0], [w, h - notch], [w - notch, h - notch],
+                                         [w - notch, h], [0, h]], excludedBlackRef=i < 4))
+        job, args, _ = self.setup_core(entries, 277, 440)
+        args.gap = 4
+        job['bank'] = engine.make_masks(job['srcs'], self.cache, .5, [i * 7.5 for i in range(48)], 4)
+        self.addCleanup(job['bank'].close)
+
+        def validate(pages):
+            engine._validate_boards(job['srcs'], pages, 277, 440, 4, True)
+
+        pages = nest_combined.dense_run_baseline(job, args, validate)
+        if core_status(job['bank'])['backend'] == 'python':
+            self.assertIsNone(pages)
+            self.skipTest('Batch search requires the native core')
+        self.assertIsNotNone(pages)
+        nest_combined._validate_complete(job['srcs'], job['quantities'], pages, validate)
+        self.assertLessEqual(len(pages), 8)
+        self.assertEqual(pages[:-1], [pages[0]] * (len(pages) - 1))
+        self.assertGreater(max(map(len, pages)), 32)
+        self.assertGreaterEqual(nest_combined._area(pages[0], job['srcs']),
+                                nest_combined._area(pages[-1], job['srcs']))
+
+    def test_extra_cut_programs_do_not_outweigh_a_whole_sheet(self):
+        job, _, validate = self.setup_core([item('a', 16)], 50, 35)
+        scorer = nest_combined.CuttingScore(job['srcs'])
+        def pair(x):
+            return [dict(i=0, angle=0, tx=x + offset, ty=1) for offset in (0, 14)]
+        eight = [pair(i) for i in range(7)] + [pair(0)]
+        nine = [pair(0)] * 6 + [pair(1)] + [pair(2)[:1]] * 2
+        for pages in (eight, nine):
+            nest_combined._validate_complete(job['srcs'], job['quantities'], pages, validate)
+        self.assertEqual(scorer.score(eight)[1:3], (8, 7))
+        self.assertEqual(scorer.score(nine)[1:3], (9, 3))
+        self.assertLess(scorer.rank(eight), scorer.rank(nine))
+
+    def test_dense_run_preserves_inventory_when_source_order_changes(self):
+        items = []
+        for i, count in enumerate((100, 100, 70, 50, 40, 40)):
+            width = 26.5 + .03 * i
+            items.append(dict(item(str(i), count, width, 15.9), polygon=[
+                [0, 0], [width, 0], [width, 15.9], [2, 15.9], [2, 13.9], [0, 13.9]]))
+        signatures = []
+        for ordered in (items, items[::-1]):
+            job, args, validate = self.setup_core(ordered, 120, 100)
+            pages = nest_combined.dense_run_baseline(job, args, validate)
+            if core_status(job['bank'])['backend'] == 'python':
+                self.assertIsNone(pages)
+                self.skipTest('Dense batch search requires the native core')
+            self.assertIsNotNone(pages)
+            nest_combined._validate_complete(job['srcs'], job['quantities'], pages, validate)
+            self.assertEqual(len(pages), 20)
+            self.assertEqual(len(nest_combined._template_groups(pages)), 5)
+            signatures.append([[(ordered[p['i']]['id'], p['tx'], p['ty'], p['angle']) for p in board]
+                               for board in pages])
+        self.assertEqual(*signatures)
+
+    def test_dense_cache_checks_inventory_and_clearance_before_reuse(self):
+        job, args, validate = self.setup_core([item('a', 2)])
+        left = dict(i=0, tx=0, ty=0, angle=0)
+        right = dict(left, tx=13)
+        with patch.object(engine, 'dense_run_baseline', return_value=None) as search:
+            for bad in ([[left]], [[left, left]]):
+                engine._save_baseline_cache(self.cache, 'test', 'dense', bad, {'backend': 'rust'})
+                self.assertEqual(engine._dense_candidate(self.cache, 'test', job, args, validate), (None, False))
+            self.assertEqual(search.call_count, 2)
+            backend = 'python' if os.environ.get('PRINTFLOW_NESTING_CORE') == 'python' else 'rust'
+            valid = [[left, right]]
+            engine._save_baseline_cache(self.cache, 'test', 'dense', valid, {'backend': backend})
+            self.assertEqual(engine._dense_candidate(self.cache, 'test', job, args, validate), (valid, True))
+            self.assertEqual(search.call_count, 2)
+
     def test_joint_motion_opens_a_slot_across_both_copies(self):
         large = dict(item('a', 8, 45, 45), polygon=[
             [0, 0], [45, 0], [45, 35], [35, 35], [35, 45], [0, 45]])

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 const api = vi.hoisted(() => ({ register: vi.fn(), mode: vi.fn(), exportDiagnostic: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }))
+vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }))
 vi.mock('../src/services/backend', () => ({ storageMode: api.mode }))
 vi.mock('../src/modules/schematic/services/sharedTransferService', () => ({ initializeSharedUser: api.register, validSharedUserName: (name: string) => Boolean(name) }))
 vi.mock('../src/modules', () => ({

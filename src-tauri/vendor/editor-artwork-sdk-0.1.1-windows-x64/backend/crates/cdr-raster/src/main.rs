@@ -1,6 +1,7 @@
 use cdr_domain::{ClosedPath, PathSegment as DomainPathSegment, PointMm as DomainPointMm};
 use cdr_raster::{
-    AlphaMask, HolePlacementSettings, OutlineSettings, PixelBounds, combine_top_center_hole,
+    AlphaMask, DEFAULT_BRIDGE_WIDTH_MM, HolePlacementSettings, OutlineSettings, PixelBounds,
+    combine_top_center_hole,
 };
 use geo::{Area, BoundingRect, LineString, MultiPolygon};
 use image::{ImageReader, Rgba, RgbaImage, imageops};
@@ -190,6 +191,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     alpha_threshold: ALPHA_THRESHOLD,
                     offset_mm: OUTLINE_OFFSET_MM,
                     tool_diameter_mm: TOOL_DIAMETER_MM,
+                    bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
                     smoothing_mm: SMOOTHING_MM,
                     minimum_component_area_mm2: MINIMUM_COMPONENT_AREA_MM2,
                 },

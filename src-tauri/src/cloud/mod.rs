@@ -3,6 +3,7 @@
 mod admin_auth;
 mod batches;
 pub mod config;
+mod dashboard;
 mod local_cleanup;
 mod migration;
 mod request;
@@ -293,6 +294,56 @@ fn register(
     Ok(json!(env.storage_root.to_string_lossy()))
 }
 
+fn dashboard_users(
+    conn: &mut impl Queryable,
+    user: &store::SessionUser,
+    command: &str,
+    args: &Value,
+) -> Result<Value> {
+    if !user.is_admin {
+        return Err("只有超级管理员可以分配看板岗位".into());
+    }
+    if command == "list_dashboard_users" {
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .query("SELECT CAST(id AS CHAR),name,dashboard_role FROM `user` WHERE active=TRUE AND is_admin=FALSE ORDER BY name,id")
+            .map_err(error)?;
+        return Ok(json!(rows
+            .into_iter()
+            .map(|(id, name, role)| json!({"id":id,"name":name,"dashboardRole":role}))
+            .collect::<Vec<_>>()));
+    }
+    let id = required(args, "id")?
+        .parse::<u64>()
+        .map_err(|_| "无效的用户编号")?;
+    let role = match args.get("dashboardRole") {
+        Some(Value::Null) => None,
+        Some(Value::String(role))
+            if matches!(
+                role.as_str(),
+                "image-edit" | "schematic" | "imposition" | "cutting"
+            ) =>
+        {
+            Some(role.as_str())
+        }
+        _ => return Err("无效的看板岗位".into()),
+    };
+    conn.exec_drop(
+        "UPDATE `user` SET dashboard_role=? WHERE id=? AND active=TRUE AND is_admin=FALSE",
+        (role, id),
+    )
+    .map_err(error)?;
+    let active_employee: Option<u64> = conn
+        .exec_first(
+            "SELECT id FROM `user` WHERE id=? AND active=TRUE AND is_admin=FALSE",
+            (id,),
+        )
+        .map_err(error)?;
+    if active_employee.is_none() {
+        return Err("该用户已停用或已是管理员，请刷新用户列表".into());
+    }
+    Ok(json!(null))
+}
+
 #[tauri::command]
 pub async fn cloud_operation(
     app: tauri::AppHandle,
@@ -317,8 +368,24 @@ pub async fn cloud_operation(
             );
         }
         let user = traced(&command, "identity", || current_user(&app, &env, &mut conn))?;
-        if command == "get_cloud_user_profile" {
-            return Ok(json!({"id":user.id,"name":user.name,"isAdmin":user.is_admin}));
+        match command.as_str() {
+            "get_cloud_user_profile" => {
+                let role: Option<String> = conn
+                    .exec_first::<Option<String>, _, _>(
+                        "SELECT dashboard_role FROM `user` WHERE id=?",
+                        (&user.id,),
+                    )
+                    .map_err(error)?
+                    .flatten();
+                return Ok(json!({"id":user.id,"name":user.name,"isAdmin":user.is_admin,"dashboardRole":role}));
+            }
+            "list_dashboard_users" | "save_dashboard_user_role" => {
+                return dashboard_users(&mut conn, &user, &command, &args);
+            }
+            "get_work_dashboard" => {
+                return dashboard::load(&mut conn, &user);
+            }
+            _ => {}
         }
         if command == "preview_cloud_migration" {
             return migration::preview(&crate::database(&app)?);
@@ -582,9 +649,19 @@ fn validate_pools(value: &Value) -> Result<()> {
     let pools = value.as_array().ok_or("拼版池数据无效")?;
     let mut ids = std::collections::HashSet::new();
     let mut images = std::collections::HashSet::new();
+    let mut parents = std::collections::HashMap::new();
     for pool in pools {
-        if !ids.insert(required(pool, "id")?) || text(pool, "name").trim().is_empty() {
+        let id = required(pool, "id")?;
+        if !ids.insert(id) || text(pool, "name").trim().is_empty() {
             return Err("拼版池名称或 ID 无效".into());
+        }
+        if let Some(parent) = pool.get("parentId").filter(|v| !v.is_null()) {
+            let parent_id = parent
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or("拼版池父级标识无效")?;
+            parents.insert(id, parent_id);
         }
         for image in pool["imageKeys"].as_array().ok_or("拼版池图片列表无效")? {
             if !images.insert(image.as_str().ok_or("拼版池图片标识无效")?) {
@@ -640,6 +717,19 @@ fn validate_pools(value: &Value) -> Result<()> {
                     }
                 }
             }
+        }
+    }
+    for (&id, &parent_id) in &parents {
+        if id == parent_id || !ids.contains(parent_id) {
+            return Err("拼版池父级关系无效".into());
+        }
+        let mut visited = std::collections::HashSet::from([id]);
+        let mut cursor = Some(parent_id);
+        while let Some(curr) = cursor {
+            if !visited.insert(curr) {
+                return Err("拼版池父级关系存在循环".into());
+            }
+            cursor = parents.get(curr).copied();
         }
     }
     Ok(())

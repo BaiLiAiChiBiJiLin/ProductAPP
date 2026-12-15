@@ -1,6 +1,6 @@
 import type { Box, Contour, ImageEditOptions, Point, RoundHoleItem } from './types'
 
-export const roundPreset = { holeDiameterMm: 3.5, holeOuterDiameterMm: 7, holeEdgeClearanceMm: 1.75 }
+export const roundPreset = { holeDiameterMm: 3, holeOuterDiameterMm: 7, holeEdgeClearanceMm: 2 }
 export const standeePreset = { standeeWidthMm: 15.6, standeeHeightMm: 5.5, standeeStepHeightMm: 4, holeEdgeClearanceMm: 2 }
 export const positionPresets = [
   { label: '顶部', yRatio: 0.07 },

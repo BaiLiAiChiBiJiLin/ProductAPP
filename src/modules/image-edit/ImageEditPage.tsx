@@ -1,6 +1,8 @@
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Alert, Button, Checkbox, Dropdown, Modal, Popconfirm, Segmented, Select, Space, message } from 'antd'
 import { ArrowRight, ChevronDown, Circle, Crosshair, Download, FolderOpen, Image, Layers, PanelBottom, Scan, X } from 'lucide-react'
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import ModulePage from '../../components/ModulePage'
 import ImageEditCanvas from './ImageEditCanvas'
 import ImageEditInspector from './ImageEditInspector'
@@ -20,7 +22,7 @@ type Artwork = {
   sendError?: string
   settings: ImageEditOptions
   settingsRevision: number
-  attachmentDraft?: Partial<ImageEditOptions>
+  autoBaseGeometry?: Contour
   contourUndo: (Contour | undefined)[]
   contourRedo: (Contour | undefined)[]
   background: Background
@@ -28,6 +30,8 @@ type Artwork = {
 }
 type Preview = { id: number; url: string }
 type Result = { id: number; key: string; output?: ProcessedArtwork; error?: string }
+
+const SUPPORTED_ARTWORK_EXT = /\.(png|jpe?g|webp|psd|pdf|ai)$/i
 
 const tabs: { value: EditTab; label: React.ReactNode }[] = [
   { value: 'canvas', label: <><Scan size={15} />画布</> },
@@ -37,13 +41,14 @@ const tabs: { value: EditTab; label: React.ReactNode }[] = [
 ]
 const importModeCards: { value: ProcessMode; title: string; desc: string; icon: React.ReactNode }[] = [
   { value: 'outline', title: '巡边', desc: '仅生成外轮廓切割线', icon: <Scan size={22} /> },
-  { value: 'roundHole', title: '巡边 + 孔', desc: '生成巡边并添加圆孔（支持多孔位）', icon: <Circle size={22} /> },
+  { value: 'roundHole', title: '巡边 + 孔', desc: '生成巡边并添加圆孔（默认 ϕ3/7mm，支持多孔位）', icon: <Circle size={22} /> },
   { value: 'standee', title: '巡边 + 插口', desc: '生成巡边并在底部自动吸附立牌插口', icon: <PanelBottom size={22} /> },
 ]
 const emptyOptions = initialOptions({ widthPx: 1, heightPx: 1 })
 const emptyGeometry: ProcessedArtwork['baseGeometry'] = []
 const autoTraceResetKeys: (keyof ImageEditOptions)[] = [
-  'outlineShape', 'outlineOffsetMm', 'alphaThreshold', 'toolDiameterMm', 'smoothingMm',
+  'widthMm', 'heightMm', 'targetWidthMm', 'targetHeightMm',
+  'outlineShape', 'outlineOffsetMm', 'alphaThreshold', 'toolDiameterMm', 'bridgeWidthMm', 'smoothingMm',
 ]
 
 function assetRevisions({ source, mask, background }: Artwork) {
@@ -60,12 +65,13 @@ function nextHoleId(holes: RoundHoleItem[]) {
 }
 
 type Props = {
+  active?: boolean
   service?: ImageEditService
   onImportToSchematic?: (request: ArtworkBatch) => Promise<void>
   schematicWorking?: boolean
 }
 
-export default function ImageEditPage({ service = desktopImageEditService, onImportToSchematic, schematicWorking }: Props) {
+export default function ImageEditPage({ active = true, service = desktopImageEditService, onImportToSchematic, schematicWorking }: Props) {
   const [notice, noticeContext] = message.useMessage()
   const modeControlId = useId()
   const [items, setItems] = useState<Artwork[]>([])
@@ -73,9 +79,9 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
   const [tab, setTab] = useState<EditTab>('canvas')
   const [importMode, setImportMode] = useState<ProcessMode>('outline')
   const [importModalOpen, setImportModalOpen] = useState(false)
-  const [attachmentEditing, setAttachmentEditing] = useState(true)
+  const [pendingDropPaths, setPendingDropPaths] = useState<string[]>()
+  const [dropActive, setDropActive] = useState(false)
   const [selectedHoleId, setSelectedHoleId] = useState<string>()
-  const [confirmingAttachment, setConfirmingAttachment] = useState<number>()
   const [contourTool, setContourTool] = useState<ContourEditTool>('view')
   const [brushRadiusMm, setBrushRadiusMm] = useState(3)
   const [artworkPreview, setArtworkPreview] = useState<Preview>()
@@ -85,6 +91,13 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
   const [retry, setRetry] = useState(0)
   const [busy, setBusy] = useState<'import' | 'layer' | 'export' | 'remove' | 'send'>()
   const [progress, setProgress] = useState<{ done: number; total: number }>()
+  const workspaceRef = useRef<HTMLDivElement>(null)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const importModalOpenRef = useRef(importModalOpen)
+  importModalOpenRef.current = importModalOpen
+  const importModeRef = useRef(importMode)
+  importModeRef.current = importMode
   const queue = useRef(Promise.resolve())
   const previewQueue = useRef(Promise.resolve())
   const processed = useRef(new Map<string, ProcessedArtwork>())
@@ -101,53 +114,30 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
   const output = lastPreview?.id === selected ? lastPreview?.output : undefined
   const baseGeometry = output?.baseGeometry ?? emptyGeometry
   const attachment = useMemo(() => attachmentGeometry(baseGeometry), [baseGeometry])
-  const draft = selectedItem?.attachmentDraft
-  const attachmentOptions = settings ? { ...settings, ...draft } : emptyOptions
-  const attachmentError = draft ? settingsError(attachmentOptions) : ''
+  const attachmentOptions = settings ?? emptyOptions
   const defaultPoint = positionPreset(attachmentOptions, attachmentOptions.mode === 'standee' ? 1 : 0.13, output?.placement)
 
   const roundHoles = useMemo<RoundHoleItem[]>(() => {
     if (attachmentOptions.mode !== 'roundHole') return []
     if (attachmentOptions.holes.length > 0) return attachmentOptions.holes
-    if (draft?.position === null) {
-      return [{
-        id: 'hole-1',
-        x: defaultPoint.x,
-        y: defaultPoint.y,
-        diameterMm: attachmentOptions.holeDiameterMm,
-        outerDiameterMm: attachmentOptions.holeOuterDiameterMm,
-        edgeClearanceMm: attachmentOptions.holeEdgeClearanceMm,
-      }]
-    }
-    const outputHoles = currentResult?.output?.holes
-    if (!draft?.position && outputHoles && outputHoles.length > 0 && attachmentOptions.mode === settings?.mode) {
-      return outputHoles.map((pt, index) => ({
-        id: `hole-${index + 1}`,
-        x: pt.x,
-        y: pt.y,
-        diameterMm: attachmentOptions.holeDiameterMm,
-        outerDiameterMm: attachmentOptions.holeOuterDiameterMm,
-        edgeClearanceMm: attachmentOptions.holeEdgeClearanceMm,
-      }))
-    }
-    const pt = draft?.position ?? settings?.position ?? defaultPoint
-    return [{
-      id: 'hole-1',
-      x: pt.x,
-      y: pt.y,
+    const positions = attachmentOptions.position
+      ? [attachmentOptions.position]
+      : currentResult?.output?.holes.length ? currentResult.output.holes : [defaultPoint]
+    return positions.map((point, index) => ({
+      id: `hole-${index + 1}`,
+      x: point.x,
+      y: point.y,
       diameterMm: attachmentOptions.holeDiameterMm,
       outerDiameterMm: attachmentOptions.holeOuterDiameterMm,
       edgeClearanceMm: attachmentOptions.holeEdgeClearanceMm,
-    }]
-  }, [attachmentOptions, currentResult?.output?.holes, defaultPoint, draft?.position, settings?.mode, settings?.position])
+    }))
+  }, [attachmentOptions, currentResult?.output?.holes, defaultPoint])
 
   const activeHoleId = attachmentOptions.mode === 'roundHole'
     ? (roundHoles.find(h => h.id === selectedHoleId)?.id ?? roundHoles[0]?.id)
     : undefined
 
-  const standeePosition = draft?.position === null ? defaultPoint : draft?.position
-    ?? (currentResult?.output?.holes[0] && attachmentOptions.mode === settings?.mode ? currentResult.output.holes[0] : settings?.position)
-    ?? defaultPoint
+  const standeePosition = attachmentOptions.position ?? currentResult?.output?.holes[0] ?? defaultPoint
 
   const holeHandles = useMemo<AttachmentHandle[]>(() => {
     if (tab !== 'holes' || attachmentOptions.mode === 'outline') return []
@@ -162,14 +152,103 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
       }))
   }, [attachment, attachmentOptions, roundHoles, standeePosition, tab])
 
-  const activeHandle = holeHandles.find(h => h.id === activeHoleId) ?? holeHandles[0]
-  const confirming = confirmingAttachment === selected && selected !== undefined && !currentResult && !validation
   const sparseBaseContour = useMemo(
     () => (baseGeometry.length > 0 ? extractControlNodes(baseGeometry) : undefined),
     [baseGeometry],
   )
+  const safeBaseContour = selectedItem?.autoBaseGeometry ?? (!settings?.customOutline && baseGeometry.length > 0 ? baseGeometry : undefined)
   const editableContour = settings?.customOutline ?? sparseBaseContour
   const contourNodes = useMemo(() => editableContour ? contourVertexCount(editableContour) : 0, [editableContour])
+
+  const importArtworkPaths = useCallback(async (paths: string[], chosenMode: ProcessMode) => {
+    if (!paths.length) return
+    setImportModalOpen(false)
+    setPendingDropPaths(undefined)
+    setImportMode(chosenMode)
+    setBusy('import')
+    try {
+      setResult(undefined)
+      let failures = 0
+      let lastFailure = ''
+      setProgress({ done: 0, total: paths.length })
+      for (const [index, path] of paths.entries()) {
+        try {
+          const source = await service.importArtwork(path)
+          setItems(current => [...current, {
+            source, checked: true, settings: initialOptions(source, chosenMode),
+            settingsRevision: 0, contourUndo: [], contourRedo: [], background: initialBackground,
+          }])
+          setSelected(current => current ?? source.revision)
+        } catch (error) {
+          failures += 1
+          lastFailure = `${path.split(/[\\/]/).at(-1)}：${String(error)}`
+        } finally {
+          setProgress({ done: index + 1, total: paths.length })
+        }
+      }
+      if (failures) void notice.error(`${failures} 张图稿导入失败。${lastFailure}`)
+    } catch (error) {
+      void notice.error(String(error))
+    } finally {
+      setProgress(undefined)
+      setBusy(undefined)
+    }
+  }, [notice, service])
+
+  const handleDroppedPaths = useCallback((rawPaths: string[]) => {
+    if (busyRef.current) return
+    const valid = rawPaths.filter(item => SUPPORTED_ARTWORK_EXT.test(item))
+    if (!valid.length) {
+      void notice.warning('请拖入 PNG、JPG、WebP、PSD、PDF 或 AI 格式图稿')
+      return
+    }
+    if (importModalOpenRef.current) {
+      void importArtworkPaths(valid, importModeRef.current)
+    } else {
+      setPendingDropPaths(valid)
+      setImportModalOpen(true)
+    }
+  }, [importArtworkPaths, notice])
+
+  useEffect(() => {
+    if (!active || !available) {
+      setDropActive(false)
+      return
+    }
+    if (!isTauri()) return
+    let disposed = false
+    let unlisten = () => {}
+    void getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (disposed || !active || busyRef.current) return
+      if (payload.type === 'leave') {
+        setDropActive(false)
+        return
+      }
+      const bounds = workspaceRef.current?.getBoundingClientRect()
+      const ratio = window.devicePixelRatio || 1
+      const inside = importModalOpenRef.current || (
+        !!bounds
+        && payload.position.x / ratio >= bounds.left
+        && payload.position.x / ratio <= bounds.right
+        && payload.position.y / ratio >= bounds.top
+        && payload.position.y / ratio <= bounds.bottom
+      )
+      if (payload.type !== 'drop') {
+        setDropActive(inside)
+        return
+      }
+      setDropActive(false)
+      if (!inside) return
+      handleDroppedPaths(payload.paths)
+    }).then(stop => {
+      if (disposed) stop()
+      else unlisten = stop
+    }).catch(() => {})
+    return () => {
+      disposed = true
+      unlisten()
+    }
+  }, [active, available, handleDroppedPaths])
 
   useEffect(() => {
     if (selected === undefined) return
@@ -207,6 +286,11 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     if (cached) {
       setResult({ id: selected, key: processKey, output: cached })
       setLastPreview({ id: selected, output: cached })
+      if (!settings?.customOutline && cached.baseGeometry.length > 0 && !selectedItem?.autoBaseGeometry) {
+        setItems(current => current.map(item =>
+          item.source.revision === selected ? { ...item, autoBaseGeometry: cached.baseGeometry } : item,
+        ))
+      }
       return
     }
     let cancelled = false
@@ -214,13 +298,19 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
       queue.current = queue.current.then(async () => {
         if (cancelled) return
         try {
-          const output = await service.processArtwork(selected, JSON.parse(serializedOptions) as ImageEditOptions)
+          const parsedOptions = JSON.parse(serializedOptions) as ImageEditOptions
+          const nextOutput = await service.processArtwork(selected, parsedOptions)
           if (!cancelled) {
             const cache = processed.current
             if (cache.size >= 8) cache.delete(cache.keys().next().value!)
-            cache.set(processKey, output)
-            setResult({ id: selected, key: processKey, output })
-            setLastPreview({ id: selected, output })
+            cache.set(processKey, nextOutput)
+            setResult({ id: selected, key: processKey, output: nextOutput })
+            setLastPreview({ id: selected, output: nextOutput })
+            if (!parsedOptions.customOutline && nextOutput.baseGeometry.length > 0) {
+              setItems(current => current.map(item =>
+                item.source.revision === selected ? { ...item, autoBaseGeometry: nextOutput.baseGeometry } : item,
+              ))
+            }
           }
         } catch (error) {
           if (!cancelled) setResult({ id: selected, key: processKey, error: String(error) })
@@ -244,7 +334,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
         ...change,
         ...(resetsCustomOutline ? { customOutline: undefined, customOutlineReferenceSize: undefined } : {}),
       },
-      ...(resetsCustomOutline ? { contourUndo: [], contourRedo: [] } : {}),
+      ...(resetsCustomOutline ? { autoBaseGeometry: undefined, contourUndo: [], contourRedo: [] } : {}),
       settingsRevision: affectsOutput ? item.settingsRevision + 1 : item.settingsRevision,
     }))
   }
@@ -254,17 +344,31 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     const refSize: [number, number] | undefined = nextContour
       ? (output ? [output.placement[2], output.placement[3]] : settings ? [settings.widthMm, settings.heightMm] : undefined)
       : undefined
-    update(selected, item => ({
-      ...item,
-      contourUndo: [...item.contourUndo.slice(-29), item.settings.customOutline],
-      contourRedo: [],
-      settings: {
-        ...item.settings,
-        customOutline: nextContour,
-        customOutlineReferenceSize: refSize,
-      },
-      settingsRevision: item.settingsRevision + 1,
-    }))
+    const nextAttachment = nextContour ? attachmentGeometry(nextContour) : undefined
+    update(selected, item => {
+      let nextHoles = item.settings.holes
+      let nextPosition = item.settings.position
+      if (nextAttachment && item.settings.mode === 'roundHole' && item.settings.holes.length > 0) {
+        nextHoles = item.settings.holes.map(hole => {
+          const snapped = nextAttachment.positionRoundHole(hole, { x: hole.x, y: hole.y })
+          return { ...hole, x: Number(snapped.x.toFixed(3)), y: Number(snapped.y.toFixed(3)) }
+        })
+        nextPosition = nextHoles[0] ? { x: nextHoles[0].x, y: nextHoles[0].y } : nextPosition
+      }
+      return {
+        ...item,
+        contourUndo: [...item.contourUndo.slice(-29), item.settings.customOutline],
+        contourRedo: [],
+        settings: {
+          ...item.settings,
+          customOutline: nextContour,
+          customOutlineReferenceSize: refSize,
+          holes: nextHoles,
+          position: nextPosition,
+        },
+        settingsRevision: item.settingsRevision + 1,
+      }
+    })
   }
 
   function undoContour() {
@@ -305,25 +409,13 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
 
   function globalSmoothContour() {
     if (!editableContour?.length) return
-    commitContour(smoothContour(editableContour, 2, 0.35))
+    const smoothed = smoothContour(editableContour, 1.35, safeBaseContour, settings?.outlineOffsetMm ?? 2)
+    if (smoothed !== editableContour || !settings?.customOutline) commitContour(smoothed)
   }
 
-  function editAttachment(change: Partial<ImageEditOptions>) {
+  function updateAttachment(change: Partial<ImageEditOptions>) {
     if (selected === undefined) return
-    setAttachmentEditing(true)
-    update(selected, item => ({
-      ...item, attachmentDraft: { ...item.attachmentDraft, ...change },
-    }))
-  }
-
-  function commitAttachment(change: Partial<ImageEditOptions>) {
-    if (selected === undefined) return
-    setAttachmentEditing(false)
-    setConfirmingAttachment(selected)
-    update(selected, item => ({
-      ...item, settings: { ...item.settings, ...change },
-      attachmentDraft: undefined, settingsRevision: item.settingsRevision + 1,
-    }))
+    updateOptions(selected, change)
   }
 
   function updateRoundHole(id: string, change: Partial<RoundHoleItem>) {
@@ -337,7 +429,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
       return merged
     })
     const active = nextHoles.find(h => h.id === id) ?? nextHoles[0]
-    editAttachment({
+    updateAttachment({
       mode: 'roundHole',
       holes: nextHoles,
       position: nextHoles[0] ? { x: nextHoles[0].x, y: nextHoles[0].y } : null,
@@ -383,7 +475,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     }
     const nextHoles = [...roundHoles, nextHole]
     setSelectedHoleId(id)
-    editAttachment({
+    updateAttachment({
       mode: 'roundHole',
       holes: nextHoles,
       position: { x: nextHoles[0].x, y: nextHoles[0].y },
@@ -396,33 +488,10 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     const nextHoles = roundHoles.filter(h => h.id !== id)
     const nextSelected = nextHoles[Math.min(idx, nextHoles.length - 1)]
     setSelectedHoleId(nextSelected?.id)
-    editAttachment({
+    updateAttachment({
       mode: 'roundHole',
       holes: nextHoles,
       position: nextHoles[0] ? { x: nextHoles[0].x, y: nextHoles[0].y } : null,
-    })
-  }
-
-  function completeAttachment() {
-    if (attachmentError) return
-    if (!draft) { setAttachmentEditing(false); return }
-    if (attachmentOptions.mode === 'roundHole') {
-      const clampedHoles = roundHoles.map(hole => {
-        const snapped = attachment.positionRoundHole(hole, { x: hole.x, y: hole.y })
-        return { ...hole, x: Number(snapped.x.toFixed(3)), y: Number(snapped.y.toFixed(3)) }
-      })
-      commitAttachment({
-        ...draft,
-        mode: 'roundHole',
-        holes: clampedHoles,
-        position: clampedHoles[0] ? { x: clampedHoles[0].x, y: clampedHoles[0].y } : null,
-      })
-      return
-    }
-    commitAttachment({
-      ...draft,
-      holes: [],
-      position: activeHandle ? { x: activeHandle.x, y: activeHandle.y } : null,
     })
   }
 
@@ -430,14 +499,14 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     if (mode === attachmentOptions.mode) return
     const restoreRoundHole = mode === 'roundHole' && attachmentOptions.holeDiameterMm === 0
     setSelectedHoleId(undefined)
-    commitAttachment({ ...draft, ...(restoreRoundHole ? roundPreset : {}), mode, position: null, holes: [] })
+    updateAttachment({ ...(restoreRoundHole ? roundPreset : {}), mode, position: null, holes: [] })
   }
 
   function applyRoundPreset() {
     if (attachmentOptions.mode === 'roundHole' && roundHoles.length > 0) {
       const targetId = activeHoleId ?? roundHoles[0].id
       const target = roundHoles.find(h => h.id === targetId) ?? roundHoles[0]
-      if (!draft && roundHoles.length === 1 && target.diameterMm === roundPreset.holeDiameterMm
+      if (roundHoles.length === 1 && target.diameterMm === roundPreset.holeDiameterMm
         && target.outerDiameterMm === roundPreset.holeOuterDiameterMm) return
       const nextHoles = roundHoles.map(hole => {
         if (hole.id !== targetId) return hole
@@ -450,7 +519,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
         const snapped = attachment.positionRoundHole(updated, { x: updated.x, y: updated.y })
         return { ...updated, x: Number(snapped.x.toFixed(3)), y: Number(snapped.y.toFixed(3)) }
       })
-      commitAttachment({
+      updateAttachment({
         ...roundPreset,
         mode: 'roundHole',
         holes: nextHoles,
@@ -470,41 +539,25 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
       edgeClearanceMm: roundPreset.holeEdgeClearanceMm,
     }
     setSelectedHoleId('hole-1')
-    commitAttachment({ ...roundPreset, mode: 'roundHole', holes: [firstHole], position: { x: firstHole.x, y: firstHole.y } })
+    updateAttachment({ ...roundPreset, mode: 'roundHole', holes: [firstHole], position: { x: firstHole.x, y: firstHole.y } })
   }
 
-  async function importArtworks(chosenMode: ProcessMode) {
+  async function confirmImportModal(chosenMode: ProcessMode) {
+    if (pendingDropPaths?.length) {
+      await importArtworkPaths(pendingDropPaths, chosenMode)
+      return
+    }
     setImportModalOpen(false)
     setImportMode(chosenMode)
     setBusy('import')
     try {
       const paths = await service.selectFiles('artwork')
-      if (!paths.length) return
-      setResult(undefined)
-      let failures = 0
-      let lastFailure = ''
-      setProgress({ done: 0, total: paths.length })
-      for (const [index, path] of paths.entries()) {
-        try {
-          const source = await service.importArtwork(path)
-          setItems(current => [...current, {
-            source, checked: true, settings: initialOptions(source, chosenMode),
-            settingsRevision: 0, contourUndo: [], contourRedo: [], background: initialBackground,
-          }])
-          setSelected(current => current ?? source.revision)
-        } catch (error) {
-          failures += 1
-          lastFailure = `${path.split(/[\\/]/).at(-1)}：${String(error)}`
-        } finally {
-          setProgress({ done: index + 1, total: paths.length })
-        }
-      }
-      if (failures) void notice.error(`${failures} 张图稿导入失败。${lastFailure}`)
-    } catch (error) {
-      void notice.error(String(error))
-    } finally {
-      setProgress(undefined)
       setBusy(undefined)
+      if (!paths.length) return
+      await importArtworkPaths(paths, chosenMode)
+    } catch (error) {
+      setBusy(undefined)
+      void notice.error(String(error))
     }
   }
 
@@ -568,12 +621,12 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
   }
 
   const missingBackground = selectedItem?.background.mode === 'image' && !selectedItem.background.image
-  const svgOutput = !validation && !draft && !missingBackground ? currentResult?.output : undefined
+  const svgOutput = !validation && !missingBackground ? currentResult?.output : undefined
   const exportKinds: ExportKind[] = ['artwork']
-  if (settings?.whiteInk && !validation && !draft) exportKinds.push('whiteInkBase', 'whiteInkContracted')
+  if (settings?.whiteInk && !validation) exportKinds.push('whiteInkBase', 'whiteInkContracted')
 
   const checkedItems = items.filter(item => item.checked)
-  const blocked = checkedItems.find(item => item.attachmentDraft || settingsError(item.settings)
+  const blocked = checkedItems.find(item => settingsError(item.settings)
     || (item.background.mode === 'image' && !item.background.image))
   const failed = items.filter(item => item.sendError)
   const sending = busy === 'send'
@@ -614,10 +667,10 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
   const showInspector = Boolean(selectedItem) && tab !== 'canvas'
 
   return <ModulePage title="订单图片编辑"
-    description={onImportToSchematic ? '点击缩略图编辑，勾选多张导入示意图。支持手动修改巡边与多孔位，输出按原图精度导出。' : '自动巡边并支持画布手动修改巡边与多孔位，可导出为 SVG。'}
+    description={onImportToSchematic ? '支持点击导入或批量拖入图稿；点击缩略图编辑，勾选多张导入示意图。' : '支持点击导入或批量拖入图稿，自动巡边后可导出为 SVG。'}
     actions={<div className="order-image-actions">
       <Button type={selectedItem ? 'default' : 'primary'} icon={<FolderOpen size={16} />} loading={importing} disabled={!available || Boolean(busy)}
-        onClick={() => setImportModalOpen(true)}>导入图稿</Button>
+        onClick={() => { setPendingDropPaths(undefined); setImportModalOpen(true) }}>导入图稿</Button>
       <Space.Compact>
         <Button icon={<Download size={16} />} loading={busy === 'export'} disabled={!svgOutput || Boolean(busy)}
           onClick={() => void exportArtwork('cutline')}>导出 SVG</Button>
@@ -636,7 +689,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
         action={!validation && currentResult?.error && <Button size="small" onClick={() => { setResult(undefined); setRetry(value => value + 1) }}>重试</Button>} />
       : onImportToSchematic && blocked && blocked !== selectedItem ? <Alert type="warning" showIcon
         message={`「${blocked.source.fileName}」仍有未完成的设置，请完成编辑或取消勾选。`}
-        action={<Button size="small" onClick={() => { setSelected(blocked.source.revision); setTab(blocked.attachmentDraft ? 'holes' : settingsError(blocked.settings) ? 'canvas' : 'background') }}>查看</Button>} />
+        action={<Button size="small" onClick={() => { setSelected(blocked.source.revision); setTab(settingsError(blocked.settings) ? (blocked.settings.mode === 'outline' ? 'canvas' : 'holes') : 'background') }}>查看</Button>} />
       : failed.length > 0 && !sending && <Alert type="error" showIcon
         message={`${failed.length} 张未导入，已保留勾选。${failed[0].source.fileName}：${failed[0].sendError}`} />}
     footer={selectedItem && <span>{selectedItem.source.fileName} · {selectedItem.source.widthPx} × {selectedItem.source.heightPx} px · {items.length} 张图稿</span>}
@@ -645,27 +698,33 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
     <Modal
       title="选择导入加工类型"
       open={importModalOpen}
-      onCancel={() => setImportModalOpen(false)}
+      onCancel={() => { setImportModalOpen(false); setPendingDropPaths(undefined) }}
       width={500}
       footer={<>
-        <Button onClick={() => setImportModalOpen(false)}>取消</Button>
-        <Button type="primary" icon={<FolderOpen size={15} />} onClick={() => void importArtworks(importMode)}>选择图稿文件</Button>
+        <Button onClick={() => { setImportModalOpen(false); setPendingDropPaths(undefined) }}>取消</Button>
+        <Button type="primary" icon={<FolderOpen size={15} />} onClick={() => void confirmImportModal(importMode)}>
+          {pendingDropPaths?.length ? `确认导入（${pendingDropPaths.length} 张）` : '选择图稿文件'}
+        </Button>
       </>}
     >
-      <p className="order-image-import-hint">请先选择本次导入图稿需要的加工类型，导入后仍可单独调整每张图。</p>
+      <p className="order-image-import-hint">
+        {pendingDropPaths?.length
+          ? `已拖入 ${pendingDropPaths.length} 张图稿，请选择需要的加工类型：`
+          : '请先选择本次导入图稿需要的加工类型（也可直接将文件拖入此窗口）：'}
+      </p>
       <div className="order-image-import-modes" role="radiogroup" aria-label="导入加工类型">
         {importModeCards.map(card => {
-          const active = importMode === card.value
+          const activeCard = importMode === card.value
           return (
             <button
               key={card.value}
               type="button"
               role="radio"
               aria-label={card.title}
-              aria-checked={active}
-              className={`order-image-import-card${active ? ' is-selected' : ''}`}
+              aria-checked={activeCard}
+              className={`order-image-import-card${activeCard ? ' is-selected' : ''}`}
               onClick={() => setImportMode(card.value)}
-              onDoubleClick={() => void importArtworks(card.value)}
+              onDoubleClick={() => void confirmImportModal(card.value)}
             >
               <span className="order-image-import-card-icon">{card.icon}</span>
               <span className="order-image-import-card-title">{card.title}</span>
@@ -675,17 +734,46 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
         })}
       </div>
     </Modal>
-    <div className={`order-image-workspace${showInspector ? '' : ' is-full-canvas'}`} inert={sending}>
+    <div
+      ref={workspaceRef}
+      className={`order-image-workspace${showInspector ? '' : ' is-full-canvas'}`}
+      inert={sending}
+      onDragOver={event => {
+        if (!available || Boolean(busy)) return
+        if (event.dataTransfer?.types?.includes('Files')) {
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+          if (!isTauri()) setDropActive(true)
+        }
+      }}
+      onDragLeave={event => {
+        if (!isTauri() && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDropActive(false)
+        }
+      }}
+      onDrop={event => {
+        if (!available || Boolean(busy)) return
+        if (event.dataTransfer?.files?.length) {
+          event.preventDefault()
+          setDropActive(false)
+          if (!isTauri()) {
+            const paths = Array.from(event.dataTransfer.files)
+              .map(file => (file as File & { path?: string }).path || file.name)
+              .filter(Boolean)
+            handleDroppedPaths(paths)
+          }
+        }
+      }}
+    >
       <section className="order-image-preview" aria-label="图稿预览">
         <div className="order-image-preview-tabs">
           <Segmented options={tabs} value={tab} onChange={nextTab => {
             setTab(nextTab)
-            if (nextTab === 'holes') setAttachmentEditing(true)
             if (nextTab !== 'canvas') setContourTool('view')
           }} />
           <div className="order-image-mode-controls">
             <span className="order-image-status" role="status">
-              {progress ? `已处理 ${progress.done} / ${progress.total}` : draft ? '请在「孔/插口」点击完成'
+              {progress ? `已处理 ${progress.done} / ${progress.total}`
                 : missingBackground ? '请在「背景」中导入图片'
                 : selectedItem && !currentResult && !validation ? '正在更新预览…'
                 : svgOutput ? `预览约 ${Number(svgOutput.viewBox[2].toFixed(2))} × ${Number(svgOutput.viewBox[3].toFixed(2))} mm` : ''}
@@ -701,7 +789,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
           backgroundUrl={backgroundPreview?.id === backgroundId ? backgroundPreview?.url : selectedItem?.background.image?.thumbnailDataUrl}
           options={tab === 'holes' ? attachmentOptions : settings ?? emptyOptions}
           background={selectedItem?.background ?? initialBackground} output={output}
-          attachmentEditing={tab === 'holes' && (attachmentEditing || Boolean(draft) || confirming || Boolean(currentResult?.error))}
+          dropActive={dropActive}
           holeHandles={holeHandles}
           selectedHoleId={activeHoleId}
           positionHole={(holeId, point) => {
@@ -710,7 +798,6 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
             return hole ? attachment.positionRoundHole(hole, point) : attachment.position(attachmentOptions, point)
           }}
           onSelectHole={holeId => {
-            setAttachmentEditing(true)
             if (holeId) setSelectedHoleId(holeId)
           }}
           onHoleMove={(holeId, position) => {
@@ -718,7 +805,7 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
               setSelectedHoleId(holeId)
               updateRoundHole(holeId, position)
             } else {
-              editAttachment({ position })
+              updateAttachment({ position })
             }
           }}
           onBackgroundMove={point => { if (selected !== undefined) update(selected, item => ({ ...item, background: { ...item.background, ...point } })) }}
@@ -728,6 +815,10 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
           brushRadiusMm={brushRadiusMm}
           onBrushRadiusChange={setBrushRadiusMm}
           editableContour={editableContour}
+          safeBaseContour={safeBaseContour}
+          roundHoles={roundHoles}
+          standeePosition={standeePosition}
+          contourSyncing={Boolean(settings?.customOutline && !currentResult && !validation)}
           hasCustomOutline={Boolean(settings?.customOutline)}
           canUndoContour={Boolean(selectedItem?.contourUndo.length)}
           canRedoContour={Boolean(selectedItem?.contourRedo.length)}
@@ -753,7 +844,6 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
                     setResult(undefined)
                     setSelected(item.source.revision)
                     setSelectedHoleId(undefined)
-                    setAttachmentEditing(true)
                   }
                 }}>
                 <img src={item.source.thumbnailDataUrl} alt="" loading="lazy" draggable={false} />
@@ -772,16 +862,15 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
       </section>
       {showInspector && selectedItem && <section className="order-image-settings" aria-label="加工设置">
         <ImageEditInspector tab={tab} options={tab === 'holes' ? attachmentOptions : selectedItem.settings} background={selectedItem.background} mask={selectedItem.mask}
-          point={activeHandle} placement={output?.placement} busy={Boolean(busy)} confirming={confirming}
-          attachmentError={attachmentError}
+          placement={output?.placement} busy={Boolean(busy)}
           roundHoles={roundHoles}
           selectedHoleId={activeHoleId}
-          onSelectHole={id => { setAttachmentEditing(true); setSelectedHoleId(id) }}
+          onSelectHole={setSelectedHoleId}
+          onRoundPreset={applyRoundPreset}
           onAddHole={addRoundHole}
           onRemoveHole={removeRoundHole}
           onUpdateHole={updateRoundHole}
-          onAttachmentComplete={completeAttachment} onRoundPreset={applyRoundPreset}
-          onOptions={change => tab === 'holes' ? editAttachment(change) : updateOptions(selectedItem.source.revision, change)}
+          onOptions={change => updateOptions(selectedItem.source.revision, change)}
           onBackground={change => update(selectedItem.source.revision, item => ({ ...item, background: { ...item.background, ...change } }))}
           onImportLayer={kind => void importLayer(kind)} onRemoveMask={() => void removeMask()}
           contourTool={contourTool}
@@ -798,8 +887,8 @@ export default function ImageEditPage({ service = desktopImageEditService, onImp
           onRedoContour={redoContour}
           onResetContour={() => commitContour(undefined)}
         />
-        {(validation || currentResult?.error || (tab === 'holes' && attachmentError)) && <Alert type="error" showIcon message={validation || currentResult?.error || attachmentError}
-          action={!validation && !attachmentError && currentResult?.error && <Button size="small" onClick={() => { setResult(undefined); setRetry(value => value + 1) }}>重试</Button>} />}
+        {(validation || currentResult?.error) && <Alert type="error" showIcon message={validation || currentResult?.error}
+          action={!validation && currentResult?.error && <Button size="small" onClick={() => { setResult(undefined); setRetry(value => value + 1) }}>重试</Button>} />}
       </section>}
     </div>
   </ModulePage>

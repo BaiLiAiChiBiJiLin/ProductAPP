@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod outline_bridges;
+
 use std::error::Error;
 use std::fmt;
 
@@ -9,6 +11,8 @@ use geo::{
     Area, BooleanOps, BoundingRect, Buffer, Coord, LineString, MultiPolygon, Point, Polygon,
     Simplify,
 };
+
+pub const DEFAULT_BRIDGE_WIDTH_MM: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelBounds {
@@ -267,7 +271,10 @@ pub fn offset_traced_outline(
     contour: &MultiPolygon<f64>,
     settings: OutlineSettings,
 ) -> Result<MultiPolygon<f64>, RasterError> {
-    if !settings.offset_mm.is_finite() {
+    if !settings.offset_mm.is_finite()
+        || !settings.bridge_width_mm.is_finite()
+        || settings.bridge_width_mm < 0.0
+    {
         return Err(RasterError::InvalidOutlineSettings);
     }
     let buffered = contour.buffer(settings.offset_mm);
@@ -281,6 +288,7 @@ pub fn offset_traced_outline(
         return Err(RasterError::NoUsableContour);
     }
     let outline = MultiPolygon::new(exterior_only).simplify(settings.smoothing_mm);
+    let outline = outline_bridges::join(outline, settings.bridge_width_mm);
     let tool_closed = close_narrow_grooves(
         &outline,
         settings.tool_diameter_mm,
@@ -330,8 +338,10 @@ fn close_narrow_grooves(
 pub struct OutlineSettings {
     pub alpha_threshold: u8,
     pub offset_mm: f64,
-    /// Minimum tool diameter in millimeters. Narrower inward grooves are closed.
+    /// Tool diameter in millimeters. Narrower inward grooves are closed.
     pub tool_diameter_mm: f64,
+    /// Width of bridges between detached outlines in millimeters. Zero disables bridging.
+    pub bridge_width_mm: f64,
     /// Douglas-Peucker tolerance in millimeters. Zero preserves all contour points.
     pub smoothing_mm: f64,
     pub minimum_component_area_mm2: f64,
@@ -1209,6 +1219,7 @@ mod tests {
         let mask = AlphaMask::try_new(5, 3, vec![255; 15]).unwrap();
         let contour = mask.trace_contour(50.0, 30.0, OutlineSettings {
             alpha_threshold: 127, offset_mm: 2.0, tool_diameter_mm: 2.0,
+            bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
             smoothing_mm: 0.02, minimum_component_area_mm2: 0.25,
         }).unwrap();
         let bounds = contour.bounding_rect().unwrap();
@@ -1236,6 +1247,7 @@ mod tests {
                     alpha_threshold: 127,
                     offset_mm: 2.0,
                     tool_diameter_mm: 2.0,
+                    bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
                     smoothing_mm: 0.02,
                     minimum_component_area_mm2: 0.0,
                 },
@@ -1265,6 +1277,7 @@ mod tests {
             alpha_threshold: 127,
             offset_mm,
             tool_diameter_mm: 0.0,
+            bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
             smoothing_mm: 0.0,
             minimum_component_area_mm2: 0.0,
         };
@@ -1304,6 +1317,7 @@ mod tests {
                     alpha_threshold: 127,
                     offset_mm: 0.0,
                     tool_diameter_mm: 0.0,
+                    bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
                     smoothing_mm: 0.02,
                     minimum_component_area_mm2: 0.0,
                 },
@@ -1339,6 +1353,7 @@ mod tests {
                     alpha_threshold: 127,
                     offset_mm: 0.5,
                     tool_diameter_mm: 2.0,
+                    bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
                     smoothing_mm: 0.02,
                     minimum_component_area_mm2: 0.0,
                 },
@@ -1362,6 +1377,7 @@ mod tests {
                     alpha_threshold: 127,
                     offset_mm: 2.0,
                     tool_diameter_mm: 2.0,
+                    bridge_width_mm: DEFAULT_BRIDGE_WIDTH_MM,
                     smoothing_mm: -0.01,
                     minimum_component_area_mm2: 0.0,
                 },
@@ -1442,6 +1458,72 @@ mod tests {
         let closed = close_narrow_grooves(&wide, 2.0, 0.0);
 
         assert!(!closed.contains(&Point::new(5.0, 8.0)));
+    }
+
+    #[test]
+    fn joins_detached_outlines_at_the_configured_bridge_width() {
+        use geo::{Contains, Rect, Validation};
+
+        let settings = OutlineSettings {
+            alpha_threshold: 127,
+            offset_mm: 0.0,
+            tool_diameter_mm: 3.0,
+            bridge_width_mm: 5.0,
+            smoothing_mm: 0.02,
+            minimum_component_area_mm2: 0.25,
+        };
+        for gap in [2.5, 3.0, 5.0] {
+            let body = Rect::new((0.0, 0.0), (12.0, 12.0)).to_polygon();
+            let fragment = Rect::new((12.0 + gap, 4.0), (20.0 + gap, 9.0)).to_polygon();
+            let artwork = MultiPolygon::new(vec![body, fragment]);
+            let joined = offset_traced_outline(&artwork, settings).unwrap();
+            assert!(joined.is_valid());
+            assert_eq!(joined.0.len(), 1);
+            assert!(joined.contains(&Point::new(6.0, 6.0)));
+            assert!(joined.contains(&Point::new(16.0 + gap, 6.0)));
+
+            let crossing = boundary_intersections(&joined, 12.0 + gap / 2.0);
+            let width = crossing.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - crossing.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(width >= 5.0 - 1e-6, "bridge is {width} mm wide at gap {gap}");
+            assert!(
+                !joined.contains(&Point::new(12.0 + gap / 2.0, 1.0)),
+                "the bridge should stay near the fragment"
+            );
+            let no_tool = OutlineSettings { tool_diameter_mm: 0.0, ..settings };
+            assert_eq!(offset_traced_outline(&artwork, no_tool).unwrap().0.len(), 1);
+        }
+        let detached = MultiPolygon::new(vec![
+            Rect::new((0.0, 0.0), (12.0, 12.0)).to_polygon(),
+            Rect::new((17.0, 4.0), (25.0, 9.0)).to_polygon(),
+        ]);
+        let no_bridge = OutlineSettings { bridge_width_mm: 0.0, ..settings };
+        assert_eq!(offset_traced_outline(&detached, no_bridge).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn joins_nearby_fragments_to_each_other_and_to_the_body() {
+        use geo::{Contains, Rect, Validation};
+
+        let artwork = MultiPolygon::new(vec![
+            Rect::new((0.0, 0.0), (10.0, 10.0)).to_polygon(),
+            Rect::new((15.0, 5.0), (20.0, 10.0)).to_polygon(),
+            Rect::new((23.0, 14.0), (28.0, 19.0)).to_polygon(),
+        ]);
+        let joined = offset_traced_outline(&artwork, OutlineSettings {
+            alpha_threshold: 127,
+            offset_mm: 0.0,
+            tool_diameter_mm: 3.0,
+            bridge_width_mm: 3.0,
+            smoothing_mm: 0.02,
+            minimum_component_area_mm2: 0.25,
+        }).unwrap();
+
+        assert!(joined.is_valid());
+        assert_eq!(joined.0.len(), 1);
+        assert!(joined.contains(&Point::new(21.5, 12.0)));
+        assert!(joined.contains(&Point::new(25.5, 16.5)));
+        assert!(!joined.contains(&Point::new(15.5, 12.0)));
     }
 
     #[test]

@@ -119,6 +119,7 @@ dependencies = [
  "geo",
  "image",
  "imageproc",
+ "rstar",
  "serde",
  "serde_json",
 ]
@@ -187,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "editor-artwork-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "cdr-processing",

@@ -259,8 +259,8 @@ export default function PoolRuleDrawer({
         <Alert
           type="info"
           showIcon
-          message="优先级与手工调整说明"
-          description="新订单进入或刷新拼版池时，会按池子优先级从上到下依次匹配首个命中的池子。已手工归池或手工移出的图片会保留你的调整，如需全量重算可点击顶部「按规则重新分类」。"
+          message="层级与优先级说明"
+          description="新订单进入或刷新拼版池时，会按同级优先级从上到下依次匹配；若池子下设有子池，会优先匹配下级子池，未命中子池时再回落到上级池子。已手工归池或移出的图片会保留调整。"
         />
         <div className="pool-rule-logic-row">
           <Button size="small" loading={catalogRefreshing} onClick={() => void onRefreshCatalog()}>

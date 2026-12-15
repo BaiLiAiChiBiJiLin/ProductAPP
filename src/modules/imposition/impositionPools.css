@@ -177,3 +177,56 @@
   align-items: center;
   justify-content: space-between;
 }
+.pool-hierarchy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+  color: #475569;
+  flex: none;
+}
+.pool-hierarchy-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.pool-hierarchy-crumbs button {
+  border: 0;
+  padding: 2px 4px;
+  background: none;
+  color: #1677ff;
+  cursor: pointer;
+  font: inherit;
+  border-radius: 4px;
+}
+.pool-hierarchy-crumbs button:hover {
+  background: #eff6ff;
+}
+.pool-hierarchy-crumb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pool-detail-path {
+  font-size: 12px;
+  color: #64748b;
+  margin-bottom: 2px;
+}
+.pool-detail-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.pool-detail-heading-actions .ant-btn {
+  font-size: 12px;
+  padding: 0 4px;
+}

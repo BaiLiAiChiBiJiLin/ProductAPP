@@ -46,6 +46,7 @@ export type ImageEditOptions = {
   outlineOffsetMm: number
   alphaThreshold: number
   toolDiameterMm: number
+  bridgeWidthMm: number
   smoothingMm: number
   strokeWidthMm: number
   strokeColor: string
