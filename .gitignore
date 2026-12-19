@@ -8,6 +8,7 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+schematic-workbench/printflow-data/
 .npm-cache
 .test-output
 dist

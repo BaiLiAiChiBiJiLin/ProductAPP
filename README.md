@@ -1,5 +1,7 @@
 # PrintFlow
 
+[示意图工作台](schematic-workbench/README.md) 可单独启动，在同一窗口生成示意图、审核并恢复编辑。
+
 PrintFlow 是面向定制产品生产的 Windows 桌面应用。它把上传素材、产品属性、尺寸和工艺整理成 A4 生产示意图，减少人工排版和生产交接时漏图、漏信息的问题。
 
 技术栈为 React、TypeScript、Vite、Ant Design、Konva、Tauri 2 和 Rust。前端负责交互与画布，Rust 负责本地文件、SVG 解析、资源处理及 PDF 导出。

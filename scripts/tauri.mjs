@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { withMainFrontend } from './tauri-dev.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url)
@@ -22,7 +23,7 @@ function runCommand(command, args, cwd) {
   })
 }
 
-export async function runTauri(args, run = runCommand) {
+export async function runTauri(args, run = runCommand, frontend = withMainFrontend) {
   // Prebuild only the default desktop development command. Custom targets,
   // features and profiles must remain under the original CLI's control.
   if (args.length === 1 && args[0] === 'dev') {
@@ -33,7 +34,11 @@ export async function runTauri(args, run = runCommand) {
       return code
     }
   }
-  return run(process.execPath, [require.resolve('@tauri-apps/cli/tauri.js'), ...args], projectRoot)
+  const launch = cliArgs => run(process.execPath, [require.resolve('@tauri-apps/cli/tauri.js'), ...cliArgs], projectRoot)
+  if (args[0] === 'dev' && !args.includes('--help') && !args.includes('-h')) {
+    return frontend(args, launch)
+  }
+  return launch(args)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

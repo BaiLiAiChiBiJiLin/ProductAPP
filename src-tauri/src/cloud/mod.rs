@@ -12,7 +12,7 @@ mod reviews;
 mod review_snapshot;
 mod schema_upgrade;
 pub mod store;
-use mysql::{prelude::Queryable, TxOpts};
+use mysql::{prelude::Queryable, AccessMode, IsolationLevel, TxOpts};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 use store::{error, required, text, Result};
@@ -383,7 +383,14 @@ pub async fn cloud_operation(
                 return dashboard_users(&mut conn, &user, &command, &args);
             }
             "get_work_dashboard" => {
-                return dashboard::load(&mut conn, &user);
+                let options = TxOpts::default()
+                    .set_access_mode(Some(AccessMode::ReadOnly))
+                    .set_isolation_level(Some(IsolationLevel::RepeatableRead))
+                    .set_with_consistent_snapshot(true);
+                let mut snapshot = conn.start_transaction(options).map_err(error)?;
+                let result = dashboard::load(&mut snapshot, &user)?;
+                snapshot.commit().map_err(error)?;
+                return Ok(result);
             }
             _ => {}
         }
@@ -441,7 +448,7 @@ pub async fn cloud_operation(
                                         .map_err(|_| "图片资产格式错误")?;
                                 crate::finish_matching::fill(
                                     &mut assets,
-                                    &crate::finish_catalog_path(&app)?,
+                                    &crate::finish_catalog(&app)?,
                                 )?;
                                 args["assets"] =
                                     serde_json::to_value(assets).map_err(|_| "图片资产格式错误")?;

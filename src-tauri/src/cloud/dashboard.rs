@@ -1,51 +1,40 @@
 use super::store::{error, json_value, Result, SessionUser};
 use chrono::{DateTime, Duration, Local, NaiveDate};
-use mysql::{prelude::Queryable, PooledConn};
+use mysql::prelude::Queryable;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageId {
-    Editing,
     Review,
     Classify,
     Queued,
     Imposing,
-    CutQueue,
-    CutProgram,
 }
 
 impl StageId {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Editing => "editing",
             Self::Review => "review",
             Self::Classify => "classify",
             Self::Queued => "queued",
             Self::Imposing => "imposing",
-            Self::CutQueue => "cut-queue",
-            Self::CutProgram => "cut-program",
         }
     }
 
     fn role(self) -> &'static str {
         match self {
-            Self::Editing => "image-edit",
             Self::Review => "schematic",
             Self::Classify | Self::Queued | Self::Imposing => "imposition",
-            Self::CutQueue | Self::CutProgram => "cutting",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Editing => "订单图片编辑",
             Self::Review => "示意图审核",
             Self::Classify => "拼版池 · 待归池",
             Self::Queued => "拼版池 · 待拼版",
             Self::Imposing => "拼版中",
-            Self::CutQueue => "切割 · 待导入 DXF",
-            Self::CutProgram => "切割编程 · 待导出 NC",
         }
     }
 }
@@ -81,11 +70,7 @@ impl StageStat {
             "role": self.id.role(),
             "label": self.id.label(),
             "count": self.count,
-            "wait": if self.count == 0 {
-                "—".to_string()
-            } else {
-                format_wait(self.oldest, now)
-            },
+            "age": self.oldest.map(|oldest| format_wait(oldest, now)),
         })
     }
 }
@@ -120,32 +105,29 @@ fn parse_local_ts(raw: &str) -> Option<DateTime<Local>> {
         .map(|dt| dt.with_timezone(&Local))
 }
 
-fn format_wait(oldest: Option<DateTime<Local>>, now: DateTime<Local>) -> String {
-    let Some(ts) = oldest else {
-        return "—".to_string();
-    };
-    let mins = now.signed_duration_since(ts).num_minutes().max(0);
+fn format_wait(timestamp: DateTime<Local>, now: DateTime<Local>) -> String {
+    let mins = now.signed_duration_since(timestamp).num_minutes().max(0);
     if mins < 1 {
         return "1 分钟内".to_string();
     }
     if mins < 60 {
-        return format!("{mins} 分钟");
+        return format!("{mins} 分钟前");
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if hours < 24 {
         return if rem_mins == 0 {
-            format!("{hours} 小时")
+            format!("{hours} 小时前")
         } else {
-            format!("{hours} 小时 {rem_mins} 分钟")
+            format!("{hours} 小时 {rem_mins} 分钟前")
         };
     }
     let days = hours / 24;
     let rem_hours = hours % 24;
     if rem_hours == 0 {
-        format!("{days} 天")
+        format!("{days} 天前")
     } else {
-        format!("{days} 天 {rem_hours} 小时")
+        format!("{days} 天 {rem_hours} 小时前")
     }
 }
 
@@ -174,15 +156,20 @@ fn format_subject(customer: &str, output: &str, fallback: &str) -> String {
     }
 }
 
-fn payment_label(summary: &Value) -> &'static str {
-    if summary["paymentStatus"].as_str() == Some("paid") {
-        "已付款"
-    } else {
-        "未付款"
+fn record_detail(summary: &Value) -> String {
+    let mut parts = Vec::new();
+    match summary["paymentStatus"].as_str() {
+        Some("paid") => parts.push("已付款".to_string()),
+        Some("unpaid") => parts.push("未付款".to_string()),
+        _ => {}
     }
+    if let Some(images) = summary["imageCount"].as_u64() {
+        parts.push(format!("{images} 图"));
+    }
+    parts.join(" · ")
 }
 
-fn table_exists(conn: &mut PooledConn, table_name: &str) -> Result<bool> {
+fn table_exists(conn: &mut impl Queryable, table_name: &str) -> Result<bool> {
     let count: u64 = conn
         .exec_first(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?",
@@ -193,7 +180,7 @@ fn table_exists(conn: &mut PooledConn, table_name: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
-pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
+pub fn load(conn: &mut impl Queryable, user: &SessionUser) -> Result<Value> {
     let scope = if user.is_admin {
         "overall".to_string()
     } else {
@@ -218,41 +205,15 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
         .collect();
 
     if matches!(scope.as_str(), "image-edit" | "cutting") {
-        let stages: Vec<Value> = if scope == "image-edit" {
-            vec![StageStat::new(StageId::Editing).to_json(now)]
+        let workflow = if scope == "image-edit" {
+            &["订单图片编辑", "导出至示意图"][..]
         } else {
-            vec![
-                StageStat::new(StageId::CutQueue).to_json(now),
-                StageStat::new(StageId::CutProgram).to_json(now),
-            ]
-        };
-        let trend: Vec<Value> = dates
-            .iter()
-            .map(|d| {
-                json!({
-                    "date": d.format("%m/%d").to_string(),
-                    "added": 0,
-                    "finished": 0,
-                    "pending": 0,
-                })
-            })
-            .collect();
-        let today = trend.last().cloned().unwrap_or_else(|| json!({}));
-        let (start, finish) = if scope == "image-edit" {
-            ("本地图片编辑工作区", "导出至示意图")
-        } else {
-            ("本地 DXF 切割编程", "导出 NC 加工文件")
+            &["导入 DXF", "切割编程", "导出 NC 加工文件"][..]
         };
         return Ok(json!({
             "scope": scope,
             "localOnly": true,
-            "stages": stages,
-            "attention": [],
-            "trend": trend,
-            "today": today,
-            "mostBacklogged": stages.first().cloned(),
-            "start": start,
-            "finish": finish,
+            "workflow": workflow,
             "refreshedAt": now.to_rfc3339(),
         }));
     }
@@ -296,13 +257,11 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
                     });
                 }
             } else if pending_review_attention.len() < 5 {
-                let imgs = summary["imageCount"].as_u64().unwrap_or(0);
-                let wait = format_wait(ts, now);
                 pending_review_attention.push(AttentionItem {
                     stage: StageId::Review,
                     label: "示意图待审核",
                     subject,
-                    detail: format!("{} · {} 图 · 已等待 {}", payment_label(&summary), imgs, wait),
+                    detail: record_detail(&summary),
                     urgency: "watch",
                 });
             }
@@ -314,7 +273,7 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
         .query(
             "SELECT record_key, name, saved_at, status, CAST(summary AS CHAR) \
              FROM pf_records \
-             WHERE kind='job' AND status IN ('pending','imposing','completed') \
+             WHERE kind='job' AND status IN ('pending','imposing','completed','returned') \
              ORDER BY saved_at ASC, id ASC",
         )
         .map_err(error)?;
@@ -341,51 +300,57 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
     }
 
     // 4. Imposition tasks (queued / running / completed / failed)
-    let mut job_task_stage: HashMap<String, String> = HashMap::new();
-    let mut job_completed_date: HashMap<String, NaiveDate> = HashMap::new();
+    let mut queued_job_ids = HashSet::new();
+    let mut running_job_ids = HashSet::new();
+    let mut last_completed_task_at: HashMap<String, DateTime<Local>> = HashMap::new();
     let mut failed_task_attention: Vec<AttentionItem> = Vec::new();
 
-    if table_exists(conn, "pf_imposition_tasks")? && table_exists(conn, "pf_imposition_task_jobs")? {
-        let task_links: Vec<(String, String, Option<String>, String)> = conn
+    if table_exists(conn, "pf_imposition_tasks")? && table_exists(conn, "pf_imposition_task_jobs")?
+    {
+        let task_links: Vec<(String, String, Option<String>)> = conn
             .query(
-                "SELECT tj.job_id, t.stage, t.finished_at, t.created_at \
+                "SELECT tj.job_id, t.stage, t.finished_at \
                  FROM pf_imposition_task_jobs tj \
                  JOIN pf_imposition_tasks t ON t.id = tj.task_id \
                  WHERE t.stage IN ('queued','running','completed')",
             )
             .map_err(error)?;
 
-        let priority = |s: &str| match s {
-            "completed" => 3,
-            "running" => 2,
-            "queued" => 1,
-            _ => 0,
-        };
-
-        for (job_id, stage, finished_at, created_at) in task_links {
-            let replace = job_task_stage
-                .get(&job_id)
-                .is_none_or(|prev| priority(&stage) >= priority(prev));
-            if replace {
-                job_task_stage.insert(job_id.clone(), stage.clone());
-            }
-            if stage == "completed" {
-                let ts = finished_at
-                    .as_deref()
-                    .and_then(parse_local_ts)
-                    .or_else(|| parse_local_ts(&created_at));
-                if let Some(d) = ts.map(|dt| dt.date_naive()) {
-                    job_completed_date.entry(job_id).or_insert(d);
+        for (job_id, stage, finished_at) in task_links {
+            match stage.as_str() {
+                "running" => {
+                    running_job_ids.insert(job_id);
                 }
+                "queued" => {
+                    queued_job_ids.insert(job_id);
+                }
+                "completed" => {
+                    if let Some(finished) = finished_at.as_deref().and_then(parse_local_ts) {
+                        last_completed_task_at
+                            .entry(job_id)
+                            .and_modify(|latest| *latest = (*latest).max(finished))
+                            .or_insert(finished);
+                    }
+                }
+                _ => {}
             }
         }
 
         let failed_tasks: Vec<(u64, String, Option<String>)> = conn
             .query(
-                "SELECT id, jobs_json, error_message \
-                 FROM pf_imposition_tasks \
-                 WHERE stage='failed' \
-                 ORDER BY id DESC LIMIT 5",
+                "SELECT t.id, t.jobs_json, t.error_message \
+                 FROM pf_imposition_tasks t \
+                 WHERE t.stage='failed' AND EXISTS ( \
+                     SELECT 1 FROM pf_imposition_task_jobs failed \
+                     JOIN pf_records j ON j.kind='job' AND j.record_key=failed.job_id \
+                     WHERE failed.task_id=t.id AND j.status IN ('pending','imposing') \
+                         AND NOT EXISTS ( \
+                             SELECT 1 FROM pf_imposition_task_jobs retry \
+                             JOIN pf_imposition_tasks newer ON newer.id=retry.task_id \
+                             WHERE retry.job_id=failed.job_id AND newer.id>t.id \
+                                 AND newer.stage IN ('queued','running','completed','failed') \
+                         ) \
+                 ) ORDER BY t.id DESC LIMIT 5",
             )
             .map_err(error)?;
         for (task_id, jobs_json, err_msg) in failed_tasks {
@@ -435,22 +400,25 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
         if let Some(d) = ts.map(|dt| dt.date_naive()) {
             *job_added_by_day.entry(d).or_insert(0) += 1;
         }
-        let task_stage = job_task_stage.get(key).map(String::as_str);
-        if status == "completed" || task_stage == Some("completed") {
-            let done_date = job_completed_date
+        if status == "returned" {
+            continue;
+        }
+        if status == "completed" {
+            let done_date = last_completed_task_at
                 .get(key)
-                .copied()
-                .or_else(|| ts.map(|dt| dt.date_naive()));
+                .filter(|finished| ts.is_none_or(|submitted| **finished >= submitted))
+                .map(DateTime::date_naive);
             if let Some(d) = done_date {
                 *job_finished_by_day.entry(d).or_insert(0) += 1;
             }
             continue;
         }
-        if status == "imposing" || task_stage == Some("running") {
+        if running_job_ids.contains(key) || (status == "imposing" && !queued_job_ids.contains(key))
+        {
             imposing_stat.push(ts);
             continue;
         }
-        if task_stage == Some("queued") || pooled_job_ids.contains(key) {
+        if queued_job_ids.contains(key) || pooled_job_ids.contains(key) {
             queued_stat.push(ts);
             continue;
         }
@@ -458,13 +426,11 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
         if classify_attention.len() < 5 {
             let summary = json_value(summary_raw.clone()).unwrap_or_else(|_| json!({}));
             let output = short_output(&summary);
-            let imgs = summary["imageCount"].as_u64().unwrap_or(0);
-            let wait = format_wait(ts, now);
             classify_attention.push(AttentionItem {
                 stage: StageId::Classify,
                 label: "待归池",
                 subject: format_subject(name, &output, key),
-                detail: format!("{} · {} 图 · 已等待 {}", payment_label(&summary), imgs, wait),
+                detail: record_detail(&summary),
                 urgency: "watch",
             });
         }
@@ -493,7 +459,7 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
                     job_added_by_day,
                     job_finished_by_day,
                     "收到待拼版批次",
-                    "拼版已完成",
+                    "拼版有完成时间",
                 )
             }
             _ => {
@@ -507,43 +473,29 @@ pub fn load(conn: &mut PooledConn, user: &SessionUser) -> Result<Value> {
                     review_added_by_day,
                     job_finished_by_day,
                     "进入示意图审核",
-                    "拼版已完成",
+                    "拼版有完成时间",
                 )
             }
         };
 
     let current_pending: usize = scoped_stats.iter().map(|s| s.count).sum();
-    let day_pairs: Vec<(NaiveDate, usize, usize)> = dates
+    let trend: Vec<Value> = dates
         .iter()
-        .map(|d| {
-            (
-                *d,
-                *added_map.get(d).unwrap_or(&0),
-                *finished_map.get(d).unwrap_or(&0),
-            )
-        })
-        .collect();
-
-    let trend: Vec<Value> = day_pairs
-        .iter()
-        .enumerate()
-        .map(|(index, (d, added, finished))| {
-            let pending = day_pairs[index + 1..]
-                .iter()
-                .fold(current_pending as isize, |acc, (_, later_a, later_f)| {
-                    acc - (*later_a as isize) + (*later_f as isize)
-                })
-                .max(0) as usize;
+        .map(|day| {
             json!({
-                "date": d.format("%m/%d").to_string(),
-                "added": added,
-                "finished": finished,
-                "pending": pending,
+                "date": day.format("%m/%d").to_string(),
+                "added": added_map.get(day).copied().unwrap_or(0),
+                "finished": finished_map.get(day).copied().unwrap_or(0),
             })
         })
         .collect();
 
-    let today = trend.last().cloned().unwrap_or_else(|| json!({}));
+    let today = json!({
+        "date": today_date.format("%m/%d").to_string(),
+        "added": added_map.get(&today_date).copied().unwrap_or(0),
+        "finished": finished_map.get(&today_date).copied().unwrap_or(0),
+        "pending": current_pending,
+    });
     let most_backlogged = scoped_stats
         .iter()
         .max_by_key(|s| s.count)

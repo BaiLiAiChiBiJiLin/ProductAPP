@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Alert, Button, ConfigProvider, DatePicker, Dropdown, Input, Modal, Pagination, Table, Tag, theme } from 'antd'
 import zhCN from 'antd/es/locale/zh_CN'
@@ -7,14 +7,21 @@ import 'dayjs/locale/zh-cn'
 import { ChevronDown, RefreshCw } from 'lucide-react'
 import { deleteReviewRecord, listReviewRecords, loadReviewRecord, type PaymentStatus, type ReviewListResult, type SchematicReviewRecord, type SchematicReviewSummary } from './reviewRecords'
 import { submitReviewToImposition } from '../imposition/impositionRecords'
-import { autoClassifySubmittedJob } from '../imposition/impositionPoolStore'
-import { useAutoImpositionState } from '../imposition/autoImpositionStore'
 import ModulePage from '../../components/ModulePage'
 import './schematic-review.css'
 
-type Props = { active: boolean; revision: number; working?: boolean; onEdit: (record: SchematicReviewRecord) => void; onImpositionSubmitted?: () => void; onImposition?: () => void }
+type Props = {
+  active: boolean
+  revision: number
+  working?: boolean
+  canSubmitToImposition?: boolean
+  impositionTaskRevision?: string
+  onEdit: (record: SchematicReviewRecord) => void
+  onImpositionSubmitted?: (jobId: string) => void
+  onImposition?: () => void
+}
 
-export default function SchematicReviewPage({ active, revision, working = false, onEdit, onImpositionSubmitted, onImposition }: Props) {
+export default function SchematicReviewPage({ active, revision, working = false, canSubmitToImposition = true, impositionTaskRevision, onEdit, onImpositionSubmitted, onImposition }: Props) {
   const [result, setResult] = useState<ReviewListResult>({ records: [], total: 0, page: 1, pageSize: 20 })
   const [loading, setLoading] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -27,17 +34,6 @@ export default function SchematicReviewPage({ active, revision, working = false,
   const [refresh, setRefresh] = useState(0)
   const operationLock = useRef(false)
   const editGeneration = useRef(0)
-  const autoImposition = useAutoImpositionState()
-  const taskStageSignature = useMemo(
-    () => autoImposition.tasks.map(task => `${task.id}:${task.stage}`).join('|'),
-    [autoImposition.tasks],
-  )
-  const lastTaskStageSignature = useRef(taskStageSignature)
-  useEffect(() => {
-    if (lastTaskStageSignature.current === taskStageSignature) return
-    lastTaskStageSignature.current = taskStageSignature
-    if (active) setRefresh(value => value + 1)
-  }, [active, taskStageSignature])
   useEffect(() => {
     // Switching modules cancels only navigation from an outstanding read;
     // mutations still finish and refresh their lists normally.
@@ -70,7 +66,7 @@ export default function SchematicReviewPage({ active, revision, working = false,
       .catch(reason => { if (!cancelled) setError(`加载审核记录失败：${String(reason)}`) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [active, revision, refresh, pagination, search, dateFrom, dateTo])
+  }, [active, revision, refresh, pagination, search, dateFrom, dateTo, impositionTaskRevision])
   const edit = async (id: string) => {
     if (operationLock.current || working || loading || result.records.find(record => record.id === id)?.impositionJobId) return
     const generation = ++editGeneration.current
@@ -119,8 +115,7 @@ export default function SchematicReviewPage({ active, revision, working = false,
       setResult(current => ({ ...current, records: current.records.map(record => record.id === id ? { ...record, paymentStatus: job.paymentStatus, impositionJobId: job.id, impositionStatus: job.status ?? 'pending', returned: false } : record) }))
       // Invalidate list requests that started before the stage transition.
       setRefresh(value => value + 1)
-      onImpositionSubmitted?.()
-      void autoClassifySubmittedJob(job.id)
+      onImpositionSubmitted?.(job.id)
     } catch (reason) { setError(`进入生产拼版失败：${String(reason)}`) }
     finally { operationLock.current = false; setUpdatingId(null) }
   }
@@ -160,12 +155,12 @@ export default function SchematicReviewPage({ active, revision, working = false,
                   : 'processing'
             return <Tag color={tagColor}>{`${value === 'paid' ? '付款' : '未付款'} · ${stageLabel}`}</Tag>
           } },
-          { title: '操作', key: 'actions', width: 205, fixed: 'right', render: (_, record) => <div className="schematic-review-actions">{record.impositionJobId ? <Button type="link" disabled={actionsDisabled} onClick={onImposition}>查看拼版</Button> : <>
+          { title: '操作', key: 'actions', width: 205, fixed: 'right', render: (_, record) => <div className="schematic-review-actions">{record.impositionJobId ? (onImposition && <Button type="link" disabled={actionsDisabled} onClick={onImposition}>查看拼版</Button>) : <>
             <Button type="link" aria-label="编辑" loading={editingId === record.id} disabled={actionsDisabled} onClick={() => void edit(record.id)}>编辑</Button>
-            <Dropdown trigger={['click']} disabled={actionsDisabled} menu={{
+            {canSubmitToImposition && <Dropdown trigger={['click']} disabled={actionsDisabled} menu={{
               items: [{ key: 'paid', label: '已付款拼版' }, { key: 'unpaid', label: '未付款拼版' }],
               onClick: ({ key }) => { if (key === 'paid' || key === 'unpaid') void submit(record.id, key) },
-            }}><Button type="link" aria-label="拼版" loading={updatingId === record.id} disabled={actionsDisabled}>拼版<ChevronDown size={12}/></Button></Dropdown>
+            }}><Button type="link" aria-label="拼版" loading={updatingId === record.id} disabled={actionsDisabled}>拼版<ChevronDown size={12}/></Button></Dropdown>}
             <Button type="link" danger aria-label="删除" loading={deletingId === record.id} disabled={actionsDisabled} onClick={() => remove(record)}>删除</Button>
           </>}</div> },
         ]}/>

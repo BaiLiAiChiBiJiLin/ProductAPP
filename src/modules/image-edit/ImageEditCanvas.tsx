@@ -27,6 +27,8 @@ type Props = {
   tab: EditTab; artworkUrl?: string; backgroundUrl?: string; options: ImageEditOptions;
   output?: ProcessedArtwork; background: Background;
   dropActive?: boolean;
+  canUndoAttachment: boolean;
+  onUndoAttachment: () => void;
   onHoleMove: (holeId: string, point: Point) => void;
   holeHandles: AttachmentHandle[];
   selectedHoleId?: string;
@@ -63,7 +65,7 @@ function sameVertex(a: VertexRef, b: VertexRef) {
 }
 
 export default function ImageEditCanvas({
-  tab, artworkUrl, backgroundUrl, options, output, background, dropActive,
+  tab, artworkUrl, backgroundUrl, options, output, background, dropActive, canUndoAttachment, onUndoAttachment,
   holeHandles, selectedHoleId, positionHole, onSelectHole, onHoleMove, onBackgroundMove, onArtworkMove,
   contourTool, onContourToolChange, brushRadiusMm, onBrushRadiusChange,
   editableContour, safeBaseContour, roundHoles, standeePosition, contourSyncing, hasCustomOutline, canUndoContour, canRedoContour,
@@ -404,7 +406,10 @@ export default function ImageEditCanvas({
       return
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
-      if (tab === 'canvas') {
+      if (tab === 'holes' && !event.shiftKey && canUndoAttachment) {
+        event.preventDefault()
+        onUndoAttachment()
+      } else if (tab === 'canvas') {
         event.preventDefault()
         if (event.shiftKey) {
           if (canRedoContour) onRedoContour()
@@ -625,10 +630,10 @@ export default function ImageEditCanvas({
                   role="button" tabIndex={0} aria-label={label}
                   onPointerDown={event => begin(event, 'hole', { holeId: hole.id })}
                   onKeyDown={event => moveHoleByKey(event, hole)}>
-                  <title>{options.mode === 'standee' ? '横向拖动插口，使其吸附到轮廓底部' : '沿轮廓拖动圆孔'}。方向键移动 0.1 mm，Shift + 方向键移动 1 mm。</title>
+                  <title>{options.mode === 'standee' ? '横向拖动插口，使其吸附到轮廓底部' : '拖动调整圆孔位置'}。方向键移动 0.1 mm，Shift + 方向键移动 1 mm。</title>
                   {options.mode === 'roundHole' ? <>
                     <circle className="order-image-attachment-hit" r={Math.max(hOuter, 3)} />
-                    <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hOuter} />
+                    {!hole.insideOutline && <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hOuter} />}
                     <circle className={`order-image-attachment-outline${isSelected ? ' is-active' : ' is-inactive'}`} r={hInner} />
                   </> : <>
                     <path className="order-image-attachment-hit" d={hole.path} />

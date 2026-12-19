@@ -25,6 +25,8 @@ export type ArtworkSvgRequest = {
 export type ArtworkBatch = {
   items: ArtworkSvgRequest[]
   onResult: (sourceRevision: number, error?: string) => void
+  /** Sources accepted into the schematic workspace after processing. */
+  onCommitted?: (sourceRevisions: readonly number[]) => void
 }
 export type RoundHoleItem = {
   id: string

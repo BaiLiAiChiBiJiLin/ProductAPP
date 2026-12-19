@@ -3,15 +3,17 @@ import type { Box, Contour, ImageEditOptions, Point, RoundHoleItem } from './typ
 export const roundPreset = { holeDiameterMm: 3, holeOuterDiameterMm: 7, holeEdgeClearanceMm: 2 }
 export const standeePreset = { standeeWidthMm: 15.6, standeeHeightMm: 5.5, standeeStepHeightMm: 4, holeEdgeClearanceMm: 2 }
 export const positionPresets = [
-  { label: '顶部', yRatio: 0.07 },
-  { label: '顶部居中', yRatio: 0.13 },
-  { label: '底部居中', yRatio: 0.87 },
-]
+  { label: '顶部', value: 'top' },
+  { label: '顶部居中', value: 'topCenter' },
+  { label: '底部居中', value: 'bottomCenter' },
+] as const
+export type HolePositionPreset = typeof positionPresets[number]['value']
 
 export type AttachmentHandle = Point & {
   id?: string
   inner?: number
   outer?: number
+  insideOutline?: boolean
   path?: string
 }
 
@@ -35,7 +37,7 @@ function ringEdges(ring: [number, number][]): Edge[] {
   return ring.slice(1).map(([bx, by], index) => ({ ax: ring[index][0], ay: ring[index][1], bx, by }))
 }
 
-function positionRound(edges: Edge[], requested: Point, inner: number, outer: number): Point {
+function boundaryAt(edges: Edge[], requested: Point) {
   let inside = false
   let distance = Infinity
   let nearest = requested
@@ -53,7 +55,11 @@ function positionRound(edges: Edge[], requested: Point, inner: number, outer: nu
       nearest = { x, y }
     }
   }
-  const limit = inside ? outer : inner
+  return { inside, distance, nearest }
+}
+
+function positionRound(requested: Point, inner: number, { inside, distance, nearest }: ReturnType<typeof boundaryAt>, insideLimit = Infinity): Point {
+  const limit = inside ? insideLimit : inner
   if (!Number.isFinite(distance) || distance <= limit + 1e-7) return requested
   const ratio = limit / distance
   return { x: nearest.x + (requested.x - nearest.x) * ratio, y: nearest.y + (requested.y - nearest.y) * ratio }
@@ -90,15 +96,27 @@ export function attachmentGeometry(geometry: Contour) {
   }
 
   return {
-    positionRoundHole(hole: Pick<RoundHoleItem, 'diameterMm' | 'outerDiameterMm' | 'edgeClearanceMm'>, requested: Point): AttachmentHandle {
+    centeredRoundHole(fromBottom: boolean): Point | undefined {
+      const x = (bounds.left + bounds.right) / 2
+      const pick = fromBottom ? Math.max : Math.min
+      let y = fromBottom ? -Infinity : Infinity
+      for (const { ax, ay, bx, by } of exterior) {
+        if (x < Math.min(ax, bx) || x > Math.max(ax, bx)) continue
+        const crossing = ax === bx ? pick(ay, by) : ay + (by - ay) * (x - ax) / (bx - ax)
+        y = pick(y, crossing)
+      }
+      return Number.isFinite(y) ? { x, y } : undefined
+    },
+    positionRoundHole(hole: Pick<RoundHoleItem, 'diameterMm' | 'outerDiameterMm' | 'edgeClearanceMm'>, requested: Point, alongEdge = false): AttachmentHandle {
       const { inner, outer } = holeRadii(hole)
-      const pt = positionRound(edges, requested, inner, outer)
-      return { ...pt, inner, outer }
+      const boundary = boundaryAt(edges, requested)
+      const pt = positionRound(requested, inner, boundary, alongEdge ? outer : Infinity)
+      return { ...pt, inner, outer, insideOutline: !alongEdge && boundary.inside && boundary.distance > outer + 1e-7 }
     },
     position(options: ImageEditOptions, requested: Point): AttachmentHandle {
       if (options.mode !== 'standee') {
         const { inner, outer } = roundRadii(options)
-        return { ...positionRound(edges, requested, inner, outer), inner, outer }
+        return { ...positionRound(requested, inner, boundaryAt(edges, requested)), inner, outer }
       }
       const { left, right, bottom } = bounds
       const half = options.standeeWidthMm / 2

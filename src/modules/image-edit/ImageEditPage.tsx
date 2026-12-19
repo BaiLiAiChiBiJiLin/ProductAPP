@@ -7,24 +7,29 @@ import ModulePage from '../../components/ModulePage'
 import ImageEditCanvas from './ImageEditCanvas'
 import ImageEditInspector from './ImageEditInspector'
 import { artworkSvgRequest, desktopImageEditService, exportLabel } from './imageEditService'
-import { initialBackground, initialOptions, processingModes, settingsError } from './imageEditSettings'
-import { attachmentGeometry, positionPreset, roundPreset, type AttachmentHandle } from './attachmentGeometry'
+import { initialBackground, initialOptions, linkArtworkDimensions, processingModes, settingsError } from './imageEditSettings'
+import { attachmentGeometry, positionPreset, roundPreset, type AttachmentHandle, type HolePositionPreset } from './attachmentGeometry'
 import { contourVertexCount, extractControlNodes, smoothContour, type ContourEditTool } from './contourEditing'
 import type {
   ArtworkBatch, Background, Contour, EditTab, ExportKind, ImageEditOptions, ImageEditService,
   ImportedArtwork, Point, ProcessedArtwork, ProcessMode, RoundHoleItem,
 } from './types'
 import './image-edit.css'
+import { recordImageEditActivity, type ImageEditWorkItem } from './workActivity'
 
 type Artwork = {
   source: ImportedArtwork
   checked: boolean
   sendError?: string
+  importedAt: number
+  handedOff?: boolean
+  workScope?: string
   settings: ImageEditOptions
   settingsRevision: number
   autoBaseGeometry?: Contour
   contourUndo: (Contour | undefined)[]
   contourRedo: (Contour | undefined)[]
+  attachmentUndo: Partial<ImageEditOptions>[]
   background: Background
   mask?: ImportedArtwork
 }
@@ -47,9 +52,22 @@ const importModeCards: { value: ProcessMode; title: string; desc: string; icon: 
 const emptyOptions = initialOptions({ widthPx: 1, heightPx: 1 })
 const emptyGeometry: ProcessedArtwork['baseGeometry'] = []
 const autoTraceResetKeys: (keyof ImageEditOptions)[] = [
-  'widthMm', 'heightMm', 'targetWidthMm', 'targetHeightMm',
+  'targetWidthMm', 'targetHeightMm',
   'outlineShape', 'outlineOffsetMm', 'alphaThreshold', 'toolDiameterMm', 'bridgeWidthMm', 'smoothingMm',
 ]
+const attachmentKeys = [
+  'mode', 'holes', 'position', 'holeDiameterMm', 'holeOuterDiameterMm', 'holeEdgeClearanceMm',
+  'standeeWidthMm', 'standeeHeightMm', 'standeeStepHeightMm',
+] as const
+
+function scaleAttachmentPositions(options: Partial<ImageEditOptions>, scale: number): Partial<ImageEditOptions> {
+  const scalePoint = ({ x, y }: Point): Point => ({ x: x * scale, y: y * scale })
+  return {
+    ...options,
+    ...(options.position ? { position: scalePoint(options.position) } : {}),
+    ...(options.holes?.length ? { holes: options.holes.map(hole => ({ ...hole, ...scalePoint(hole) })) } : {}),
+  }
+}
 
 function assetRevisions({ source, mask, background }: Artwork) {
   return [source.revision, ...(mask ? [mask.revision] : []), ...(background.image ? [background.image.revision] : [])]
@@ -69,9 +87,11 @@ type Props = {
   service?: ImageEditService
   onImportToSchematic?: (request: ArtworkBatch) => Promise<void>
   schematicWorking?: boolean
+  workScope?: string
+  onWorkQueueChange?: (scope: string, items: ImageEditWorkItem[]) => void
 }
 
-export default function ImageEditPage({ active = true, service = desktopImageEditService, onImportToSchematic, schematicWorking }: Props) {
+export default function ImageEditPage({ active = true, service = desktopImageEditService, onImportToSchematic, schematicWorking, workScope, onWorkQueueChange }: Props) {
   const [notice, noticeContext] = message.useMessage()
   const modeControlId = useId()
   const [items, setItems] = useState<Artwork[]>([])
@@ -87,7 +107,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
   const [artworkPreview, setArtworkPreview] = useState<Preview>()
   const [backgroundPreview, setBackgroundPreview] = useState<Preview>()
   const [result, setResult] = useState<Result>()
-  const [lastPreview, setLastPreview] = useState<{ id: number; output: ProcessedArtwork }>()
+  const [lastPreview, setLastPreview] = useState<{ id: number; artworkSizeKey: string; output: ProcessedArtwork }>()
   const [retry, setRetry] = useState(0)
   const [busy, setBusy] = useState<'import' | 'layer' | 'export' | 'remove' | 'send'>()
   const [progress, setProgress] = useState<{ done: number; total: number }>()
@@ -103,6 +123,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
   const processed = useRef(new Map<string, ProcessedArtwork>())
   const selectedItem = items.find(item => item.source.revision === selected)
   const settings = selectedItem?.settings
+  const artworkSizeKey = settings ? `${settings.widthMm}:${settings.heightMm}` : ''
   const settingsRevision = selectedItem?.settingsRevision
   const backgroundId = selectedItem?.background.image?.revision
   const validation = settings ? settingsError(settings) : ''
@@ -111,7 +132,9 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
   const available = service.available()
   const importing = busy === 'import'
   const currentResult = result?.id === selected && result?.key === processKey ? result : undefined
-  const output = lastPreview?.id === selected ? lastPreview?.output : undefined
+  const selectedPreview = lastPreview?.id === selected ? lastPreview : undefined
+  const sizeChanged = selectedPreview !== undefined && selectedPreview.artworkSizeKey !== artworkSizeKey
+  const output = sizeChanged ? undefined : selectedPreview?.output
   const baseGeometry = output?.baseGeometry ?? emptyGeometry
   const attachment = useMemo(() => attachmentGeometry(baseGeometry), [baseGeometry])
   const attachmentOptions = settings ?? emptyOptions
@@ -140,7 +163,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
   const standeePosition = attachmentOptions.position ?? currentResult?.output?.holes[0] ?? defaultPoint
 
   const holeHandles = useMemo<AttachmentHandle[]>(() => {
-    if (tab !== 'holes' || attachmentOptions.mode === 'outline') return []
+    if (sizeChanged || tab !== 'holes' || attachmentOptions.mode === 'outline') return []
     if (attachmentOptions.mode === 'standee') {
       return [{ ...attachment.position(attachmentOptions, standeePosition), id: 'standee-1' }]
     }
@@ -150,7 +173,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
         ...attachment.positionRoundHole(hole, { x: hole.x, y: hole.y }),
         id: hole.id,
       }))
-  }, [attachment, attachmentOptions, roundHoles, standeePosition, tab])
+  }, [attachment, attachmentOptions, roundHoles, sizeChanged, standeePosition, tab])
 
   const sparseBaseContour = useMemo(
     () => (baseGeometry.length > 0 ? extractControlNodes(baseGeometry) : undefined),
@@ -159,6 +182,12 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
   const safeBaseContour = selectedItem?.autoBaseGeometry ?? (!settings?.customOutline && baseGeometry.length > 0 ? baseGeometry : undefined)
   const editableContour = settings?.customOutline ?? sparseBaseContour
   const contourNodes = useMemo(() => editableContour ? contourVertexCount(editableContour) : 0, [editableContour])
+
+  useEffect(() => {
+    if (!onWorkQueueChange || !workScope) return
+    onWorkQueueChange(workScope, items.filter(item => item.workScope === workScope && (!item.handedOff || item.sendError))
+      .map(item => ({ fileName: item.source.fileName, importedAt: item.importedAt, error: item.sendError })))
+  }, [items, onWorkQueueChange, workScope])
 
   const importArtworkPaths = useCallback(async (paths: string[], chosenMode: ProcessMode) => {
     if (!paths.length) return
@@ -174,10 +203,12 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
       for (const [index, path] of paths.entries()) {
         try {
           const source = await service.importArtwork(path)
+          const importedAt = Date.now()
           setItems(current => [...current, {
             source, checked: true, settings: initialOptions(source, chosenMode),
-            settingsRevision: 0, contourUndo: [], contourRedo: [], background: initialBackground,
+            settingsRevision: 0, contourUndo: [], contourRedo: [], attachmentUndo: [], background: initialBackground, importedAt, workScope,
           }])
+          recordImageEditActivity(workScope, 'imported', importedAt)
           setSelected(current => current ?? source.revision)
         } catch (error) {
           failures += 1
@@ -193,7 +224,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
       setProgress(undefined)
       setBusy(undefined)
     }
-  }, [notice, service])
+  }, [notice, service, workScope])
 
   const handleDroppedPaths = useCallback((rawPaths: string[]) => {
     if (busyRef.current) return
@@ -285,7 +316,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
     const cached = processed.current.get(processKey)
     if (cached) {
       setResult({ id: selected, key: processKey, output: cached })
-      setLastPreview({ id: selected, output: cached })
+      setLastPreview({ id: selected, artworkSizeKey, output: cached })
       if (!settings?.customOutline && cached.baseGeometry.length > 0 && !selectedItem?.autoBaseGeometry) {
         setItems(current => current.map(item =>
           item.source.revision === selected ? { ...item, autoBaseGeometry: cached.baseGeometry } : item,
@@ -305,7 +336,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
             if (cache.size >= 8) cache.delete(cache.keys().next().value!)
             cache.set(processKey, nextOutput)
             setResult({ id: selected, key: processKey, output: nextOutput })
-            setLastPreview({ id: selected, output: nextOutput })
+            setLastPreview({ id: selected, artworkSizeKey, output: nextOutput })
             if (!parsedOptions.customOutline && nextOutput.baseGeometry.length > 0) {
               setItems(current => current.map(item =>
                 item.source.revision === selected ? { ...item, autoBaseGeometry: nextOutput.baseGeometry } : item,
@@ -318,7 +349,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
       })
     }, 120)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [selected, service, processKey, serializedOptions, validation, retry, importing])
+  }, [selected, service, processKey, artworkSizeKey, serializedOptions, validation, retry, importing])
 
   function update(id: number, change: (item: Artwork) => Artwork) {
     setItems(current => current.map(item => item.source.revision === id ? change(item) : item))
@@ -326,17 +357,55 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
 
   function updateOptions(id: number, change: Partial<ImageEditOptions>) {
     const affectsOutput = Object.keys(change).some(key => key !== 'whiteInkOpacity')
-    const resetsCustomOutline = autoTraceResetKeys.some(key => key in change)
-    update(id, item => ({
-      ...item,
-      settings: {
-        ...item.settings,
-        ...change,
-        ...(resetsCustomOutline ? { customOutline: undefined, customOutlineReferenceSize: undefined } : {}),
-      },
-      ...(resetsCustomOutline ? { autoBaseGeometry: undefined, contourUndo: [], contourRedo: [] } : {}),
-      settingsRevision: affectsOutput ? item.settingsRevision + 1 : item.settingsRevision,
-    }))
+    update(id, item => {
+      const previous = item.settings
+      const dimensions = linkArtworkDimensions(item.source, change)
+      const scale = change.widthMm !== undefined ? change.widthMm / previous.widthMm
+        : change.heightMm !== undefined ? change.heightMm / previous.heightMm : 1
+      if (!Number.isFinite(scale) || scale <= 0) return item
+      const resized = scale !== 1
+      const resetsCustomOutline = resized || autoTraceResetKeys.some(key => key in change)
+      const scaledSettings = resized ? scaleAttachmentPositions(previous, scale) : previous
+      const previousAttachment = attachmentKeys.filter(key => key in change && change[key] !== item.settings[key])
+        .map(key => [key, item.settings[key]])
+      const attachmentUndo = previousAttachment.length
+        ? [...item.attachmentUndo.slice(-29), Object.fromEntries(previousAttachment)]
+        : item.attachmentUndo
+      return {
+        ...item,
+        settings: {
+          ...item.settings,
+          ...scaledSettings,
+          ...dimensions,
+          ...(resetsCustomOutline ? { customOutline: undefined, customOutlineReferenceSize: undefined } : {}),
+        },
+        ...(resetsCustomOutline ? { autoBaseGeometry: undefined, contourUndo: [], contourRedo: [] } : {}),
+        attachmentUndo: resized ? attachmentUndo.map(step => scaleAttachmentPositions(step, scale)) : attachmentUndo,
+        settingsRevision: affectsOutput ? item.settingsRevision + 1 : item.settingsRevision,
+      }
+    })
+  }
+
+  function undoAttachment() {
+    if (selected === undefined) return
+    update(selected, item => {
+      const previous = item.attachmentUndo.at(-1)
+      if (!previous) return item
+      return {
+        ...item,
+        settings: { ...item.settings, ...previous },
+        settingsRevision: item.settingsRevision + 1,
+        attachmentUndo: item.attachmentUndo.slice(0, -1),
+      }
+    })
+  }
+
+  function placeRoundHole(hole: RoundHoleItem, preset: HolePositionPreset) {
+    const position = preset === 'top'
+      ? attachment.positionRoundHole(hole, positionPreset(attachmentOptions, 0.07, output?.placement), true)
+      : attachment.centeredRoundHole(preset === 'bottomCenter')
+    if (position) updateRoundHole(hole.id, { x: position.x, y: position.y })
+    else void notice.warning('当前轮廓没有与中心线相交的外沿。')
   }
 
   function commitContour(nextContour: Contour | undefined) {
@@ -635,12 +704,22 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
     if (!checkedItems.length || blocked || !onImportToSchematic || busy || schematicWorking) return
     setBusy('send')
     setProgress({ done: 0, total: checkedItems.length })
+    const unconfirmed = new Map(checkedItems.map(item => [item.source.revision, item]))
     try {
       await onImportToSchematic({
         items: checkedItems.map(({ source, settings, background }) => artworkSvgRequest(source.revision, settings, background)),
         onResult: (id, error) => {
           update(id, item => ({ ...item, checked: Boolean(error), sendError: error }))
           setProgress(current => current && { ...current, done: current.done + 1 })
+        },
+        onCommitted: ids => {
+          for (const id of ids) {
+            const item = unconfirmed.get(id)
+            if (!item) continue
+            unconfirmed.delete(id)
+            if (!item.handedOff) recordImageEditActivity(item.workScope, 'handedOff', Date.now())
+            update(id, current => ({ ...current, handedOff: true }))
+          }
         },
       })
     } catch (error) {
@@ -775,7 +854,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
             <span className="order-image-status" role="status">
               {progress ? `已处理 ${progress.done} / ${progress.total}`
                 : missingBackground ? '请在「背景」中导入图片'
-                : selectedItem && !currentResult && !validation ? '正在更新预览…'
+                : selectedItem && !currentResult && !validation ? (sizeChanged ? '图稿尺寸已更新，正在重新巡边…' : '正在更新预览…')
                 : svgOutput ? `预览约 ${Number(svgOutput.viewBox[2].toFixed(2))} × ${Number(svgOutput.viewBox[3].toFixed(2))} mm` : ''}
             </span>
             {selectedItem && <label>当前图
@@ -788,8 +867,10 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
           artworkUrl={selectedItem && (artworkPreview?.id === selected ? artworkPreview?.url : selectedItem.source.thumbnailDataUrl)}
           backgroundUrl={backgroundPreview?.id === backgroundId ? backgroundPreview?.url : selectedItem?.background.image?.thumbnailDataUrl}
           options={tab === 'holes' ? attachmentOptions : settings ?? emptyOptions}
-          background={selectedItem?.background ?? initialBackground} output={output}
+          background={sizeChanged ? initialBackground : selectedItem?.background ?? initialBackground} output={output}
           dropActive={dropActive}
+          canUndoAttachment={Boolean(selectedItem?.attachmentUndo.length)}
+          onUndoAttachment={undoAttachment}
           holeHandles={holeHandles}
           selectedHoleId={activeHoleId}
           positionHole={(holeId, point) => {
@@ -862,7 +943,7 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
       </section>
       {showInspector && selectedItem && <section className="order-image-settings" aria-label="加工设置">
         <ImageEditInspector tab={tab} options={tab === 'holes' ? attachmentOptions : selectedItem.settings} background={selectedItem.background} mask={selectedItem.mask}
-          placement={output?.placement} busy={Boolean(busy)}
+          busy={Boolean(busy)}
           roundHoles={roundHoles}
           selectedHoleId={activeHoleId}
           onSelectHole={setSelectedHoleId}
@@ -870,6 +951,9 @@ export default function ImageEditPage({ active = true, service = desktopImageEdi
           onAddHole={addRoundHole}
           onRemoveHole={removeRoundHole}
           onUpdateHole={updateRoundHole}
+          onPlaceHole={placeRoundHole}
+          canUndoAttachment={Boolean(selectedItem.attachmentUndo.length)}
+          onUndoAttachment={undoAttachment}
           onOptions={change => updateOptions(selectedItem.source.revision, change)}
           onBackground={change => update(selectedItem.source.revision, item => ({ ...item, background: { ...item.background, ...change } }))}
           onImportLayer={kind => void importLayer(kind)} onRemoveMask={() => void removeMask()}

@@ -1,3 +1,4 @@
+#[cfg(not(feature = "schematic-host"))]
 mod acrylic_cam_io;
 mod asset_storage;
 mod asset_preview_png;
@@ -30,6 +31,7 @@ mod imposition_layout_presets;
 mod imposition_tasks;
 mod local_api;
 mod local_sync_state;
+#[cfg(not(feature = "schematic-host"))]
 mod order_image_edit;
 mod product_config_cache;
 mod production_imposition;
@@ -687,7 +689,12 @@ struct ImportAssetBatch {
     assets: Vec<Asset>,
 }
 
+static SCHEMATIC_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 fn project_data_dir() -> PathBuf {
+    if let Some(directory) = SCHEMATIC_DATA_DIR.get() {
+        return directory.clone();
+    }
     // Installed builds must not depend on a shortcut's working directory.
     if !cfg!(debug_assertions) {
         if let Ok(executable) = std::env::current_exe() {
@@ -727,17 +734,21 @@ fn product_configs_cache_path() -> PathBuf {
         .join("product-configs.json")
 }
 
-fn finish_catalog_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn finish_catalog(_app: &tauri::AppHandle) -> Result<finish_matching::Catalog, String> {
     // Refreshed catalogs override the bundled offline fallback in all builds.
     let local = project_data_dir().join("cache/finish.json");
     if local.is_file() {
-        return Ok(local);
+        return Ok(finish_matching::Catalog::File(local));
     }
-    app.path()
+    #[cfg(feature = "schematic-host")]
+    return Ok(finish_matching::Catalog::Embedded);
+    #[cfg(not(feature = "schematic-host"))]
+    _app.path()
         .resolve(
             "printflow-data/cache/finish.json",
             tauri::path::BaseDirectory::Resource,
         )
+        .map(finish_matching::Catalog::File)
         .map_err(|e| format!("工艺资源路径不可用：{e}"))
 }
 
@@ -835,10 +846,7 @@ struct FinishCacheRecord {
 #[tauri::command]
 async fn load_finish_names(app: tauri::AppHandle) -> Result<HashMap<String, String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let path = finish_catalog_path(&app)?;
-        let bytes = fs::read(&path).map_err(|e| format!("Finish 缓存不可用：{e}"))?;
-        let records: Vec<FinishCacheRecord> =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Finish 缓存解析失败：{e}"))?;
+        let records = finish_catalog(&app)?.records()?;
         let mut names = HashMap::with_capacity(records.len() * 2);
         for record in records {
             let Some(name) = record
@@ -1283,7 +1291,7 @@ async fn save_batch(
         shared_transfers::store::ensure_editable(&conn,"batch",&id)?;
         for asset in &assets { shared_transfers::store::ensure_editable(&conn,"asset",&asset.id)?; }
         let mut assets = assets;
-        finish_matching::fill(&mut assets, &finish_catalog_path(&app)?)?;
+        finish_matching::fill(&mut assets, &finish_catalog(&app)?)?;
         let metadata = metadata.unwrap_or_default();
         let signature_started = Instant::now();
         let incoming_signature = batch_signature(&assets, &metadata)?;
@@ -1635,6 +1643,122 @@ async fn export_pdf_sources(
     }).await.map_err(|e| e.to_string())?
 }
 
+macro_rules! schematic_commands {
+    ($($extra:path),* $(,)?) => {
+        tauri::generate_handler![
+            diagnostics::append_diagnostic_event,
+            diagnostics::export_diagnostic_bundle,
+            cloud::cloud_operation,
+            cloud::cloud_resource,
+            cloud::storage_mode,
+            shared_transfers::initialize_shared_user,
+            shared_transfers::shared_transfer_directory,
+            shared_transfers::list_shared_transfer_users,
+            shared_transfers::preview_shared_batch_transfer,
+            shared_transfers::send_shared_batch,
+            shared_transfers::refresh_shared_transfers,
+            settings::load_storage_settings,
+            settings::save_storage_settings,
+            local_sync_state::load_local_sync_state,
+            local_sync_state::save_local_sync_state,
+            local_sync_state::delete_local_sync_state,
+            local_sync_state::begin_local_sync_write,
+            local_sync_state::append_local_sync_write,
+            local_sync_state::commit_local_sync_write,
+            local_sync_state::abort_local_sync_write,
+            staged_artwork::write_export_resource_chunk,
+            schematic_review::load_schematic_review_resource,
+            schematic_review::save_schematic_review,
+            schematic_review::list_schematic_reviews,
+            schematic_review::delete_schematic_review,
+            schematic_review::update_schematic_review_payment_status,
+            schematic_review::load_schematic_review,
+            import_assets,
+            delete_asset,
+            save_batch,
+            discard_temp_assets,
+            load_temp_asset_svg,
+            asset_previews::load_temp_asset_preview,
+            asset_previews::load_batch_asset_preview,
+            asset_previews::load_inline_asset_preview,
+            schematic_raster::stage_schematic_png,
+            artwork_source::load_artwork_preview,
+            artwork_source::load_artwork_geometry,
+            artwork_source::load_artwork_layer_document,
+            artwork_source::stage_asset_artwork,
+            list_batches,
+            load_batch_thumbnails,
+            load_batch,
+            load_batch_asset_svg,
+            delete_batch,
+            export_artwork,
+            export_pdf,
+            stage_pdf_page,
+            clear_pdf_pages,
+            export_staged_pdf,
+            load_product_configs,
+            fetch_remote_image,
+            load_finish_names,
+            refresh_product_configs,
+            public_product_options::refresh_public_product_options,
+            public_product_options::load_public_product_options,
+            custom_products::load_custom_product_config,
+            custom_products::add_custom_product_name,
+            custom_products::list_custom_products,
+            custom_products::save_custom_product,
+            custom_products::import_custom_product_image,
+            coreldraw::open_with_coreldraw,
+            $($extra),*
+        ]
+    };
+}
+
+fn refresh_public_catalog(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = public_product_options::refresh_public_product_options_inner().await {
+            log::warn!(target: "printflow::public-product-options", "公共产品选项刷新失败，继续使用本地缓存：{error}");
+        } else {
+            let _ = app.emit(public_product_options::UPDATED_EVENT, ());
+        }
+    });
+}
+
+#[cfg(feature = "schematic-host")]
+pub fn run_schematic(context: tauri::Context<tauri::Wry>, dev_data_dir: PathBuf) {
+    tauri::Builder::default()
+        .manage(local_sync_state::SyncWrites::default())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let directory = if tauri::is_dev() {
+                dev_data_dir
+            } else {
+                app.path().app_local_data_dir()?.join("printflow-data")
+            };
+            SCHEMATIC_DATA_DIR.set(directory).expect("schematic data directory already initialized");
+            let root = project_data_dir();
+            app.handle().plugin(
+                tauri_plugin_log::Builder::new()
+                    .target(Target::new(TargetKind::Folder {
+                        path: root.join("logs"),
+                        file_name: Some("printflow.log".into()),
+                    }))
+                    .build(),
+            )?;
+            if let Err(error) = diagnostics::record_startup(&root, &app.package_info().version.to_string()) {
+                log::warn!(target: "printflow::diagnostics", "startup diagnostic event unavailable: {error}");
+            }
+            let port = local_api::start(app.handle().clone(), &root.join("cache/local-api.json"))?;
+            log::info!(target: "printflow::local-api", "本地 SVG API 已监听 127.0.0.1:{port}");
+            refresh_public_catalog(app.handle());
+            Ok(())
+        })
+        .invoke_handler(schematic_commands![])
+        .run(context)
+        .expect("error while running the schematic workbench");
+}
+
+#[cfg(not(feature = "schematic-host"))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let image_edit_only = order_image_edit::standalone_requested();
@@ -1689,54 +1813,16 @@ pub fn run() {
             let port = local_api::start(app.handle().clone(), &status_path)
                 .map_err(|e| format!("本地 API 启动失败：{e}"))?;
             log::info!(target: "printflow::local-api", "本地 SVG API 已监听 127.0.0.1:{port}");
-            // Refresh the public product catalog once per application launch.
-            // The WebView reads the previous atomic cache immediately and is
-            // notified when this background refresh finishes.
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = public_product_options::refresh_public_product_options_inner().await {
-                    log::warn!(target: "printflow::public-product-options", "公共产品选项刷新失败，继续使用本地缓存：{error}");
-                } else {
-                    use tauri::Emitter;
-                    let _ = app_handle.emit(public_product_options::UPDATED_EVENT, ());
-                }
-            });
+            refresh_public_catalog(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            diagnostics::append_diagnostic_event,
-            diagnostics::export_diagnostic_bundle,
-            cloud::cloud_operation,
-            cloud::cloud_resource,
-            cloud::storage_mode,
-            shared_transfers::initialize_shared_user,
-            shared_transfers::shared_transfer_directory,
-            shared_transfers::list_shared_transfer_users,
-            shared_transfers::preview_shared_batch_transfer,
-            shared_transfers::send_shared_batch,
-            shared_transfers::refresh_shared_transfers,
-            settings::load_storage_settings,
-            settings::save_storage_settings,
-            local_sync_state::load_local_sync_state,
-            local_sync_state::save_local_sync_state,
-            local_sync_state::delete_local_sync_state,
-            local_sync_state::begin_local_sync_write,
-            local_sync_state::append_local_sync_write,
-            local_sync_state::commit_local_sync_write,
-            local_sync_state::abort_local_sync_write,
+        .invoke_handler(schematic_commands![
             order_image_edit::import_order_artwork,
             order_image_edit::load_order_artwork_preview,
             order_image_edit::remove_order_artworks,
             order_image_edit::process_order_artwork,
             order_image_edit::export_order_artwork,
             order_image_edit::import_order_artwork_svg,
-            staged_artwork::write_export_resource_chunk,
-            schematic_review::load_schematic_review_resource,
-            schematic_review::save_schematic_review,
-            schematic_review::list_schematic_reviews,
-            schematic_review::delete_schematic_review,
-            schematic_review::update_schematic_review_payment_status,
-            schematic_review::load_schematic_review,
             production_imposition::submit_schematic_review_to_imposition,
             production_imposition::list_pending_impositions,
             production_imposition::load_imposition_job,
@@ -1762,49 +1848,14 @@ pub fn run() {
             imposition_algorithms::cancel_imposition_irregular,
             imposition_algorithms::load_imposition_geometry,
             imposition_compute::get_imposition_compute_info,
-            import_assets,
             load_workspace,
             save_workspace,
-            delete_asset,
-            save_batch,
-            discard_temp_assets,
-            load_temp_asset_svg,
-            asset_previews::load_temp_asset_preview,
-            asset_previews::load_batch_asset_preview,
-            asset_previews::load_inline_asset_preview,
-            schematic_raster::stage_schematic_png,
-            artwork_source::load_artwork_preview,
-            artwork_source::load_artwork_geometry,
-            artwork_source::load_artwork_layer_document,
-            artwork_source::stage_asset_artwork,
-            list_batches,
-            load_batch_thumbnails,
-            load_batch,
-            load_batch_asset_svg,
-            delete_batch,
-            export_artwork,
-            export_pdf,
-            stage_pdf_page,
-            clear_pdf_pages,
-            export_staged_pdf,
             imposition_pdf::check_imposition_pdf_outputs,
             imposition_pdf::export_imposition_pdf,
             imposition_cmyk::export_imposition_cmyk_pdf,
             imposition_dxf::export_imposition_dxf,
-            load_product_configs,
-            fetch_remote_image,
-            load_finish_names,
-            refresh_product_configs,
-            public_product_options::refresh_public_product_options,
-            public_product_options::load_public_product_options,
-            custom_products::load_custom_product_config,
-            custom_products::add_custom_product_name,
-            custom_products::list_custom_products,
-            custom_products::save_custom_product,
-            custom_products::import_custom_product_image,
             acrylic_cam_io::save_acrylic_cam_file,
             acrylic_cam_io::read_acrylic_cam_file,
-            coreldraw::open_with_coreldraw
         ])
         .build(context)
         .expect("error while building tauri application")

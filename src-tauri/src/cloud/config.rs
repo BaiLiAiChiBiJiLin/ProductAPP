@@ -54,10 +54,11 @@ fn select_path(local: PathBuf, development: bool) -> Result<PathBuf, String> {
 }
 
 pub fn path() -> Result<PathBuf, String> {
-    select_path(
-        crate::project_data_dir().join("config.toml"),
-        tauri::is_dev(),
-    )
+    select_path(crate::project_data_dir().join("config.toml"), local_config_only())
+}
+
+fn local_config_only() -> bool {
+    tauri::is_dev() || crate::SCHEMATIC_DATA_DIR.get().is_some()
 }
 
 pub fn load() -> Result<Option<Environment>, String> {
@@ -80,7 +81,7 @@ fn load_cached(
 
 fn load_file() -> Result<Option<Environment>, String> {
     let path = path()?;
-    if tauri::is_dev() && !path.try_exists().map_err(|_| "无法检查开发存储配置")? {
+    if local_config_only() && !path.try_exists().map_err(|_| "无法检查本机存储配置")? {
         return Ok(None);
     }
     let raw = fs::read_to_string(path)

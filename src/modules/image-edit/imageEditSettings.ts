@@ -26,6 +26,21 @@ export function initialOptions(artwork: Pick<ImportedArtwork, 'widthPx' | 'heigh
   }
 }
 
+export function linkArtworkDimensions(
+  { widthPx, heightPx }: Pick<ImportedArtwork, 'widthPx' | 'heightPx'>,
+  change: Partial<ImageEditOptions>,
+): Partial<ImageEditOptions> {
+  const { widthMm, heightMm } = change
+  const round = (value: number) => Number(value.toFixed(4)) || value
+  if (widthMm !== undefined && heightMm === undefined) {
+    return { ...change, heightMm: round(widthMm * heightPx / widthPx) }
+  }
+  if (heightMm !== undefined && widthMm === undefined) {
+    return { ...change, widthMm: round(heightMm * widthPx / heightPx) }
+  }
+  return change
+}
+
 export function settingsError(options: ImageEditOptions) {
   if (!Number.isFinite(options.bridgeWidthMm) || options.bridgeWidthMm < 0) return '连接桥宽须为有限的非负数'
   if (options.widthMm <= 0 || options.heightMm <= 0) return '图稿宽高须大于 0'

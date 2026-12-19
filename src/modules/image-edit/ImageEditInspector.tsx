@@ -3,9 +3,9 @@ import {
   ArrowDownToLine, ArrowUpToLine, Circle, Crosshair,
   Hand, PanelBottom, Plus, Redo2, RotateCcw, Sparkles, Trash2, Undo2, Waypoints,
 } from 'lucide-react'
-import { positionPreset, positionPresets, roundPreset, standeePreset } from './attachmentGeometry'
+import { positionPresets, roundPreset, standeePreset, type HolePositionPreset } from './attachmentGeometry'
 import type { ContourEditTool } from './contourEditing'
-import type { Background, Box, EditTab, ImageEditOptions, ImportedArtwork, RoundHoleItem } from './types'
+import type { Background, EditTab, ImageEditOptions, ImportedArtwork, RoundHoleItem } from './types'
 
 const offsetPresets = [1.5, 2, 3]
 
@@ -28,7 +28,8 @@ function ColorField({ label, value, onChange }: { label: string; value: string; 
 
 type Props = {
   tab: EditTab; options: ImageEditOptions; background: Background; mask?: ImportedArtwork;
-  placement?: Box;
+  onPlaceHole: (hole: RoundHoleItem, preset: HolePositionPreset) => void;
+  canUndoAttachment: boolean; onUndoAttachment: () => void;
   roundHoles: RoundHoleItem[]; selectedHoleId?: string;
   onSelectHole: (id: string) => void; onAddHole: () => void; onRemoveHole: (id: string) => void;
   onUpdateHole: (id: string, change: Partial<RoundHoleItem>) => void;
@@ -44,7 +45,7 @@ type Props = {
 }
 
 export default function ImageEditInspector({
-  tab, options, background, mask, placement,
+  tab, options, background, mask, onPlaceHole, canUndoAttachment, onUndoAttachment,
   roundHoles, selectedHoleId, onSelectHole, onAddHole, onRemoveHole, onUpdateHole,
   onRoundPreset, onOptions, onBackground, onImportLayer, onRemoveMask, busy,
   contourTool, onContourToolChange, brushRadiusMm, onBrushRadiusChange, canEditContour, hasCustomOutline, contourNodes,
@@ -137,7 +138,10 @@ export default function ImageEditInspector({
     const activeOuter = activeHole ? activeHole.outerDiameterMm : options.holeOuterDiameterMm
 
     return <>
-      <h2>孔与插口</h2>
+      <div className="order-image-section-head">
+        <h2>孔与插口</h2>
+        <Button size="small" icon={<Undo2 size={14} />} disabled={!canUndoAttachment || busy} onClick={onUndoAttachment}>撤销孔位</Button>
+      </div>
       {options.mode === 'roundHole' && (
         <section className="order-image-hole-list-section" aria-label="孔位列表">
           <div className="order-image-section-head">
@@ -179,13 +183,10 @@ export default function ImageEditInspector({
       {options.mode === 'roundHole' && activeDiameter > 0 && activeHole && <section className="order-image-hole-presets" aria-label="重置孔位">
         <h3>快捷孔位</h3>
         <div className="order-image-hole-positions">
-          {positionPresets.map(({ label, yRatio }, index) => {
+          {positionPresets.map(({ label, value }, index) => {
             const Icon = [ArrowUpToLine, Crosshair, ArrowDownToLine][index]
             return <Button key={label} icon={<Icon size={16} />} aria-label={`重置孔位：${label}`}
-              onClick={() => {
-                const preset = positionPreset(options, yRatio, placement)
-                onUpdateHole(activeHole.id, { x: preset.x, y: preset.y })
-              }}>{label}</Button>
+              onClick={() => onPlaceHole(activeHole, value)}>{label}</Button>
           })}
         </div>
       </section>}

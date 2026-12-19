@@ -1,0 +1,136 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>拼版池 · 交互预览</title>
+<style>
+*{box-sizing:border-box}body{margin:12px;background:#f1f5f9;color:#182942;font:14px "Microsoft YaHei",sans-serif;--blue:#1769e8;--line:#e2e8f0}header,aside,main,dialog{background:white;border:1px solid var(--line);border-radius:10px;padding:16px}div,nav,button,label,section,article{display:flex;align-items:center;gap:9px}span{flex:1}button,input,select{font:inherit;color:inherit;background:white;border:1px solid #d9e1eb;border-radius:6px;padding:0 12px;height:34px}button{cursor:pointer;justify-content:center;white-space:nowrap}button:hover,.active{color:var(--blue);background:#edf5ff;border-color:#b1d1ff}.primary{background:var(--blue);color:white;border-color:transparent}svg{width:17px;height:17px}b{font-size:16px}strong{font-size:20px}small,p{font-size:13px;color:#64748b;margin:0}em{font:12px "Microsoft YaHei";padding:4px 9px;border-radius:5px;background:#f1f5f9;color:#506179}.green{color:#087653;background:#e6f8ef}.orange{color:#b45309;background:#fff4df}.blue{color:var(--blue);background:#eaf3ff}
+section{margin-top:16px;border-top:1px solid var(--line);padding-top:15px}article{flex:1;padding-left:6%;border-left:1px solid var(--line);gap:15px}article:first-child{border:0;padding-left:1%}article i{display:grid;place-items:center;width:42px;height:42px;border-radius:12px}i svg{width:22px;height:22px}article strong{font:600 24px Arial;display:block;margin-top:4px}
+.grid{display:grid;grid-template-columns:264px 1fr;align-items:stretch;margin-top:12px;gap:12px}aside button{width:100%;justify-content:start;border:none;height:40px;margin:3px 0}aside input{width:100%;margin:16px 0 10px}hr{border:none;border-top:1px solid var(--line);margin:12px 0}aside svg{color:#7890aa}aside small{font:13px Arial}aside .active{font-weight:bold}nav{gap:25px;border-bottom:1px solid var(--line);margin:14px 0}nav button{height:44px;border:0;border-radius:0;padding:0 2px}nav .active{background:white;border-bottom:3px solid var(--blue);font-weight:bold}
+#cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(172px,1fr));gap:14px;margin:16px 0}figure{border:1px solid var(--line);border-radius:9px;overflow:hidden;margin:0;cursor:pointer}figure:hover,figure:has(:checked){border-color:var(--blue)}figure div{background:radial-gradient(#dce4ef .8px,transparent 1px) 0 0/11px 11px,#f7f9fc;position:relative;justify-content:center;height:143px}figure svg{width:130px;height:130px;filter:drop-shadow(0 4px 3px #21304c23)}figure input{position:absolute;top:7px;left:7px;width:16px;height:16px;accent-color:var(--blue)}figcaption{padding:11px;font-weight:bold}figcaption p{font-weight:400;margin-top:6px;font-size:12px}#cards.list{grid-template-columns:1fr}.list figure,.list figcaption{display:flex;align-items:center;gap:20px}.list figure div{width:140px;height:72px;padding-left:30px}.list figure svg{height:68px}.list p{margin:0}dialog{width:370px}dialog::backdrop{background:#13244255}dialog select,dialog input{width:100%;margin:8px 0 18px}#toggle i{width:32px;background:#1769e8;border-radius:20px;padding:3px 3px 3px 15px}#toggle i:after{content:'';display:block;background:white;width:14px;height:14px;border-radius:50%}#toggle.off i{background:#98a6ba;padding-left:3px}#toggle{border:none}button:disabled{opacity:.5;cursor:default}@media(max-width:1050px){article{padding-left:2%}.grid{grid-template-columns:220px 1fr}div,nav{flex-wrap:wrap}nav{gap:12px}}
+</style>
+<header><div><strong>拼版池</strong><em>生产拼版　/　交互预览</em><span></span><button id="toggle" onclick="this.classList.toggle('off');render()">本机自动拼版 <i></i></button><button onclick="edit(true)"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-plus" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> 新建拼版池</button></div>
+<section id="stats"></section></header>
+<div class="grid"><aside><div><b>拼版池目录</b><span></span><small id="total"></small></div><input placeholder="搜索池子或规则" oninput="query=this.value;tree()"><footer id="directory"></footer></aside>
+<main><footer id="detail"></footer><nav><button onclick="tab=0;render()">设计图片</button><button onclick="tab=1;render()">按订单查看</button><button onclick="tab=2;render()">客户分布</button></nav>
+<div><input id="search" placeholder="搜索订单号、客户或文件名" style="width:240px" oninput="show()"><span></span><button id="move" onclick="transfer()">移动到其他池</button><button title="网格视图" id="tiles" onclick="rows=false;show()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layout-grid" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="14" rx="1"></rect><rect width="7" height="7" x="3" y="14" rx="1"></rect></svg></button><button title="列表视图" id="lines" onclick="rows=true;show()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-list" aria-hidden="true"><path d="M3 5h.01"></path><path d="M3 12h.01"></path><path d="M3 19h.01"></path><path d="M8 5h13"></path><path d="M8 12h13"></path><path d="M8 19h13"></path></svg></button></div>
+<footer id="cards"></footer><div id="bottom"></div></main></div>
+<dialog id="box"><footer id="content"></footer><div><span></span><button onclick="box.close()">取消</button><button class="primary" id="ok">确定</button></div></dialog>
+<script>
+let pools=['待分类','透明亚克力/双面印刷/滴胶','透明亚克力/双面印刷/不滴胶','透明亚克力/单面印刷/滴胶','透明亚克力/单面印刷/不滴胶','白色亚克力/双面印刷','白色亚克力/单面印刷','镭射亚克力/双面印刷','磨砂亚克力/单面印刷'],closed=new Set(['单面印刷','镭射亚克力','磨砂亚克力']),id=1,query='',tab=0,rows=false,running=1
+let names='蜜柑小猫 雪团兔 桃桃熊 薄荷小狗 星空猫 奶茶熊 小蓝兔 芝麻猫 抹茶熊 草莓兔'.split(' '),clients='拾光文创 云朵工作室 小岛制物 青禾设计 森野周边'.split(' ')
+let data=[6,10,8,6,8,10,7,9,6].flatMap((n,i)=>Array.from({length:n},(_,j)=>({pool:i,k:(j+i*3+7)%10,no:1260+i*10+Math.floor(j/2)})))
+const count=i=>data.filter(x=>x.pool===i).length
+function tree(){
+total.textContent=pools.length-1+' 个池子'
+let html='<button class="orange" onclick="pick(0)"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-inbox" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path></svg> 待分类<span></span>'+count(0)+'</button><hr>'
+function branch(prefix,d){let a=pools.map((s,i)=>({i,s})).filter(x=>x.i&&x.s.startsWith(prefix)&&x.s.includes(query))
+for(let name of new Set(a.map(x=>x.s.split('/')[d]))){let s=prefix+name,i=pools.indexOf(s),group=a.filter(x=>x.s.startsWith(s+'/')),open=!closed.has(name)||query
+if(group.length){html+='<button style="padding-left:'+(4+d*15)+'px" onclick="fold(this.dataset.key)" data-key="'+name+'">'+(open?'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-down" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>':'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-right" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>')+'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-folder" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></svg> '+name+'<span></span><small>'+group.reduce((n,x)=>n+count(x.i),0)+'</small></button>';if(open)branch(s+'/',d+1)}
+if(i>0)html+='<button style="padding-left:'+(22+d*15)+'px" class="'+(id===i?'active':'')+'" onclick="pick('+i+')"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layers lucide-layers-3" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"></path><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"></path><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"></path></svg> '+name+'<span></span>'+(running===i?'<em class="green">拼版中</em>':'')+count(i)+'</button>'
+}}branch('',0);directory.innerHTML=html}
+function fold(n){closed.has(n)?closed.delete(n):closed.add(n);tree()}
+function pick(i){id=i;tab=0;search.value='';render()}
+function render(){
+tree()
+stats.innerHTML=['全部设计','待分类','等待拼版','拼版中','拼版池'].map((n,j)=>'<article><i class="'+['blue','orange','blue','green','blue'][j]+'">'+['<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-images" aria-hidden="true"><path d="m22 11-1.296-1.296a2.4 2.4 0 0 0-3.408 0L11 16"></path><path d="M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2"></path><circle cx="13" cy="7" r="1" fill="currentColor"></circle><rect x="8" y="2" width="14" height="14" rx="2"></rect></svg>','<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-inbox" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path></svg>','<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-clock" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg>','<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-play" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"></path></svg>','<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layers lucide-layers-3" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"></path><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"></path><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"></path></svg>'][j]+'</i><footer><small>'+n+'</small><strong>'+[data.length,count(0),data.length-count(0)-count(running),count(running),pools.length-1][j]+'</strong></footer></article>').join('')
+let a=pools[id].split('/')
+detail.innerHTML='<div><strong>'+a.join(' · ')+'</strong>'+(id===running?'<em class="green">●　拼版中</em>':id?'<em>等待拼版</em>':'')+'<span></span>'+(id?'<button onclick="edit(false)"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-settings" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle></svg> 编辑规则</button><button class="primary" onclick="start()" '+(id===running||!count(id)?'disabled':'')+'><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-play" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"></path></svg> 立即拼版</button>':'')+'</div><div style="margin-top:12px">'+(id?a.map((x,i)=>'<em class="blue">'+['材质','印刷','工艺'][i]+' · '+x+'</em>').join(''):'<small>尚未匹配规则，勾选图片后可手动归池。</small>')+'<span></span><small>本池 '+count(id)+' 张　 ·　'+new Set(data.filter(x=>x.pool===id).map(x=>x.no)).size+' 个订单</small></div>'
+document.querySelectorAll('nav button').forEach((b,i)=>b.className=i===tab?'active':'');show()}
+function art(k){
+let c=['#ffad53','#fafafa','#efa0a8','#89d8c3','#9391ea','#ddb389','#95caff','#727e99','#b0d77d','#ff94ba'][k],ear=['M-36 0L-38 -41Q-35 -50 -10 -23','M-30 -10C-54 -74 -6 -75 -12 -16','M-35 -9C-60 -41 -9 -51 -12 -18','M-25 -20C-59 -32 -56 32 -34 13'][[0,1,2,3,0,2,1,0,2,1][k]]
+return '<svg viewBox="-66 -70 132 135"><g stroke="#493547" stroke-width="2.7" stroke-linejoin="round" fill="'+c+'"><circle r="55" fill="'+c+'" stroke="white" stroke-width="6"/><circle r="48" fill="#ffffff85" stroke="white" stroke-dasharray="4 4"/><path d="'+ear+'"/><path transform="scale(-1 1)" d="'+ear+'"/><rect x="-39" y="-28" width="78" height="64" rx="30"/><ellipse cy="15" rx="19" ry="13" fill="#fff4df" stroke="none"/><path d="M-7 12q3 8 7 0q4 8 7 0" stroke-linecap="round" fill="none"/><path d="M-2 8h4l-2 2Z"/>'+[-1,1].map(s=>'<g transform="scale('+s+' 1)"><ellipse cx="16" cy="2" rx="2" ry="3" fill="#493547"/><ellipse cx="26" cy="12" rx="7" ry="4" fill="#ff8992" stroke="none"/><circle cx="17" cy="34" r="8"/><path fill="#ffe177" stroke-width="1.6" d="M42 -36l3 8 7 3-7 3-3 8-3-8-7-3 7-3Z"/></g>').join('')+'</g></svg>'}
+function show(){
+let a=data.filter(x=>x.pool===id&&(names[x.k]+clients[x.no%5]+x.no).includes(search.value.trim()))
+tiles.className=rows?'':'active';lines.className=rows?'active':'';cards.className=rows||tab?'list':''
+cards.innerHTML=tab?[...new Set(a.map(x=>tab===1?x.no:clients[x.no%5]))].map(v=>'<button onclick="search.value=this.dataset.v;tab=0;render()" data-v="'+v+'">'+(tab===1?'PF-'+v+'　'+clients[v%5]:v)+'<span></span>'+a.filter(x=>(tab===1?x.no:clients[x.no%5])===v).length+' 张　›</button>').join(''):a.map(x=>'<figure onclick="if(event.target.tagName!==\'INPUT\')this.querySelector(\'input\').click()"><div><input type="checkbox" onchange="selection()" value="'+data.indexOf(x)+'" aria-label="'+names[x.k]+'">'+art(x.k)+'</div><figcaption>'+names[x.k]+'<p>'+clients[x.no%5]+'　PF-'+x.no+'</p><p>'+(45+x.k)+' × 60 mm　　 × '+(10+x.k*5)+' 件</p></figcaption></figure>').join('')
+if(!a.length)cards.textContent='暂无符合条件的设计'
+bottom.innerHTML='<small>共 '+a.length+' 张设计</small><span></span><small>示例数据 · 所有操作仅在本页有效</small>';selection()}
+const checked=()=>[...cards.querySelectorAll(':checked')]
+function selection(){move.disabled=!checked().length;move.textContent=checked().length?'移动选中 '+checked().length+' 张':'移动到其他池'}
+function modal(title,body,fn){content.innerHTML='<b>'+title+'</b><hr>'+body;ok.onclick=()=>{if(fn()!==false)box.close()};box.showModal()}
+function transfer(){modal('选择目标池','<select id="dest">'+pools.map((s,i)=>i&&i!==id?'<option value="'+i+'">'+s+'</option>':'').join('')+'</select>',()=>{checked().forEach(c=>data[c.value].pool=+dest.value);render()})}
+function start(){modal('模拟切换拼版任务','<p>当前任务将回到等待队列，开始处理所选池。</p><hr>',()=>{running=id;render()})}
+function edit(add){modal(add?'新建拼版池':'编辑分类规则',[['透明亚克力','白色亚克力','磨砂亚克力','镭射亚克力'],['单面印刷','双面印刷'],['不限','滴胶','不滴胶']].map((a,j)=>['材质','印刷','工艺'][j]+'<select>'+a.map(v=>'<option '+(!add&&pools[id].split('/')[j]===v?'selected':'')+'>'+v+'</option>').join('')+'</select>').join('')+'<p id="warn"></p>',()=>{let s=[...content.querySelectorAll('select')].map(x=>x.value).filter(v=>v!=='不限').join('/');if(pools.includes(s)&&(add||pools[id]!==s)){warn.textContent='已存在相同规则';return false}if(add)id=pools.length;pools[id]=s;closed.clear();pick(id)})}
+render()
+</script>
+<style>
+#stats,.grid,header em{display:none}
+body{background:#f3f6fb;margin:0}
+header{border:0;border-bottom:1px solid #dae3ee;border-radius:0;padding:18px 3%}
+header strong:before{content:"生产拼版　/　";font:14px "Microsoft YaHei";color:#64748b}
+header div button:last-child{background:#1669ed;color:white;border:0}
+#home{margin:0 3% 20px}
+#summary{padding:21px 0 10px;gap:24px;color:#526782}
+#summary b{font:600 21px Arial;color:#182942;margin-left:6px}
+#summary button{border:1px solid #ffdfaf}
+#filters{margin:0 0 18px;gap:24px}
+#filters button{background:none}
+#shelf{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px}
+.bin{background:white;box-shadow:0 3px 8px #203d6d06;border:1px solid #dce5f0;border-radius:14px;padding:17px;cursor:pointer;transition:.2s}
+.bin:hover,.bin:focus-visible{transform:translateY(-3px);box-shadow:0 6px 18px #24487818;border-color:#78aeff}
+.bin.live{border-color:#61c7ac}
+.bin small{display:block;margin-top:6px}
+.bin em{font-size:12px;border-radius:16px}
+.bin>svg{width:100%;height:184px;display:block;margin:4px auto}
+.bin footer{display:flex;align-items:center;gap:8px;border-top:1px solid #edf1f7;padding-top:13px;color:#637590;font-size:13px}
+.bin strong{font:600 23px Arial;color:#182942}
+.bin footer button{color:#1769e8;border:0;padding:0 4px;height:28px}
+.live em{animation:pulse 2s infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 4px #d8f7ed}}
+body.inside #home{display:none}
+body.inside .grid{display:block;margin:0 3%}
+aside{display:none}
+#back{margin:16px 3%;display:none}
+.inside #back{display:flex}
+@media(max-width:1180px){#shelf{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:890px){#shelf{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:590px){#shelf{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){.live em{animation:none}.bin:hover{transform:none}}
+</style>
+<button id="back" onclick="overview()">← 返回拼版池</button>
+<footer id="home"><div id="summary"></div><nav id="filters"></nav><footer id="shelf"></footer></footer>
+<script>
+data=data.filter(x=>x.pool!==8 && (x.pool!==2||x.k<4) && (x.pool!==4||x.k<3))
+let filter=0
+const groups=['全部池子',...new Set(pools.slice(1).map(x=>x.split('/')[0]))]
+function hopper(i,items){
+const color=['','42,165,151','69,137,230','82,141,221','76,137,224','107,133,168','107,133,168','135,106,226','121,145,172'][i]||'69,137,230'
+const tint=a=>'rgba('+color+','+a+')'
+let spots=[[71,112,-15],[146,108,10],[220,112,19],[108,84,-11],[187,80,16],[53,77,-22],[236,72,18],[88,49,-12],[204,49,13],[147,37,4]]
+let stack=items.slice(0,10).map((x,n)=>{
+let [a,b,r]=spots[n],sz=79
+return '<g transform="translate('+a+' '+b+') rotate('+r+')" style="filter:drop-shadow(0 2px 2px #29476a32)">'+art(x.k).replace('<svg ','<svg x="-39" y="-39" width="'+sz+'" height="'+sz+'" ')+'</g>'
+}).reverse().join('')
+return `<svg viewBox="0 0 292 184" aria-label="池内设计缩略图">
+<defs>
+<linearGradient id="face${i}" x1="0" y1="0" x2=".1" y2="1">
+<stop stop-color="white" stop-opacity=".55"/><stop offset=".14" stop-color="${tint(.11)}"/><stop offset=".85" stop-color="${tint(.34)}"/><stop offset="1" stop-color="${tint(.5)}"/></linearGradient>
+<linearGradient id="glow${i}"><stop stop-color="white" stop-opacity=".66"/><stop offset=".4" stop-color="white" stop-opacity=".06"/><stop offset="1" stop-color="white" stop-opacity=".36"/></linearGradient>
+</defs>
+<ellipse cx="146" cy="163" rx="113" ry="9" fill="${tint(.26)}" style="filter:blur(6px)"/>
+<g stroke="${tint(.65)}" stroke-linejoin="round">
+<path fill="${tint(.12)}" d="M8 75L31 44Q33 40 40 40H252Q258 40 261 44L284 75L264 153Q262 163 252 163H40Q30 163 28 153Z"/>
+<path fill="${tint(.16)}" d="M33 44L50 133H242L259 44L284 75L261 158H31L8 75Z"/>
+<path fill="none" stroke-width="5" stroke="${tint(.32)}" d="M9 76L34 43H258L283 76"/>
+</g>${stack}
+<path d="M10 76H282L264 151Q262 164 249 164H43Q30 164 28 151Z" fill="url(#face${i})" stroke="${tint(.85)}" stroke-width="1.6"/>
+<path d="M16 81H276L258 151Q257 158 248 158H44Q35 158 34 151Z" stroke="white" stroke-opacity=".86" fill="url(#glow${i})"/>
+<path fill="#ffffff50" d="M65 82H100L56 157H40ZM110 82H120L76 157H66ZM225 82H248L204 157H181Z"/>
+<rect x="5" y="71" width="282" height="11" rx="5" fill="${tint(.42)}" stroke="${tint(.8)}"/>
+<path d="M10 74H282" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+<rect x="103" y="105" width="86" height="29" rx="7" fill="#ffffffed" stroke="${tint(.7)}"/>
+<text x="146" y="124" font-family="Arial" font-size="13" letter-spacing="2" text-anchor="middle" font-weight="bold" fill="#36577a">POOL ${String(i).padStart(2,'0')}</text>
+</svg>`
+}
+function overview(){
+document.body.classList.remove('inside')
+summary.innerHTML='<label>池内设计 <b>'+(data.length-count(0))+'</b> 张</label><label>拼版中 <b style="color:#09856a">'+count(running)+'</b> 张</label><label>等待拼版 <b>'+(data.length-count(0)-count(running))+'</b> 张</label><span></span><small>交互预览 · 示例数据</small><button class="orange" onclick="pick(0)">待分类　'+count(0)+' 张　›</button>'
+filters.innerHTML=groups.map((s,n)=>'<button class="'+(filter===n?'active':'')+'" onclick="filter='+n+';overview()">'+s+'　'+pools.slice(1).filter(p=>!n||p.startsWith(s)).length+'</button>').join('')
+shelf.innerHTML=pools.map((s,i)=>{
+if(!i||filter&&!s.startsWith(groups[filter]))return ''
+let items=data.filter(x=>x.pool===i),a=s.split('/'),live=running===i&&items.length
+return `<section style="display:block;margin:0" class="bin ${live?'live':''}" onclick="pick(${i})"><div><b>${a[0]}</b><span></span>${live?'<em class="green">●　拼版中</em>':items.length?'<em class="blue">●　等待中</em>':'<em>空池</em>'}</div><small>${a.slice(1).join('　/　')}${a.length===2?'　/　不限工艺':''}</small>${hopper(i,items)}<footer><strong>${items.length}</strong> 张　${new Set(items.map(x=>x.no)).size} 个订单<span></span><button>进入池子　→</button></footer></section>`
+}).join('')
+}
+const oldPick=pick
+pick=i=>{document.body.classList.add('inside');oldPick(i);scrollTo(0,0)}
+overview()
+</script>
+</html>

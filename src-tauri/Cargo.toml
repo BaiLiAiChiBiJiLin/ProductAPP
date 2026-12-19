@@ -6,6 +6,9 @@ authors = ["PrintFlow"]
 edition = "2021"
 rust-version = "1.88.0"
 
+[features]
+schematic-host = []
+
 [lib]
 name = "app_lib"
 # Desktop-only Tauri app only needs rlib; staticlib/cdylib are only for iOS/Android

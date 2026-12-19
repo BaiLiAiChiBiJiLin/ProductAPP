@@ -3,15 +3,42 @@ use crate::assets::Asset;
 use std::{
     collections::HashMap,
     fs,
-    path::Path,
+    path::PathBuf,
     sync::{Mutex, OnceLock},
     time::SystemTime,
 };
-type Cache = Option<(
-    std::path::PathBuf,
-    Option<SystemTime>,
-    HashMap<String, String>,
-)>;
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Catalog {
+    File(PathBuf),
+    #[cfg(feature = "schematic-host")]
+    Embedded,
+}
+
+impl Catalog {
+    pub(super) fn records(&self) -> Result<Vec<super::FinishCacheRecord>, String> {
+        match self {
+            Self::File(path) => serde_json::from_reader(std::io::BufReader::new(
+                fs::File::open(path).map_err(|e| format!("工艺缓存读取失败：{e}"))?,
+            )),
+            #[cfg(feature = "schematic-host")]
+            Self::Embedded => serde_json::from_str(include_str!("../../printflow-data/cache/finish.json")),
+        }
+        .map_err(|e| format!("工艺缓存解析失败：{e}"))
+    }
+
+    fn modified(&self) -> Result<Option<SystemTime>, String> {
+        match self {
+            Self::File(path) => Ok(fs::metadata(path)
+                .map_err(|e| format!("工艺缓存读取失败：{e}"))?
+                .modified()
+                .ok()),
+            #[cfg(feature = "schematic-host")]
+            Self::Embedded => Ok(None),
+        }
+    }
+}
+
+type Cache = Option<(Catalog, Option<SystemTime>, HashMap<String, String>)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 pub fn invalidate() {
     if let Some(cache) = CACHE.get() {
@@ -76,7 +103,7 @@ mod tests {
                     .unwrap()
                 })
                 .collect();
-            fill(&mut assets, &path).unwrap();
+            fill(&mut assets, &Catalog::File(path.clone())).unwrap();
             for asset in &assets {
                 assert_eq!(
                     asset.attributes["Finish"],
@@ -91,7 +118,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("finish-test-{}.json", std::process::id()));
         fs::write(&path, r#"[{"name":"Epoxy","labelZh":"滴胶"}]"#).unwrap();
         let mut assets: Vec<Asset> = serde_json::from_str(r#"[{"id":"a","name":"a","productId":"p","width":1,"height":1,"svg":"","attributes":{"Technique":"滴胶","QT":"Epoxy"}},{"id":"b","name":"b","productId":"p","width":1,"height":1,"svg":"","attributes":{"Finish":"Custom","Technique":"滴胶"}},{"id":"c","name":"c","productId":"p","width":1,"height":1,"svg":"","attributes":{"Accessories Color":"滴胶","QT":"Epoxy"}},{"id":"d","name":"d","productId":"p","width":1,"height":1,"svg":"","finishMatchDisabled":true,"attributes":{"Technique":"滴胶"}},{"id":"e","name":"e","productId":"p","width":1,"height":1,"svg":"","attributes":{"工艺":"Epoxy","Technique":"滴胶"}}]"#).unwrap();
-        fill(&mut assets, &path).unwrap();
+        fill(&mut assets, &Catalog::File(path.clone())).unwrap();
         assert_eq!(assets[0].attributes["Finish"], "Epoxy");
         assert_eq!(assets[1].attributes["Finish"], "Custom");
         assert!(!assets[2].attributes.contains_key("Finish"));
@@ -100,7 +127,7 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 }
-pub fn fill(assets: &mut [Asset], path: &Path) -> Result<(), String> {
+pub(super) fn fill(assets: &mut [Asset], catalog: &Catalog) -> Result<(), String> {
     if assets.iter().all(|a| {
         a.attributes
             .iter()
@@ -108,24 +135,17 @@ pub fn fill(assets: &mut [Asset], path: &Path) -> Result<(), String> {
     }) {
         return Ok(());
     }
-    let modified = fs::metadata(path)
-        .map_err(|e| format!("工艺缓存读取失败：{e}"))?
-        .modified()
-        .ok();
+    let modified = catalog.modified()?;
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|e| e.to_string())?;
     if cache
         .as_ref()
-        .is_none_or(|(p, m, _)| p != path || *m != modified)
+        .is_none_or(|(source, time, _)| source != catalog || *time != modified)
     {
-        let records: Vec<super::FinishCacheRecord> = serde_json::from_reader(
-            std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?),
-        )
-        .map_err(|e| e.to_string())?;
         let mut index = HashMap::new();
-        for record in records {
+        for record in catalog.records()? {
             if let Some(name) = record.name.filter(|n| !n.trim().is_empty()) {
                 index.insert(key(&name), name.clone());
                 if let Some(label) = record.label_zh.filter(|n| !n.trim().is_empty()) {
@@ -133,7 +153,7 @@ pub fn fill(assets: &mut [Asset], path: &Path) -> Result<(), String> {
                 }
             }
         }
-        *cache = Some((path.to_owned(), modified, index));
+        *cache = Some((catalog.clone(), modified, index));
     }
     let index = &cache.as_ref().unwrap().2;
     for asset in assets {

@@ -3,6 +3,7 @@ mod storage;
 use base64::Engine;
 use storage::connect;
 pub use storage::CustomProduct;
+#[cfg(not(feature = "schematic-host"))]
 use tauri::Manager;
 
 pub(super) fn register_transferred_names(names: &[String]) -> Result<std::collections::HashMap<String,String>,String> {
@@ -21,33 +22,37 @@ pub(super) fn register_transferred_names(names: &[String]) -> Result<std::collec
 }
 
 #[tauri::command]
-pub async fn load_custom_product_config(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn load_custom_product_config(_app: tauri::AppHandle) -> Result<String, String> {
     let local = crate::project_data_dir().join("cache/custom-clear-acrylic.json");
-    let path = if local.is_file() {
-        local
-    } else {
-        app.path()
-            .resolve(
-                "presets/custom-clear-acrylic.json",
-                tauri::path::BaseDirectory::Resource,
-            )
-            .map_err(|e| e.to_string())?
-    };
-    tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| format!("自定义产品选项读取失败：{e}"))
+    if local.is_file() {
+        return tokio::fs::read_to_string(local)
+            .await
+            .map_err(|e| format!("自定义产品选项读取失败：{e}"));
+    }
+    #[cfg(feature = "schematic-host")]
+    return Ok(include_str!("../resources/custom-clear-acrylic.json").to_owned());
+    #[cfg(not(feature = "schematic-host"))]
+    {
+        let path = _app.path()
+            .resolve("presets/custom-clear-acrylic.json", tauri::path::BaseDirectory::Resource)
+            .map_err(|e| e.to_string())?;
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| format!("自定义产品选项读取失败：{e}"))
+    }
 }
 
-fn product_connection(app: &tauri::AppHandle) -> Result<rusqlite::Connection, String> {
+fn product_connection(_app: &tauri::AppHandle) -> Result<rusqlite::Connection, String> {
     let mut conn = connect(&crate::project_data_dir().join("custom-products.sqlite"))?;
     if !cfg!(debug_assertions) {
-        let path = app
-            .path()
-            .resource_dir()
-            .map_err(|e| e.to_string())?
-            .join("presets/custom-products.json");
-        let json =
-            std::fs::read_to_string(path).map_err(|e| format!("读取内置自定义产品失败：{e}"))?;
+        #[cfg(feature = "schematic-host")]
+        let json = include_str!("../resources/custom-products.json").to_owned();
+        #[cfg(not(feature = "schematic-host"))]
+        let json = {
+            let path = _app.path().resource_dir().map_err(|e| e.to_string())?
+                .join("presets/custom-products.json");
+            std::fs::read_to_string(path).map_err(|e| format!("读取内置自定义产品失败：{e}"))?
+        };
         storage::seed(&mut conn, &json)?;
     }
     Ok(conn)

@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, InputNumber, Modal, Pagination, Popconfirm, Space, Switch, Table, Tag, Tooltip } from 'antd'
-import { ArrowLeft, RefreshCw, RotateCcw, Eye, Ban, AlertCircle, Users, HelpCircle } from 'lucide-react'
+import { Alert, Button, Modal, Pagination, Popconfirm, Space, Table, Tag, Tooltip } from 'antd'
+import { ArrowLeft, RefreshCw, RotateCcw, Eye, Ban, AlertCircle, Users } from 'lucide-react'
 import ModulePage from '../../components/ModulePage'
 import { getImpositionQuantity } from './impositionRecords'
-import { MAX_APPEND_THRESHOLD_PERCENT, MIN_APPEND_THRESHOLD_PERCENT } from './autoImpositionAppend'
 import {
   cancelAutoImpositionTask,
   formatDurationMs,
@@ -11,8 +10,6 @@ import {
   refreshImpositionTasksPage,
   resolvePendingAlert,
   retryAutoImpositionTask,
-  setAppendUtilizationThresholdPercent,
-  setAutoImpositionEnabled,
   syncAutoImpositionOrders,
   useAutoImpositionState,
   type AutoImpositionTask,
@@ -123,7 +120,7 @@ function renderStageTag(task: AutoImpositionTask) {
 }
 
 export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
-  const { tasks, pagination, loadingTasks, storageError, sharedMode, autoEnabled, appendThresholdPercent, pendingAlert } = useAutoImpositionState()
+  const { tasks, pagination, loadingTasks, storageError, sharedMode, autoEnabled, pendingAlert } = useAutoImpositionState()
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [syncing, setSyncing] = useState(false)
   const [openingTaskId, setOpeningTaskId] = useState<string>()
@@ -182,7 +179,7 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
       title="拼版任务"
       description={
         sharedMode && !autoEnabled
-          ? '本机正在查看共享任务。开启「本机自动拼版」后，将按拼版池优先级逐池排队。'
+          ? '本机正在查看共享任务。前往拼版池开启「本机自动拼版」后，将按拼版池优先级逐池排队。'
           : '按拼版池优先级逐池排队，每个池单独计算。待分类图片留在拼版池页面。'
       }
       actions={
@@ -190,46 +187,6 @@ export default function ImpositionTasksPage({ onBack, onViewDetail }: Props) {
           <Button type="primary" className="imposition-back-button" icon={<ArrowLeft size={16} />} onClick={onBack}>返回待拼版</Button>
           <Button icon={<RefreshCw size={15} />} loading={syncing} onClick={() => void handleManualSync()}>{autoEnabled ? '刷新 / 检查拼版池' : '刷新任务'}</Button>
         </div>
-      }
-      toolbar={
-        <>
-          <h2>任务设置</h2>
-          <Tooltip title="开启后，本机只处理已归池的图片。已付款和未付款均可入队，同一订单跨池时分别计算。">
-            <label className="imposition-auto-toggle">
-              <span>本机自动拼版</span>
-              <Switch
-                size="small"
-                aria-label="本机自动拼版"
-                checked={autoEnabled}
-                onChange={checked => setAutoImpositionEnabled(checked)}
-              />
-            </label>
-          </Tooltip>
-          <div className="imposition-threshold-control">
-            <span>追加拆板阈值</span>
-            <Tooltip
-              title="追加新订单时，系统会自动保留所有重复主版（需生产 > 1 块）；对于独立单板（需生产 1 块），若单板排版利用率低于此阈值，则拆出该板图片与新订单合并重拼；达到或高于此阈值的满板将锁定保留。异形立牌物理满载通常在 60%~74%，建议设为 60%。"
-            >
-              <span className="imposition-help-icon" role="img" aria-label="追加拆板阈值说明" tabIndex={0}>
-                <HelpCircle size={14} />
-              </span>
-            </Tooltip>
-            <InputNumber
-              size="small"
-              aria-label="追加拆板阈值"
-              min={MIN_APPEND_THRESHOLD_PERCENT}
-              max={MAX_APPEND_THRESHOLD_PERCENT}
-              step={5}
-              precision={0}
-              value={appendThresholdPercent}
-              suffix="%"
-              style={{ width: 84 }}
-              onChange={value => {
-                if (typeof value === 'number') setAppendUtilizationThresholdPercent(value)
-              }}
-            />
-          </div>
-        </>
       }
       notice={
         (storageError || detailLoadError || pendingAlert) && (

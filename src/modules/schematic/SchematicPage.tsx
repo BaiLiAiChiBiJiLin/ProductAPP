@@ -549,6 +549,15 @@ export default function SchematicPage({ editorImportRef, active = true, initialR
     currentBatchIdRef.current = importBatchId; setCurrentBatchId(importBatchId); setBusy(true); setDropActive(false)
     setProgress({ parse: { phase: 'parse', completed: 0, total: 0 }, generate: { phase: 'generate', completed: 0, total: 0 } })
     const streamedIds = new Set<string>()
+    const editorRequest = typeof source === 'object' ? source : undefined
+    const importedSourceRevisions: number[] = []
+    const importSource = editorRequest ? {
+      ...editorRequest,
+      onResult(id: number, error?: string) {
+        if (!error) importedSourceRevisions.push(id)
+        editorRequest.onResult(id, error)
+      },
+    } : source
     let metadata = wasOpen ? batchMetadata : initializeBatchMetadata(userName)
     let initializedName = false
     const initializeBatchName = (imported: Asset[]) => {
@@ -568,7 +577,7 @@ export default function SchematicPage({ editorImportRef, active = true, initialR
         if (screen === 'arrange' && batch.length) setArrangementPoolFocusId(batch.at(-1)!.id)
         setAssets(current => { const existing = new Set(current.map(asset => asset.id)); return [...current, ...batch.filter(asset => !existing.has(asset.id))] })
         setBatchOpen(true)
-      }, source)
+      }, importSource)
       if (typeof source === 'object') {
         if (!imported.length) throw new Error('图稿导入失败，请返回订单图片编辑查看原因并重试')
         const failed = source.items.length - imported.length
@@ -582,6 +591,7 @@ export default function SchematicPage({ editorImportRef, active = true, initialR
       initializeBatchName(imported)
       if (imported.length && streamedIds.size === 0) { if (screen === 'arrange') setArrangementPoolFocusId(imported.at(-1)!.id); setAssets(current => [...current, ...imported]); setBatchOpen(true) }
       if (!imported.length) return
+      editorRequest?.onCommitted?.(importedSourceRevisions)
       try {
         if ((await storageMode()).shared) {
           const all = [...(wasOpen ? assets : []), ...imported]
